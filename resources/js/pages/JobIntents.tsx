@@ -1,0 +1,169 @@
+import { Head, Link, router, useForm } from '@inertiajs/react';
+import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
+import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { ClipboardList, ShieldAlert } from 'lucide-react';
+
+type Intent = {
+    id: string;
+    state: 'pending_approval' | 'cancelled' | 'claimed' | 'succeeded' | 'failed' | 'unknown';
+    binding_id: string;
+    request_id: string;
+    operation_digest: string;
+};
+type Binding = { id: string; device_name: string; requested_root: string };
+export default function JobIntents({
+    organizationId,
+    project,
+    bindings,
+    intents,
+    canSubmit,
+}: {
+    organizationId: string;
+    project: { id: string; name: string };
+    bindings: Binding[];
+    intents: Intent[];
+    canSubmit: boolean;
+}) {
+    const base = '/organizations/' + organizationId + '/projects/' + project.id;
+    const form = useForm({ binding_id: '', path: '', request_id: '' });
+    return (
+        <main className="mx-auto max-w-5xl space-y-6 p-6">
+            <Head title="Job requests" />
+            <Link className="text-sm underline" href={base}>
+                Back to {project.name}
+            </Link>
+            <h1 className="flex items-center gap-2 text-2xl font-semibold">
+                <ClipboardList className="size-6" />
+                Job requests
+            </h1>
+            <div className="flex gap-2 rounded-lg border p-4 text-sm">
+                <ShieldAlert className="size-5 shrink-0" />
+                <p>
+                    Requests require explicit device consent. The read-only lease API is restricted to testing; general
+                    remote execution is disabled. Cancelling a request does not terminate any running process.
+                </p>
+            </div>
+            <Card>
+                <CardHeader>
+                    <CardTitle>New read request</CardTitle>
+                    <CardDescription>
+                        Choose an explicitly granted pending binding and a relative file path.
+                    </CardDescription>
+                </CardHeader>
+                <CardContent>
+                    {canSubmit && bindings.length > 0 ? (
+                        <form
+                            className="space-y-3"
+                            onSubmit={(e) => {
+                                e.preventDefault();
+                                form.transform((data) => ({
+                                    ...data,
+                                    request_id: data.request_id || crypto.randomUUID(),
+                                }));
+                                form.post(base + '/jobs', { onSuccess: () => form.reset() });
+                            }}
+                        >
+                            <select
+                                aria-label="Workspace binding"
+                                required
+                                className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                                value={form.data.binding_id}
+                                onChange={(e) =>
+                                    form.setData({
+                                        ...form.data,
+                                        binding_id: e.target.value,
+                                        request_id: crypto.randomUUID(),
+                                    })
+                                }
+                            >
+                                <option value="">Select binding</option>
+                                {bindings.map((b) => (
+                                    <option key={b.id} value={b.id}>
+                                        {b.device_name} · {b.requested_root}
+                                    </option>
+                                ))}
+                            </select>
+                            <Input
+                                aria-label="Relative path"
+                                placeholder="src/lib.rs"
+                                required
+                                value={form.data.path}
+                                onChange={(e) =>
+                                    form.setData({
+                                        ...form.data,
+                                        path: e.target.value,
+                                        request_id: crypto.randomUUID(),
+                                    })
+                                }
+                            />
+                            <Button disabled={form.processing || !form.data.binding_id || !form.data.path}>
+                                Request read
+                            </Button>
+                            <p className="text-sm text-destructive">
+                                {form.errors.binding_id || form.errors.path || form.errors.request_id}
+                            </p>
+                        </form>
+                    ) : (
+                        <p className="text-sm text-muted-foreground">
+                            A verified account and explicit workspace grant are required.
+                        </p>
+                    )}
+                </CardContent>
+            </Card>
+            <Card>
+                <CardHeader>
+                    <CardTitle>My requests</CardTitle>
+                    <CardDescription>Latest 100 requests in this project, scoped to your account.</CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                    {intents.length === 0 && <p className="text-sm text-muted-foreground">No requests yet.</p>}
+                    {intents.map((i) => (
+                        <div
+                            key={i.id}
+                            className="flex flex-wrap items-center justify-between gap-3 rounded-md border p-3"
+                        >
+                            <div className="min-w-0">
+                                <p className="break-all font-mono text-xs">{i.id}</p>
+                                <p className="mt-1 break-all text-xs text-muted-foreground">
+                                    Digest: {i.operation_digest}
+                                </p>
+                            </div>
+                            <div className="flex items-center gap-2">
+                                <Badge variant="secondary">
+                                    {
+                                        {
+                                            pending_approval: 'Pending approval',
+                                            cancelled: 'Cancelled',
+                                            claimed: 'Claimed',
+                                            succeeded: 'Succeeded',
+                                            failed: 'Failed',
+                                            unknown: 'Outcome unknown',
+                                        }[i.state]
+                                    }
+                                </Badge>
+                                {(i.state === 'succeeded' || i.state === 'failed') && (
+                                    <Link className="text-sm underline" href={base + '/jobs/' + i.id + '/result'}>
+                                        Result
+                                    </Link>
+                                )}
+                                {i.state === 'pending_approval' && (
+                                    <Button
+                                        variant="outline"
+                                        onClick={() => {
+                                            if (window.confirm('Cancel this pending request?'))
+                                                router.post(base + '/jobs/' + i.id + '/cancel');
+                                        }}
+                                    >
+                                        Cancel
+                                    </Button>
+                                )}
+                            </div>
+                        </div>
+                    ))}
+                </CardContent>
+            </Card>
+        </main>
+    );
+}

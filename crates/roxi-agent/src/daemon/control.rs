@@ -1,0 +1,134 @@
+//! Same-UID, local-only control channel. No remote commands, paths or credentials.
+use crate::{
+    Error, Result,
+    connections::supervisor::{State, Supervisor},
+    profiles::Store,
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+use uuid::Uuid;
+const WAIT: Duration = Duration::from_secs(2);
+const LIMIT: usize = 4096;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Request {
+    Status,
+    Connect { profile_id: Uuid },
+    Disconnect { profile_id: Uuid },
+    Retry { profile_id: Uuid },
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ProfileStatus {
+    pub id: Uuid,
+    pub enabled: bool,
+    pub state: Option<State>,
+}
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Reply {
+    pub ok: bool,
+    pub profiles: Vec<ProfileStatus>,
+    pub error: Option<String>,
+}
+pub struct Control {
+    pub listener: UnixListener,
+    path: PathBuf,
+}
+impl Control {
+    pub fn bind(store: &Store) -> Result<Self> {
+        let path = store.root().join("control.sock");
+        match std::fs::symlink_metadata(&path) {
+            Ok(m) if m.file_type().is_socket() && m.uid() == unsafe { libc::geteuid() } => std::fs::remove_file(&path)?,
+            Ok(_) => return Err(Error::Invalid),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        let listener = UnixListener::bind(&path)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(Self { listener, path })
+    }
+}
+impl Drop for Control {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+async fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
+    let mut buffer = Vec::new();
+    timeout(WAIT, async {
+        loop {
+            let byte = stream.read_u8().await?;
+            if byte == b'\n' {
+                break;
+            }
+            if buffer.len() >= LIMIT {
+                return Err(Error::Capacity);
+            }
+            buffer.push(byte);
+        }
+        Ok::<(), Error>(())
+    })
+    .await
+    .map_err(|_| Error::Transport)??;
+    serde_json::from_slice(&buffer).map_err(|_| Error::Invalid)
+}
+async fn write_frame<T: Serialize>(stream: &mut UnixStream, value: &T) -> Result<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(|_| Error::Invalid)?;
+    if bytes.len() > LIMIT {
+        return Err(Error::Capacity);
+    }
+    bytes.push(b'\n');
+    timeout(WAIT, stream.write_all(&bytes))
+        .await
+        .map_err(|_| Error::Transport)??;
+    Ok(())
+}
+pub async fn receive(stream: &mut UnixStream) -> Result<Request> {
+    if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+        return Err(Error::Authentication);
+    }
+    read_frame(stream).await
+}
+pub async fn respond(stream: &mut UnixStream, reply: &Reply) -> Result<()> {
+    write_frame(stream, reply).await
+}
+pub fn snapshot(store: &Store, sup: &Supervisor) -> Result<Vec<ProfileStatus>> {
+    store
+        .profile_ids()?
+        .into_iter()
+        .map(|id| {
+            Ok(ProfileStatus {
+                id,
+                enabled: store.enabled(id)?,
+                state: sup.state(id),
+            })
+        })
+        .collect()
+}
+pub async fn request(root: &Path, request: &Request) -> Result<Reply> {
+    let m = std::fs::symlink_metadata(root)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(Error::Invalid);
+    }
+    let path = root.join("control.sock");
+    let m = std::fs::symlink_metadata(&path)?;
+    if !m.file_type().is_socket() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+        return Err(Error::Invalid);
+    }
+    let mut stream = timeout(WAIT, UnixStream::connect(path))
+        .await
+        .map_err(|_| Error::Transport)??;
+    if stream.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+        return Err(Error::Authentication);
+    }
+    write_frame(&mut stream, request).await?;
+    read_frame(&mut stream).await
+}

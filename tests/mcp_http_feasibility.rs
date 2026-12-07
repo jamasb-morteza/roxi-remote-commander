@@ -1,0 +1,162 @@
+#![cfg(feature = "mcp-for-laravel-rust")]
+
+use laravel::{Application, config::Env, testing::MakesHttpRequests};
+use serde_json::{Value, json};
+
+const RESOURCE: &str = "https://roxi.example.invalid/api/mcp/diagnostics";
+const ISSUER: &str = "https://identity.example.invalid";
+const PATH: &str = "/api/mcp/diagnostics";
+const GOOD: &str = "Bearer fixture-verified-diagnostics";
+const DENIED: &str = "Bearer fixture-verified-no-scope";
+
+fn fixture_env() -> Env {
+    Env::from_iter([
+        ("APP_ENV", "testing"),
+        ("APP_URL", "https://roxi.example.invalid"),
+        ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+        ("DB_CONNECTION", "postgres"),
+        (
+            "DATABASE_URL",
+            "postgres://roxi_test:fixture@127.0.0.1:16432/roxi_remote_commander_testing",
+        ),
+        ("CACHE_STORE", "memory"),
+        ("SESSION_DRIVER", "memory"),
+        ("QUEUE_CONNECTION", "sync"),
+        ("BROADCAST_CONNECTION", "discard"),
+        ("MAIL_MAILER", "log"),
+        ("OTEL_SDK_DISABLED", "true"),
+        ("MCP_HTTP", "true"),
+        ("MCP_ALLOW_WRITES", "false"),
+        ("MCP_AUTHORIZATION_SERVERS", ISSUER),
+        ("MCP_SCOPES", "diagnostics.read"),
+    ])
+}
+
+fn request(method: &str, params: Value) -> Value {
+    json!({"jsonrpc":"2.0","id":1,"method":method,"params":params})
+}
+
+#[tokio::test]
+async fn isolated_http_resource_server_and_production_gate() {
+    // Test-only verifier: simulated outcomes of upstream token validation.
+    // Never use these tokens or this verifier in deployed application code.
+    mcp::authenticate_with(|token| async move {
+        match token.as_str() {
+            "fixture-verified-diagnostics" => Some(mcp::Caller::new("fixture-user").allow(["diagnostics.read"])),
+            "fixture-verified-no-scope" => Some(mcp::Caller::new("fixture-user-no-scope")),
+            _ => None,
+        }
+    });
+    // Intentionally bypass app::configure only inside the isolated test executable.
+    let app = Application::configure()
+        .replace_env(fixture_env())
+        .with_auth(|auth, _| {
+            auth.session::<laravel::model::Users<app::models::User>>();
+        })
+        .with_routing(|routing, _| {
+            routing.web(app::routes::web::routes);
+        })
+        .with_providers(|providers| {
+            providers.add(mcp::McpServiceProvider);
+            providers.add(app::mcp::provider::RoxiMcpServiceProvider);
+        })
+        .create();
+    let list = request("tools/list", json!({}));
+    let call = request(
+        "tools/call",
+        json!({"name":"service_status","arguments":{"format":"summary"}}),
+    );
+    let missing = app.post(PATH).json(&list).await;
+    missing
+        .assert_status(401)
+        .assert_header_contains("www-authenticate", "resource_metadata=");
+    for token in [
+        "fixture-expired",
+        "fixture-wrong-audience",
+        "fixture-wrong-issuer",
+        "fixture-revoked",
+        "fixture-invalid-signature",
+    ] {
+        app.post(PATH)
+            .header("authorization", format!("Bearer {token}"))
+            .json(&list)
+            .await
+            .assert_status(401);
+    }
+    app.post(PATH)
+        .header("authorization", DENIED)
+        .json(&call)
+        .await
+        .assert_status(403)
+        .assert_header_contains("www-authenticate", "insufficient_scope");
+    app.post(PATH)
+        .header("authorization", GOOD)
+        .header("origin", "https://untrusted.example.invalid")
+        .json(&list)
+        .await
+        .assert_status(403);
+    let default_list = app.post("/api/mcp").header("authorization", DENIED).json(&list).await;
+    default_list.assert_ok();
+    assert_eq!(default_list.json()["result"]["tools"], json!([]));
+    let default_call = app
+        .post("/api/mcp")
+        .header("authorization", DENIED)
+        .json(&call)
+        .await
+        .json();
+    assert!(default_call.get("error").is_some() || default_call["result"]["isError"] == true);
+    let metadata = app
+        .get("/.well-known/oauth-protected-resource/api/mcp/diagnostics")
+        .await;
+    metadata.assert_ok();
+    assert_eq!(metadata.json()["resource"], RESOURCE);
+    assert_eq!(metadata.json()["authorization_servers"], json!([ISSUER]));
+    assert_eq!(metadata.json()["scopes_supported"], json!(["diagnostics.read"]));
+    let init = app
+        .post(PATH)
+        .header("authorization", GOOD)
+        .json(request(
+            "initialize",
+            json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"fixture","version":"1"}}),
+        ))
+        .await;
+    init.assert_ok();
+    assert_eq!(init.json()["result"]["protocolVersion"], "2025-11-25");
+    let tools = app.post(PATH).header("authorization", GOOD).json(&list).await;
+    tools.assert_ok();
+    let body = tools.json();
+    let tools = body["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "service_status");
+    assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
+    let result = app.post(PATH).header("authorization", GOOD).json(&call).await;
+    result.assert_ok();
+    assert_eq!(
+        result.json()["result"]["structuredContent"]["remote_execution_enabled"],
+        false
+    );
+    let unknown = app
+        .post(PATH)
+        .header("authorization", GOOD)
+        .json(request("tools/call", json!({"name":"start_process","arguments":{}})))
+        .await
+        .json();
+    assert!(unknown.get("error").is_some() || unknown["result"]["isError"] == true);
+    let modern = app.post(PATH).header("authorization", GOOD)
+        .header("mcp-protocol-version", "2026-07-28").header("mcp-method", "tools/list")
+        .json(request("tools/list", json!({"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}))).await;
+    modern.assert_ok();
+    assert_eq!(modern.json()["result"]["tools"][0]["name"], "service_status");
+    let mismatched = app.post(PATH).header("authorization", GOOD)
+        .header("mcp-protocol-version", "2026-07-28").header("mcp-method", "tools/call")
+        .json(request("tools/list", json!({"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}))).await;
+    mismatched.assert_status(400);
+    // The production builder retains hard overrides regardless of provided environment.
+    let gated = app::configure().replace_env(fixture_env()).create();
+    gated
+        .post(PATH)
+        .header("authorization", GOOD)
+        .json(&call)
+        .await
+        .assert_status(404);
+}

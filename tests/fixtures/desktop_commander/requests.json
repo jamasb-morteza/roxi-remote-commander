@@ -1,0 +1,12 @@
+{
+  "provenance": "Synthetic fixtures patterned on observed argument fields; no private transcript or real command output.",
+  "cases": [
+    {"tool":"start_process","arguments":{"command":"printf 'fixture'","timeout_ms":3000}},
+    {"tool":"read_process_output","arguments":{"pid":1234,"offset":0,"length":20,"timeout_ms":3000}},
+    {"tool":"read_process_output","arguments":{"pid":1234,"offset":-5,"length":5}},
+    {"tool":"read_file","arguments":{"path":"/workspace/example.txt","offset":0,"length":10}},
+    {"tool":"write_file","arguments":{"path":"/workspace/example.txt","content":"fixture\n","mode":"rewrite"}},
+    {"tool":"get_config","arguments":{}},
+    {"tool":"list_sessions","arguments":{}}
+  ]
+}

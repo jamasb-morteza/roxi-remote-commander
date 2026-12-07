@@ -1,0 +1,194 @@
+//! Isolated TLS WebSocket heartbeat relay. No job dispatch or production listener.
+use crate::domains::{
+    connections::{
+        actions::{open_session, session_liveness},
+        dto::session::{SessionIdentity, Welcome},
+    },
+    devices::{
+        dto::heartbeat::{
+            HEARTBEAT_INTERVAL_SECS, Heartbeat, HeartbeatBody, MAX_FRAME_BYTES, OFFLINE_THRESHOLD_SECS,
+            PROTOCOL_VERSION,
+        },
+        services::session_fence::SessionFence,
+    },
+};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
+use std::{
+    io,
+    time::{Duration, Instant},
+};
+use tokio::{
+    net::{TcpListener, TcpStream},
+    time::{MissedTickBehavior, interval, timeout},
+};
+use tokio_rustls::{TlsAcceptor, rustls::ProtocolVersion, server::TlsStream};
+use tokio_tungstenite::{
+    WebSocketStream, accept_hdr_async_with_config,
+    tungstenite::{
+        Message,
+        handshake::server::{ErrorResponse, Request, Response},
+        http::{HeaderValue, StatusCode},
+        protocol::WebSocketConfig,
+    },
+};
+use uuid::Uuid;
+
+pub const SUBPROTOCOL: &str = "roxi.device.v1";
+pub const MAX_CONNECTIONS: usize = 32;
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+type Socket = WebSocketStream<TlsStream<TcpStream>>;
+fn refusal(status: StatusCode) -> ErrorResponse {
+    tokio_tungstenite::tungstenite::http::Response::builder()
+        .status(status)
+        .body(Some("Connection rejected".into()))
+        .expect("static response")
+}
+
+/// Only an ephemeral loopback Testing listener may serve this transport prototype.
+pub async fn serve(listener: TcpListener, tls: TlsAcceptor) -> io::Result<()> {
+    if laravel::config().app.env.as_str() != "testing" || !listener.local_addr()?.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "isolated test relay only",
+        ));
+    }
+    let mut connections = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+         accepted=listener.accept(), if connections.len()<MAX_CONNECTIONS=>{
+          let (stream,peer)=accepted?;
+          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone()));}
+         },
+         _=connections.next(), if !connections.is_empty()=>{},
+        }
+    }
+}
+async fn handle_connection(stream: TcpStream, tls: TlsAcceptor) {
+    let Ok(Ok(stream)) = timeout(IO_TIMEOUT, tls.accept(stream)).await else {
+        return;
+    };
+    if stream.get_ref().1.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
+        return;
+    }
+    let mut token = None;
+    let config = WebSocketConfig::default()
+        .read_buffer_size(4096)
+        .write_buffer_size(4096)
+        .max_write_buffer_size(MAX_FRAME_BYTES + 8192)
+        .max_message_size(Some(MAX_FRAME_BYTES))
+        .max_frame_size(Some(MAX_FRAME_BYTES));
+    let handshake = accept_hdr_async_with_config(
+        stream,
+        |req: &Request, mut resp: Response| {
+            if req.uri().path_and_query().map(|p| p.as_str()) != Some("/agent/v1/connect")
+                || req.headers().contains_key("origin")
+            {
+                return Err(refusal(StatusCode::FORBIDDEN));
+            }
+            if req
+                .headers()
+                .get("sec-websocket-protocol")
+                .and_then(|v| v.to_str().ok())
+                != Some(SUBPROTOCOL)
+            {
+                return Err(refusal(StatusCode::BAD_REQUEST));
+            }
+            let Some(value) = req
+                .headers()
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+            else {
+                return Err(refusal(StatusCode::UNAUTHORIZED));
+            };
+            if value.len() != 64
+                || !value.bytes().all(|b| b.is_ascii_hexdigit())
+                || req.headers().get_all("authorization").iter().count() != 1
+            {
+                return Err(refusal(StatusCode::UNAUTHORIZED));
+            }
+            token = Some(value.to_owned());
+            resp.headers_mut()
+                .insert("sec-websocket-protocol", HeaderValue::from_static(SUBPROTOCOL));
+            Ok(resp)
+        },
+        Some(config),
+    );
+    let Ok(Ok(mut socket)) = timeout(IO_TIMEOUT, handshake).await else {
+        return;
+    };
+    let Some(token) = token.take() else { return };
+    // The upgrade may succeed, but no application message is accepted until DB authentication.
+    let Ok(Ok(session)) = timeout(IO_TIMEOUT, open_session::execute(&token)).await else {
+        let _ = timeout(IO_TIMEOUT, socket.close(None)).await;
+        return;
+    };
+    drop(token);
+    tracing::info!(target:"roxi::connection",device_id=%session.device_id,session_id=%session.session_id,generation=session.generation,"device_session_opened");
+    let reason = run_session(&mut socket, &session).await;
+    let _ = timeout(IO_TIMEOUT, session_liveness::close(&session, reason)).await;
+    let _ = timeout(IO_TIMEOUT, socket.close(None)).await;
+    tracing::info!(target:"roxi::connection",device_id=%session.device_id,session_id=%session.session_id,reason,"device_session_closed");
+}
+async fn run_session(socket: &mut Socket, s: &SessionIdentity) -> &'static str {
+    let Ok(session_id) = Uuid::parse_str(&s.session_id) else {
+        return "protocol_error";
+    };
+    let Ok(generation) = u64::try_from(s.generation) else {
+        return "protocol_error";
+    };
+    let Ok(mut fence) = SessionFence::new(session_id, generation, Instant::now()) else {
+        return "protocol_error";
+    };
+    let welcome = Welcome {
+        version: PROTOCOL_VERSION,
+        session_id: s.session_id.clone(),
+        generation: s.generation,
+        heartbeat_interval_secs: HEARTBEAT_INTERVAL_SECS,
+        offline_threshold_secs: OFFLINE_THRESHOLD_SECS,
+        remote_execution_enabled: false,
+    };
+    let Ok(welcome) = serde_json::to_string(&welcome) else {
+        return "protocol_error";
+    };
+    if !matches!(
+        timeout(IO_TIMEOUT, socket.send(Message::Text(welcome.into()))).await,
+        Ok(Ok(()))
+    ) {
+        return "transport_error";
+    }
+    let mut check = interval(Duration::from_secs(2));
+    check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut window = Instant::now();
+    let mut messages = 0u32;
+    loop {
+        tokio::select! {
+         biased;
+         _=check.tick()=>{
+          if !fence.is_online(Instant::now()){return "timeout";}
+          if !matches!(timeout(IO_TIMEOUT,session_liveness::is_current(s)).await,Ok(Ok(true))){return "authorization_lost";}
+         },
+         incoming=socket.next()=>{
+          if window.elapsed()>=Duration::from_secs(1){window=Instant::now();messages=0;}
+          messages+=1;if messages>10{return "protocol_error";}
+          match incoming {
+           Some(Ok(Message::Text(text)))=>{
+            if !fence.is_online(Instant::now()){return "timeout";}
+            let Ok(mut frame)=serde_json::from_str::<Heartbeat>(&text) else{return "protocol_error"};
+            if fence.accept(frame,generation,Instant::now()).is_err(){return "protocol_error";}
+            let Ok(sequence)=i64::try_from(frame.sequence) else{return "protocol_error"};
+            if !matches!(timeout(IO_TIMEOUT,session_liveness::heartbeat(s,sequence)).await,Ok(Ok(()))){return "authorization_lost";}
+            frame.body=HeartbeatBody::HeartbeatAck;
+            let Ok(reply)=serde_json::to_string(&frame) else{return "protocol_error"};
+            if !matches!(timeout(IO_TIMEOUT,socket.send(Message::Text(reply.into()))).await,Ok(Ok(()))){return "transport_error";}
+           },
+           Some(Ok(Message::Ping(_)))=>{if !matches!(timeout(IO_TIMEOUT,socket.flush()).await,Ok(Ok(()))){return "transport_error";}},
+           Some(Ok(Message::Pong(_)))=>{},
+           Some(Ok(Message::Close(_)))|None=>return "disconnected",
+           Some(Ok(_))=>return "protocol_error",
+           Some(Err(_))=>return "transport_error",
+          }
+         }
+        }
+    }
+}

@@ -1,0 +1,96 @@
+name: CI
+
+on:
+    push:
+        branches: [main, master, 0.x]
+    pull_request:
+
+permissions:
+    contents: read
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.ref }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+    rust:
+        name: Rust
+        runs-on: ubuntu-latest
+        services:
+            postgres:
+                image: postgres:18-alpine
+                env:
+                    POSTGRES_PASSWORD: password
+                    POSTGRES_DB: roxi_remote_commander_testing
+                    POSTGRES_USER: roxi_test
+                ports:
+                    - 5432:5432
+                options: >-
+                    --health-cmd "pg_isready -U roxi_test"
+                    --health-interval 5s
+                    --health-timeout 5s
+                    --health-retries 10
+        env:
+            CARGO_TERM_COLOR: always
+            CARGO_INCREMENTAL: 0
+            # Override .cargo/config.toml's shared local build-dir for rust-cache...
+            CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+            DATABASE_URL: postgres://roxi_test:password@127.0.0.1:5432/roxi_remote_commander_testing
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: rustfmt, clippy
+
+            - name: Check formatting
+              run: cargo fmt --check
+
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  cache-on-failure: true
+
+            - name: Lint
+              run: cargo clippy --all-targets --features mcp-for-laravel-rust -- -D warnings
+
+            - name: Test
+              run: cargo test --locked --features mcp-for-laravel-rust
+
+    agent:
+        name: Native Rust Agent (Linux)
+        runs-on: ubuntu-latest
+        defaults:
+            run:
+                working-directory: crates/roxi-agent
+        steps:
+            - uses: actions/checkout@v7
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: rustfmt
+            - name: Check formatting
+              run: cargo fmt --all -- --check
+            - name: Test native agent and local TLS protocol fixture
+              run: cargo test --locked -j 1
+
+    frontend:
+        name: Frontend
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: actions/setup-node@v7
+              with:
+                  node-version: 24
+                  cache: npm
+
+            - name: Install dependencies
+              run: npm ci
+
+            - name: Typecheck
+              run: npm run types:check
+
+            - name: Lint and format
+              run: npm run check
+
+            - name: Build assets
+              run: npm run build

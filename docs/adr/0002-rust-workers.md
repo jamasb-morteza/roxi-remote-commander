@@ -1,0 +1,11 @@
+# ADR-0002: Native Rust workers
+
+Status: accepted architecture; runtime implementation and verification pending.
+
+All project-owned backend workers and device agents must be native Rust binaries or Rust subcommands. Use the Laravel Rust native queue worker (`cargo run -- queue:work` in development; compiled `roxi-remote-commander queue:work` in deployment). Do not implement PHP, Node.js or Python workers. Node.js is limited to frontend tooling, optional frontend SSR and development orchestration; it is not required for worker/agent execution. External user-authorized commands are not worker implementations.
+
+Use Laravel Rust queues/workflows where suitable, PostgreSQL for authoritative durable job state and audit, and Rust/Tokio for connection handling, bounded asynchronous execution and agent-side operations. Keep transport delivery separate from domain job lifecycle. Begin with the framework-supported PostgreSQL-backed database queue if verified in version-matched docs; Redis is optional if required by workload. Do not invent a second queue framework without an ADR.
+
+Server queue jobs are thin adapters in `src/domains/<domain>/jobs/`; they call typed DTOs and shared actions, use scoped actor/device context, and re-check policy at execution. Scheduler/console commands and MCP handlers reuse the same actions. Device agent is a separately deployable native Rust binary with its own local execution policy and journal; it is not the server queue consumer. Shared protocol types must not depend on Laravel or the frontend. Initial deployment uses separate unprivileged services for web and queue worker, with scheduler/relay separation where justified.
+
+Requirements: bounded concurrency, backpressure, heartbeat, graceful shutdown, retry policy by operation, leases/fencing, idempotency, durable output cursors, reconciliation on uncertain outcome, cancellation, structured errors, metrics and redacted audit. Do not blindly retry remote side effects. Keep signing keys/tokens out of queued payloads and logs. Verify native binaries on Linux, isolated database integration tests, crash/restart recovery, authorization and service lifecycle before marking the worker implementation complete.

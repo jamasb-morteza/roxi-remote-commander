@@ -1,0 +1,12 @@
+[Unit]
+Description=Roxi Remote Commander development web service
+Requires=roxi-commander-postgres.service
+After=roxi-commander-postgres.service
+[Service]
+Type=simple
+WorkingDirectory=/opt/roxi-remote-commander
+ExecStart=/opt/roxi-remote-commander/target/debug/roxi-remote-commander serve --host 127.0.0.1 --port 18740
+Restart=on-failure
+NoNewPrivileges=true
+[Install]
+WantedBy=default.target

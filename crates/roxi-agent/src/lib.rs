@@ -1,0 +1,36 @@
+#![cfg(target_os = "linux")]
+pub mod connections;
+pub mod journal;
+pub mod profiles;
+pub mod resources;
+pub mod scheduler;
+pub type Result<T> = std::result::Result<T, Error>;
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("local I/O failed")]
+    Io(#[from] std::io::Error),
+    #[error("local journal failed")]
+    Db(#[from] sqlx::Error),
+    #[error("invalid or unauthorized input")]
+    Invalid,
+    #[error("resource capacity exceeded")]
+    Capacity,
+    #[error("conflicting state")]
+    Conflict,
+    #[error("sandbox command did not complete successfully; see JSON receipt")]
+    ProcessExited,
+    #[error("transport unavailable")]
+    Transport,
+    #[error("authentication rejected")]
+    Authentication,
+    #[error("unsupported or unsafe isolation")]
+    Isolation,
+}
+
+pub mod filesystem;
+
+pub mod daemon;
+
+pub mod process;
+
+pub mod jobs;

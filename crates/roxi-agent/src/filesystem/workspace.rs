@@ -1,0 +1,382 @@
+//! Local, operator-selected read-only workspace. Never derive roots from remote input.
+use crate::{Error, Result};
+use serde::Serialize;
+use std::{
+    ffi::CString,
+    fs::{File, OpenOptions},
+    io::Read,
+    os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{MetadataExt, OpenOptionsExt},
+        },
+    },
+    path::{Component, Path},
+};
+const MAX_FILE: usize = 1024 * 1024;
+const MAX_SCAN: usize = 8 * MAX_FILE;
+const MAX_HITS: usize = 200;
+const MAX_LINE: usize = 4096;
+// Linux openat2 ABI, using kernel-enforced resolution relative to a pinned directory FD.
+#[repr(C)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+const NO_XDEV: u64 = 0x01;
+const NO_MAGICLINKS: u64 = 0x02;
+const NO_SYMLINKS: u64 = 0x04;
+const BENEATH: u64 = 0x08;
+pub struct Workspace {
+    root: File,
+}
+#[derive(Debug, Serialize)]
+pub struct FilePage {
+    pub path: String,
+    pub bytes: usize,
+    pub revision: String,
+    pub content: String,
+}
+#[derive(Debug, Serialize)]
+pub struct SearchHit {
+    pub path: String,
+    pub line: usize,
+    pub text: String,
+}
+#[derive(Debug, Serialize)]
+pub struct SearchResult {
+    pub hits: Vec<SearchHit>,
+    pub files_scanned: usize,
+    pub bytes_scanned: usize,
+    pub truncated: bool,
+}
+impl Workspace {
+    /// Trust boundary: called only by a local operator or a future verified local binding registry.
+    pub fn open(root: &Path) -> Result<Self> {
+        if !root.is_absolute() {
+            return Err(Error::Invalid);
+        }
+        let root = std::fs::canonicalize(root)?;
+        if root == Path::new("/") {
+            return Err(Error::Invalid);
+        }
+        // Resolve every canonical component using the kernel, not just the final component.
+        let base = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+            .open("/")?;
+        let path = CString::new(
+            root.strip_prefix("/")
+                .map_err(|_| Error::Invalid)?
+                .as_os_str()
+                .as_bytes(),
+        )
+        .map_err(|_| Error::Invalid)?;
+        let how = OpenHow {
+            flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+            mode: 0,
+            resolve: NO_SYMLINKS | NO_MAGICLINKS | BENEATH,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                base.as_raw_fd(),
+                path.as_ptr(),
+                &how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(Self {
+            root: unsafe { File::from_raw_fd(fd as i32) },
+        })
+    }
+    fn open_file(&self, path: &str) -> Result<File> {
+        if path.is_empty()
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+            || Path::new(path).components().any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(Error::Invalid);
+        }
+        let name = CString::new(Path::new(path).as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
+        let how = OpenHow {
+            flags: (libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+            mode: 0,
+            resolve: NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.root.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENOSYS) {
+                return Err(Error::Isolation);
+            }
+            return Err(e.into());
+        }
+        let f = unsafe { File::from_raw_fd(fd as i32) };
+        let m = f.metadata()?;
+        if !m.is_file() || m.nlink() != 1 || m.dev() != self.root.metadata()?.dev() {
+            return Err(Error::Invalid);
+        }
+        // Open the already inspected inode, not a path that can be swapped after validation.
+        let readable = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{}", f.as_raw_fd()))?;
+        let reopened = readable.metadata()?;
+        if !reopened.is_file() || reopened.ino() != m.ino() || reopened.dev() != m.dev() || reopened.nlink() != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(readable)
+    }
+    pub fn read(&self, path: &str) -> Result<FilePage> {
+        let f = self.open_file(path)?;
+        let before = f.metadata()?;
+        if before.len() > MAX_FILE as u64 {
+            return Err(Error::Capacity);
+        }
+        let mut data = Vec::new();
+        (&f).take(MAX_FILE as u64 + 1).read_to_end(&mut data)?;
+        let after = f.metadata()?;
+        if data.len() > MAX_FILE {
+            return Err(Error::Capacity);
+        }
+        if before.len() != after.len()
+            || before.mtime() != after.mtime()
+            || before.mtime_nsec() != after.mtime_nsec()
+            || before.ctime() != after.ctime()
+            || before.ctime_nsec() != after.ctime_nsec()
+            || after.nlink() != 1
+        {
+            return Err(Error::Conflict);
+        }
+        let revision = hex::encode(ring::digest::digest(&ring::digest::SHA256, &data));
+        let bytes = data.len();
+        let content = String::from_utf8(data).map_err(|_| Error::Invalid)?;
+        Ok(FilePage {
+            path: path.into(),
+            bytes,
+            revision,
+            content,
+        })
+    }
+    /// Bounded literal search over explicitly listed files; no recursive walk or external commands.
+    pub fn search(&self, paths: &[String], query: &str) -> Result<SearchResult> {
+        if paths.is_empty()
+            || paths.len() > 100
+            || query.is_empty()
+            || query.len() > 256
+            || query.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid);
+        }
+        let mut result = SearchResult {
+            hits: vec![],
+            files_scanned: 0,
+            bytes_scanned: 0,
+            truncated: false,
+        };
+        for path in paths {
+            if result.bytes_scanned > MAX_SCAN - MAX_FILE {
+                result.truncated = true;
+                break;
+            }
+            let page = self.read(path)?;
+            result.files_scanned += 1;
+            result.bytes_scanned += page.bytes;
+            for (line, text) in page.content.lines().enumerate() {
+                if text.contains(query) {
+                    if result.hits.len() >= MAX_HITS {
+                        result.truncated = true;
+                        return Ok(result);
+                    }
+                    let mut end = text.len().min(MAX_LINE);
+                    while !text.is_char_boundary(end) {
+                        end -= 1
+                    }
+                    if end < text.len() {
+                        result.truncated = true
+                    }
+                    result.hits.push(SearchHit {
+                        path: path.clone(),
+                        line: line + 1,
+                        text: text[..end].into(),
+                    });
+                }
+            }
+        }
+        Ok(result)
+    }
+}
+
+/// Only for operator-controlled directories with cooperative writers. This is not a remote
+/// write authorization mechanism or protection from hostile same-UID filesystem mutation.
+#[derive(Debug, Serialize)]
+pub struct EditReceipt {
+    pub path: String,
+    pub bytes: usize,
+    pub revision: String,
+}
+struct Staged<'a> {
+    parent: &'a File,
+    name: CString,
+}
+impl Drop for Staged<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0);
+        }
+    }
+}
+impl Workspace {
+    fn parent_for_edit(&self, path: &str) -> Result<(File, String)> {
+        if path.is_empty()
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+            || path.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+        {
+            return Err(Error::Invalid);
+        }
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let dir = if parent.is_empty() {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+                .open(format!("/proc/self/fd/{}", self.root.as_raw_fd()))?
+        } else {
+            let p = CString::new(parent).map_err(|_| Error::Invalid)?;
+            let how = OpenHow {
+                flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+                mode: 0,
+                resolve: NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH,
+            };
+            let fd = unsafe {
+                libc::syscall(
+                    libc::SYS_openat2,
+                    self.root.as_raw_fd(),
+                    p.as_ptr(),
+                    &how,
+                    std::mem::size_of::<OpenHow>(),
+                )
+            };
+            if fd < 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            unsafe { File::from_raw_fd(fd as i32) }
+        };
+        let m = dir.metadata()?;
+        if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 || m.dev() != self.root.metadata()?.dev() {
+            return Err(Error::Isolation);
+        }
+        // All Roxi local writers targeting this directory share the same inode advisory lock.
+        if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::Conflict);
+        }
+        Ok((dir, name.into()))
+    }
+    /// None is create-only. Some(revision) is replace-only, with an explicit expected SHA256.
+    /// The supplied content must be UTF-8. Existing nonstandard metadata is rejected rather
+    /// than silently lost. This is cooperative CAS; a non-cooperating writer can still race.
+    pub fn edit_local(&self, path: &str, expected: Option<&str>, content: &str) -> Result<EditReceipt> {
+        use std::io::Write;
+        if content.len() > MAX_FILE {
+            return Err(Error::Capacity);
+        }
+        if expected.is_some_and(|s| s.len() != 64 || !s.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+        {
+            return Err(Error::Invalid);
+        }
+        let (parent, name) = self.parent_for_edit(path)?;
+        let dest = CString::new(name.as_str()).map_err(|_| Error::Invalid)?;
+        let dir = Workspace {
+            root: parent.try_clone()?,
+        };
+        let mut prior = None;
+        let mut mode = 0o600;
+        if let Some(revision) = expected {
+            let f = dir.open_file(&name)?;
+            let m = f.metadata()?;
+            if m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o7022 != 0 {
+                return Err(Error::Isolation);
+            }
+            if unsafe { libc::flistxattr(f.as_raw_fd(), std::ptr::null_mut(), 0) } != 0 {
+                return Err(Error::Isolation);
+            }
+            let p = dir.read(&name)?;
+            if p.revision != revision {
+                return Err(Error::Conflict);
+            }
+            mode = m.mode() & 0o777;
+            prior = Some((m.ino(), m.dev(), m.uid(), m.gid(), m.mode()));
+        }
+        let temp = CString::new(format!(".roxi-edit-{}", uuid::Uuid::new_v4())).map_err(|_| Error::Invalid)?;
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                temp.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let staged = Staged {
+            parent: &parent,
+            name: temp,
+        };
+        let mut f = unsafe { File::from_raw_fd(fd) };
+        f.write_all(content.as_bytes())?;
+        if let Some((_, _, _, gid, _)) = prior {
+            if f.metadata()?.gid() != gid {
+                return Err(Error::Isolation);
+            }
+        }
+        if unsafe { libc::fchmod(f.as_raw_fd(), mode) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        f.sync_all()?;
+        if let Some((ino, dev, uid, gid, old_mode)) = prior {
+            let old = dir.open_file(&name)?;
+            let m = old.metadata()?;
+            if (m.ino(), m.dev(), m.uid(), m.gid(), m.mode()) != (ino, dev, uid, gid, old_mode)
+                || dir.read(&name)?.revision.as_str() != expected.unwrap()
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        let flags = if prior.is_some() { 0 } else { libc::RENAME_NOREPLACE };
+        let result = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                parent.as_raw_fd(),
+                staged.name.as_ptr(),
+                parent.as_raw_fd(),
+                dest.as_ptr(),
+                flags,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // A failure here means the rename happened but durability is uncertain. Caller must re-read.
+        parent.sync_all()?;
+        Ok(EditReceipt {
+            path: path.into(),
+            bytes: content.len(),
+            revision: hex::encode(ring::digest::digest(&ring::digest::SHA256, content.as_bytes())),
+        })
+    }
+}

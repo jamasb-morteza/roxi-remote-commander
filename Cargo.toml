@@ -1,0 +1,39 @@
+[package]
+name = "roxi-remote-commander"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+publish = false
+
+# Keep `app` as the library name when renaming the package.
+[lib]
+name = "app"
+
+[dependencies]
+futures-util = { version = "0.3.34", features = ["sink"] }
+hex = "0.4.3"
+laravel-rust = { version = "0.2", features = ["database-postgres", "redis", "sqs"] }
+mcp-for-laravel-rust = { version = "=2.0.0", optional = true }
+mimalloc = "0.1"
+ring = "0.17.14"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "sync", "time"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-native-roots"] }
+tracing = "0.1"
+uuid = { version = "1.29.3", features = ["serde"] }
+
+# Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[features]
+mcp-for-laravel-rust = ["dep:mcp-for-laravel-rust"]
+
+[dev-dependencies]
+roxi-agent = { path = "crates/roxi-agent" }

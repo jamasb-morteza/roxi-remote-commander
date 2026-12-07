@@ -1,0 +1,17 @@
+[Unit]
+Description=Roxi Remote Commander native Rust maintenance scheduler
+Requires=roxi-commander-postgres.service
+After=roxi-commander-postgres.service
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/roxi-remote-commander
+ExecStart=/opt/roxi-remote-commander/target/debug/roxi-remote-commander schedule:work
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,329 @@
+use crate::{Error, Result};
+use sqlx::{
+    SqlitePool,
+    sqlite::{SqliteConnectOptions, SqlitePoolOptions},
+};
+use std::{
+    fs::{File, OpenOptions},
+    os::fd::AsRawFd,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+};
+use uuid::Uuid;
+const MAX_JOBS: i64 = 10000;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobIdentity {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub actor_id: u64,
+}
+impl JobIdentity {
+    fn validate(&self) -> Result<i64> {
+        if self.id.is_nil() || self.project_id.is_nil() || self.workspace_id.is_nil() || self.actor_id == 0 {
+            return Err(Error::Invalid);
+        }
+        i64::try_from(self.actor_id).map_err(|_| Error::Invalid)
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalState {
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+impl TerminalState {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub state: TerminalState,
+    pub exit_code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub truncated: bool,
+}
+impl Receipt {
+    fn validate(&self) -> Result<()> {
+        if self.stdout.len() + self.stderr.len() > 65536 {
+            return Err(Error::Capacity);
+        }
+        if self.state == TerminalState::Succeeded && self.exit_code != Some(0)
+            || self.state == TerminalState::Failed && self.exit_code == Some(0)
+            || self.state == TerminalState::Cancelled && self.exit_code.is_some()
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(())
+    }
+}
+pub struct Journal {
+    pool: SqlitePool,
+    profile: Uuid,
+    _lock: File,
+}
+impl Journal {
+    pub async fn open(dir: &Path, profile: Uuid) -> Result<Self> {
+        let m = std::fs::symlink_metadata(dir)?;
+        if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
+            return Err(Error::Invalid);
+        }
+        if dir.file_name().and_then(|v| v.to_str()) != Some(profile.to_string().as_str()) {
+            return Err(Error::Invalid);
+        }
+        let path = dir.join("journal.sqlite");
+        let f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)?;
+        let m = f.metadata()?;
+        if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 || m.nlink() != 1 {
+            return Err(Error::Invalid);
+        }
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(Error::Conflict);
+        }
+
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .foreign_keys(true)
+                    .pragma("max_page_count", "8192")
+                    .pragma("journal_mode", "DELETE")
+                    .pragma("synchronous", "FULL")
+                    .busy_timeout(std::time::Duration::from_secs(3)),
+            )
+            .await?;
+        sqlx::query("PRAGMA max_page_count=8192").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS metadata (id INTEGER PRIMARY KEY CHECK(id=1),profile TEXT NOT NULL)")
+            .execute(&pool)
+            .await?;
+        sqlx::query("INSERT OR IGNORE INTO metadata(id,profile) VALUES(1,?)")
+            .bind(profile.to_string())
+            .execute(&pool)
+            .await?;
+        let bound: String = sqlx::query_scalar("SELECT profile FROM metadata WHERE id=1")
+            .fetch_one(&pool)
+            .await?;
+        if bound != profile.to_string() {
+            return Err(Error::Invalid);
+        }
+        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY,project_id TEXT NOT NULL,workspace_id TEXT NOT NULL,actor_id INTEGER NOT NULL CHECK(actor_id>0),digest TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('accepted','running','unknown','succeeded','failed','cancelled')))").execute(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS jobs_actor_scope ON jobs(project_id,actor_id,state)")
+            .execute(&pool)
+            .await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS metrics (seq INTEGER PRIMARY KEY AUTOINCREMENT,body TEXT NOT NULL CHECK(length(body)<=16384))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS job_receipts (job_id TEXT PRIMARY KEY REFERENCES jobs(id),body TEXT NOT NULL CHECK(length(body)<=400000))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS job_audit (seq INTEGER PRIMARY KEY AUTOINCREMENT,job_id TEXT NOT NULL REFERENCES jobs(id),event TEXT NOT NULL CHECK(event IN ('accepted','running','unknown','succeeded','failed','cancelled')),created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))").execute(&pool).await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS job_audit_job_seq ON job_audit(job_id,seq)")
+            .execute(&pool)
+            .await?;
+        Ok(Self {
+            pool,
+            profile,
+            _lock: f,
+        })
+    }
+    pub async fn close(self) {
+        self.pool.close().await;
+    }
+    pub fn profile(&self) -> Uuid {
+        self.profile
+    }
+    /// Only the execution owner may call this on startup, never on a socket reconnect.
+    pub async fn recover_after_process_restart(&self) -> Result<u64> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "INSERT INTO job_audit(job_id,event) SELECT id,'unknown' FROM jobs WHERE state IN ('accepted','running')",
+        )
+        .execute(&mut *tx)
+        .await?;
+        let n = sqlx::query("UPDATE jobs SET state='unknown' WHERE state IN ('accepted','running')")
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        tx.commit().await?;
+        Ok(n)
+    }
+    pub async fn accept(&self, job: JobIdentity, digest: &str) -> Result<String> {
+        let actor = job.validate()?;
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Invalid);
+        }
+        let digest = digest.to_ascii_lowercase();
+        let id = job.id.to_string();
+        let project = job.project_id.to_string();
+        let workspace = job.workspace_id.to_string();
+        let mut tx = self.pool.begin().await?;
+        let existing: Option<(String, String, i64, String, String)> =
+            sqlx::query_as("SELECT project_id,workspace_id,actor_id,digest,state FROM jobs WHERE id=?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if let Some((p, w, a, old, state)) = existing {
+            if p != project || w != workspace || a != actor || old != digest {
+                return Err(Error::Conflict);
+            }
+            tx.commit().await?;
+            return Ok(state);
+        }
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
+            .fetch_one(&mut *tx)
+            .await?;
+        if count >= MAX_JOBS {
+            return Err(Error::Capacity);
+        }
+        sqlx::query("INSERT INTO jobs(id,project_id,workspace_id,actor_id,digest,state) VALUES(?,?,?,?,?,'accepted')")
+            .bind(id)
+            .bind(project)
+            .bind(workspace)
+            .bind(actor)
+            .bind(digest)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO job_audit(job_id,event) VALUES(?,'accepted')")
+            .bind(job.id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok("accepted".into())
+    }
+    pub async fn mark_running(&self, job: JobIdentity) -> Result<()> {
+        let actor = job.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let n=sqlx::query("UPDATE jobs SET state='running' WHERE id=? AND project_id=? AND workspace_id=? AND actor_id=? AND state='accepted'").bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor).execute(&mut *tx).await?.rows_affected();
+        if n != 1 {
+            return Err(Error::Conflict);
+        }
+        sqlx::query("INSERT INTO job_audit(job_id,event) VALUES(?,'running')")
+            .bind(job.id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    /// Only a trusted local execution owner may submit a verified terminal result.
+    /// Unknown outcomes cannot be overwritten by this method.
+    pub async fn complete(&self, job: JobIdentity, receipt: &Receipt) -> Result<()> {
+        let actor = job.validate()?;
+        receipt.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let state: Option<String> =
+            sqlx::query_scalar("SELECT state FROM jobs WHERE id=? AND project_id=? AND workspace_id=? AND actor_id=?")
+                .bind(job.id.to_string())
+                .bind(job.project_id.to_string())
+                .bind(job.workspace_id.to_string())
+                .bind(actor)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let state = state.ok_or(Error::Invalid)?;
+        let body = serde_json::to_string(receipt).map_err(|_| Error::Invalid)?;
+        if state == receipt.state.as_str() {
+            let existing: Option<String> = sqlx::query_scalar("SELECT body FROM job_receipts WHERE job_id=?")
+                .bind(job.id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+            if existing.as_deref() != Some(&body) {
+                return Err(Error::Conflict);
+            }
+            tx.commit().await?;
+            return Ok(());
+        }
+        if state != "running" {
+            return Err(Error::Conflict);
+        }
+        sqlx::query("INSERT INTO job_receipts(job_id,body) VALUES(?,?)")
+            .bind(job.id.to_string())
+            .bind(body)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE jobs SET state=? WHERE id=?")
+            .bind(receipt.state.as_str())
+            .bind(job.id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("INSERT INTO job_audit(job_id,event) VALUES(?,?)")
+            .bind(job.id.to_string())
+            .bind(receipt.state.as_str())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn receipt_bound(&self, job: JobIdentity, digest: &str) -> Result<Option<Receipt>> {
+        let actor = job.validate()?;
+        let body:Option<String>=sqlx::query_scalar("SELECT r.body FROM job_receipts r JOIN jobs j ON j.id=r.job_id WHERE j.id=? AND j.project_id=? AND j.workspace_id=? AND j.actor_id=? AND j.digest=?").bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor).bind(digest).fetch_optional(&self.pool).await?;
+        body.map(|v| serde_json::from_str(&v).map_err(|_| Error::Invalid))
+            .transpose()
+    }
+    pub async fn receipt(&self, job: JobIdentity) -> Result<Option<Receipt>> {
+        let actor = job.validate()?;
+        let body:Option<String>=sqlx::query_scalar("SELECT r.body FROM job_receipts r JOIN jobs j ON j.id=r.job_id WHERE j.id=? AND j.project_id=? AND j.workspace_id=? AND j.actor_id=?").bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor).fetch_optional(&self.pool).await?;
+        body.map(|v| serde_json::from_str(&v).map_err(|_| Error::Invalid))
+            .transpose()
+    }
+    pub async fn audit(&self, job: JobIdentity) -> Result<Vec<(i64, String, String)>> {
+        let actor = job.validate()?;
+        Ok(sqlx::query_as("SELECT a.seq,a.event,a.created_at FROM job_audit a JOIN jobs j ON j.id=a.job_id WHERE j.id=? AND j.project_id=? AND j.workspace_id=? AND j.actor_id=? ORDER BY a.seq LIMIT 16").bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor).fetch_all(&self.pool).await?)
+    }
+    pub async fn unresolved(&self, project: Uuid, actor: u64, limit: u32) -> Result<Vec<(String, String, String)>> {
+        let actor = i64::try_from(actor).map_err(|_| Error::Invalid)?;
+        if project.is_nil() || actor <= 0 || !(1..=1000).contains(&limit) {
+            return Err(Error::Invalid);
+        }
+        Ok(sqlx::query_as("SELECT id,digest,state FROM jobs WHERE project_id=? AND actor_id=? AND state IN ('accepted','running','unknown') ORDER BY id LIMIT ?").bind(project.to_string()).bind(actor).bind(limit).fetch_all(&self.pool).await?)
+    }
+    pub async fn append_metric(&self, sample: &crate::resources::Sample) -> Result<i64> {
+        self.append_metrics(std::slice::from_ref(sample)).await
+    }
+    /// A bounded batch reduces sync/write amplification. Returns the last durable sequence.
+    pub async fn append_metrics(&self, samples: &[crate::resources::Sample]) -> Result<i64> {
+        if samples.is_empty() || samples.len() > 128 {
+            return Err(Error::Capacity);
+        }
+        let mut tx = self.pool.begin().await?;
+        let mut seq = 0;
+        for sample in samples {
+            let body = serde_json::to_string(sample).map_err(|_| Error::Invalid)?;
+            if body.len() > 16384 {
+                return Err(Error::Capacity);
+            }
+            seq = sqlx::query("INSERT INTO metrics(body) VALUES(?)")
+                .bind(body)
+                .execute(&mut *tx)
+                .await?
+                .last_insert_rowid();
+        }
+        sqlx::query("DELETE FROM metrics WHERE seq<=?")
+            .bind(seq.saturating_sub(1000))
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(seq)
+    }
+    pub async fn metric_page(&self, after: i64, limit: u32) -> Result<Vec<(i64, String)>> {
+        if after < 0 || !(1..=1000).contains(&limit) {
+            return Err(Error::Invalid);
+        }
+        Ok(
+            sqlx::query_as("SELECT seq,body FROM metrics WHERE seq>? ORDER BY seq LIMIT ?")
+                .bind(after)
+                .bind(limit)
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+}

@@ -1,0 +1,3 @@
+[build]
+build-dir = "{workspace-root}/target/intermediate"
+jobs = 1

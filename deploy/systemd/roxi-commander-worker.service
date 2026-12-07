@@ -1,0 +1,13 @@
+[Unit]
+Description=Roxi Remote Commander native Rust database queue worker
+Requires=roxi-commander-postgres.service
+After=roxi-commander-postgres.service
+[Service]
+Type=simple
+WorkingDirectory=/opt/roxi-remote-commander
+ExecStart=/opt/roxi-remote-commander/target/debug/roxi-remote-commander queue:work database --queue diagnostics,default --sleep 1 --concurrency 1
+Restart=on-failure
+TimeoutStopSec=30
+NoNewPrivileges=true
+[Install]
+WantedBy=default.target

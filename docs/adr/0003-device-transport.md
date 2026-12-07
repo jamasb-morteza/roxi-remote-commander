@@ -1,0 +1,9 @@
+# ADR-0003: Device transport and identity
+
+Status: accepted design; network implementation pending.
+
+Use a separate native Rust agent with outbound WebSocket over TLS 1.3 (HTTPS upgrade, subprotocol `roxi.device.v1`). No inbound listener on the agent. Use maintained Rust TLS/WebSocket libraries and platform trust roots, never disable certificate checks or invent a crypto protocol. Agent authenticates using a dedicated per-device credential bound to the approved enrollment; use mTLS with a private device CA as the preferred target, or a separately reviewed short-lived device access token for development. Neither browser session cookies nor MCP access tokens authenticate devices. Agent verifies the intended server hostname and trust roots. Private keys remain on device with owner-only permissions; no secrets in URLs, frames or audit logs. Enrollment and credential rotation are independently authorized and revocable. Prefer existing OIDC provider for human identity; do not write an OAuth authorization server from scratch.
+
+Control-plane application remains a Laravel Rust modular monolith, with a Rust relay and native queue consumer deployed separately as needed. The authoritative job state is PostgreSQL; local journal is SQLite with durable transactions. The queue is delivery plumbing, not the execution authority. Reuse Laravel Rust queue/workflow APIs. Protocol DTOs must be extracted into a Laravel-independent Rust crate when the agent is introduced. No PHP, Python or Node worker runtime.
+
+MCP is a distinct transport using the previously selected Laravel Rust MCP package. Do not mix its public request/response format with the device protocol. Start with read-only diagnostics in an isolated test environment; HTTP MCP, real remote execution, and privileged actions remain disabled until authorization and integration gates pass.

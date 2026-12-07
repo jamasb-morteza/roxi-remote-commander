@@ -1,0 +1,162 @@
+use roxi_agent::{
+    daemon::{HostMonitor, history},
+    profiles::Store,
+    resources::{Alert, Sample},
+};
+#[tokio::test]
+async fn host_history_is_separate_and_alerts_are_deduplicated() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("state");
+    let s = Store::open(&root).unwrap();
+    let p = s.create("https://server.example.test", "Unpaired").unwrap();
+    assert!(!s.enabled(p.id).unwrap());
+    assert!(s.set_enabled(p.id, true).is_err());
+    let mon = HostMonitor::open(&root).await.unwrap();
+    assert!(HostMonitor::open(&root).await.is_err());
+    let base = Sample {
+        scope: "own_cgroup_not_worker".into(),
+        cgroup_path: "fixture".into(),
+        disk_available_bytes: Some(50),
+        host_memory_available_bytes: Some(1000),
+        ..Sample::default()
+    };
+    mon.record(base.clone(), 100, 100).await.unwrap();
+    mon.record(base.clone(), 100, 100).await.unwrap();
+    let mut healthy = base.clone();
+    healthy.disk_available_bytes = Some(1000);
+    mon.record(healthy, 100, 100).await.unwrap();
+    assert!(
+        mon.record(
+            Sample {
+                scope: "fake_worker".into(),
+                ..base
+            },
+            100,
+            100
+        )
+        .await
+        .is_err()
+    );
+    let rows = history(&root, 0, 10).await.unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0].1.raised, [Alert::LowDisk]);
+    assert!(rows[1].1.raised.is_empty());
+    assert_eq!(rows[2].1.recovered, [Alert::LowDisk]);
+    mon.close().await;
+    let mon = HostMonitor::open(&root).await.unwrap();
+    assert_eq!(
+        mon.record(
+            Sample {
+                scope: "own_cgroup_not_worker".into(),
+                disk_available_bytes: Some(1000),
+                host_memory_available_bytes: Some(1000),
+                ..Sample::default()
+            },
+            100,
+            100
+        )
+        .await
+        .unwrap(),
+        4
+    );
+}
+#[tokio::test]
+async fn foreground_daemon_samples_and_stops_cleanly() {
+    use tokio::{
+        process::Command,
+        time::{Duration, timeout},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("state");
+    let s = Store::open(&root).unwrap();
+    drop(s);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+        .arg("daemon")
+        .arg(&root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = timeout(Duration::from_secs(8), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let sample: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(sample["event"], "monitor_sample");
+    assert_eq!(sample["remote_execution_enabled"], false);
+    assert_eq!(sample["online_profiles"], 0);
+    let rows = history(&root, 0, 10).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].1.sample.disk_available_bytes.is_some());
+    let pid = child.id().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    assert!(
+        timeout(Duration::from_secs(8), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(Store::open(&root).is_ok());
+}
+
+#[tokio::test]
+async fn local_control_denies_unpaired_connect_and_reports_status() {
+    use roxi_agent::daemon::control::{self, Request};
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        process::Command,
+        time::{Duration, timeout},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("state");
+    let s = Store::open(&root).unwrap();
+    let p = s.create("https://server.example.test", "Unpaired").unwrap();
+    drop(s);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+        .arg("daemon")
+        .arg(&root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    timeout(Duration::from_secs(8), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let r = control::request(&root, &Request::Status).await.unwrap();
+    assert!(r.ok);
+    assert_eq!(r.profiles.len(), 1);
+    assert!(!r.profiles[0].enabled);
+    let r = control::request(&root, &Request::Connect { profile_id: p.id })
+        .await
+        .unwrap();
+    assert!(!r.ok);
+    assert!(!r.profiles[0].enabled);
+    let r = control::request(&root, &Request::Disconnect { profile_id: p.id })
+        .await
+        .unwrap();
+    assert!(r.ok);
+    let r = control::request(&root, &Request::Retry { profile_id: p.id })
+        .await
+        .unwrap();
+    assert!(!r.ok);
+    let pid = child.id().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    assert!(
+        timeout(Duration::from_secs(8), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    assert!(!root.join("control.sock").exists());
+    assert!(Store::open(&root).is_ok());
+}

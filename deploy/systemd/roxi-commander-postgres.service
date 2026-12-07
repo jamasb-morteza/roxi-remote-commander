@@ -1,0 +1,9 @@
+[Unit]
+Description=Roxi Remote Commander isolated development PostgreSQL
+[Service]
+Type=simple
+ExecStart=/usr/lib/postgresql/18/bin/postgres -D /opt/roxi-remote-commander/storage/local/pgdata -h 127.0.0.1 -p 16432 -k /opt/roxi-remote-commander/storage/local/pgsocket
+Restart=on-failure
+TimeoutStopSec=30
+[Install]
+WantedBy=default.target

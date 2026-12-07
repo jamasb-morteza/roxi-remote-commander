@@ -1,0 +1,78 @@
+# Roxi Remote Commander — Roadmap
+
+Primary P0 product gate: concurrent independent developers/AI clients/projects on one shared host with resource governance and scoped observability. See ADR-0004 and ADR-0005.
+
+- [x] RC-00: Import requested shadcn Laravel Rust React starter and record upstream revision.
+- [x] RC-01: Analyze authorized Desktop Commander history and public source; sanitize fixtures; define compatibility contracts.
+  - [x] RC-01A: Analyze 2,000 calls and inventory 33 tools; typed request contract for six observed tools and synthetic Rust contract tests.
+  - [x] RC-01B: Draft contracts for all 33 observed tools, typed Rust protocol DTOs, 254 schema checks and 9 focused Rust tests.
+- [ ] RC-02: Threat model, protocol, data model and client connection feasibility spike.
+  - [x] RC-02A: Native Laravel Rust MCP provider, scoped read-only diagnostic tool, local JSON-RPC stdio and route exposure smoke tests.
+  - [ ] RC-02B: Threat model, durable protocol/data model, and authenticated external-client feasibility tests.
+    - [x] RC-02B.1: Device transport, pairing, job journal, security and PostgreSQL model design; Rust heartbeat/session validation spike (6 tests).
+    - [ ] RC-02B.2: Authenticated external MCP feasibility test with approved isolated endpoint, identity provider and eligible client; coordinate with RC-04/RC-10.
+      - [x] RC-02B.2a: In-process HTTP diagnostic provider test with fixture verifier, resource metadata, scope/origin denial and production route gate.
+      - [ ] RC-02B.2b: Real OAuth validation, external client connection and expanded protocol regression; see docs/security/mcp-client-feasibility.md.
+- [x] RC-03: Isolated PostgreSQL development/test, 3 base migrations, 18 Rust tests, native database queue probe, and running local web/worker services.
+- [ ] RC-04: Authentication, organization and device enrollment/revocation.
+  - [x] RC-04A: Laravel Rust session auth, signed verification, organization membership/invitations, RBAC and shadcn pages.
+  - [x] RC-04B: PostgreSQL enrollment/approval/Ed25519 proof/revocation actions and protected UI; 32 regression tests, 3 new migrations.
+  - [ ] RC-04C (depends on RC-04D/E): Device credential issuance/rotation and agent-facing authenticated pairing transport, live revocation integration; actual mail and browser verification remain release gates.
+    - [x] RC-04C.1: Isolated pairing API, key-possession challenge, short-lived device credential rotation/revocation; 2 integration tests, 43 total regression tests.
+    - [ ] RC-04C.2: Production TLS/mTLS transport, retention/rate limits, key rotation/recovery and actual agent live revocation; coordinate with RC-05/06A.
+  - [x] RC-04D (P0): Project/workspace domain, explicit project memberships, pending grants and scoped device bindings; 4 PostgreSQL tests, 36 total regression tests; local approval/runtime gates remain later.
+  - [x] RC-04E (P0): Account profiles, tenant-scoped installation grouping and independent enrollment identity/revocation; 5 PostgreSQL tests, 41 total regression tests; real credentials, transport and local supervisor remain RC-04C/05/06A.
+- [ ] RC-05: Secure outbound device connection, heartbeat and reconnect.
+  - [x] RC-05.1 (P0): Isolated TLS 1.3 WebSocket relay, durable PostgreSQL sessions, heartbeat and live revocation; 3 integration tests, 47 total regression tests.
+  - [ ] RC-05.2 (P0): Production transport integration, mTLS/credential deployment, cleanup and resilience/load gates.
+  - [ ] RC-05A (P0): Independently fenced profile connections and reconnect.
+    - [x] RC-05A.1: Real simultaneous profile sockets, independent reconnect/revocation fencing and bounded reconnect policy.
+    - [ ] RC-05A.2: Automatic per-profile client reconnect and journal reconciliation with RC-06A.
+      - [x] RC-05A.2a: Standalone TLS heartbeat client and independent automatic reconnect against a loopback protocol fixture.
+      - [ ] RC-05A.2b: Actual server credential renewal and durable journal reconciliation on reconnect.
+      - [x] RC-05A.2c: HTTPS signed pairing/credential refresh adapter and fixture test, per-profile renewal in daemon; actual joined server transport pending.
+      - [x] RC-05A.2d: Actual native agent client library joins real Laravel Rust TLS gateway; two profiles and independent revocation verified in PostgreSQL Testing.
+- [ ] RC-06: Rust agent core, capability and local policy enforcement.
+  - [ ] RC-06A (P0): Native Rust multi-profile supervisor and scoped journals.
+    - [x] RC-06A.1: Standalone native agent binary, protected local profile/key store and CLI.
+    - [x] RC-06A.2: Profile/project/workspace/actor-scoped SQLite acceptance journal and Unknown restart recovery.
+    - [ ] RC-06A.3: Provisioned profile credentials, daemon/installer, persistent state and server reconciliation.
+      - [x] RC-06A.3a: Local opt-in profile binding/trust, foreground daemon, graceful shutdown, persistent monitor, service template and HTTPS fixture.
+      - [x] RC-06A.3b: Owner-only Unix socket and per-profile live connect/disconnect/retry controls; daemon/unenrolled rejection test.
+  - [ ] RC-06B (P0): Multi-project worker pools, fair bounded scheduling and host admission.
+    - [x] RC-06B.1: Bounded fair scheduler, scoped slots and concurrent trusted diagnostic pool (4 projects / 8 probes).
+    - [ ] RC-06B.2: Production isolated execution workers and resource-aware fair scheduling under measured load.
+      - [x] RC-06B.2a: Four real bounded native diagnostic subprocesses, distinct cgroups and 715ms serial / 202ms parallel fixture benchmark.
+  - [ ] RC-06C (P0): OS isolation, resource enforcement (CPU/RAM/swap/PIDs/I/O/storage) and workspace conflict coordination.
+    - [x] RC-06C.1: Read-only cgroup capability/limit inspection, canonical-root overlap probe and real transient CPU/RAM/swap/PID setting readback.
+    - [ ] RC-06C.2: Delegated I/O, storage quota, isolated OS identity/sandbox, verified runtime enforcement and workspace leases.
+      - [x] RC-06C.2a: Actual rootless Podman read-only fixture isolation and kernel resource readback; I/O and write/quota gates remain.
+      - [x] RC-06C.2b: Actual local rootless sandbox runner with pinned image, readonly workspace, bounded memory/CPU/PIDs/runtime/output; I/O/quota not verified.
+  - [ ] RC-06D (P0): Native Rust resource sampler, per-job/worker/project accounting, bounded telemetry spool and alerts.
+    - [x] RC-06D.1: Real own-cgroup and host disk/memory sampler, bounded local SQLite history/batches, threshold alerts and CLI.
+    - [ ] RC-06D.2: Dedicated per-worker/job accounting, persistent collector, scoped telemetry transport and overhead tests.
+      - [x] RC-06D.2a: Measured diagnostic worker cgroups, independent host monitor history, alert transitions and HTTPS observation fixture.
+- [ ] RC-07: Authorized terminal/process tools, persistent job lifecycle and bounded output.
+  - [x] RC-07.1: Scoped durable local terminal receipts, bounded output and exact replay; generic terminal execution remains disabled.
+  - [x] RC-07.2: Local operator sandbox process pilot and actual exit/output/timeout fixture.
+  - [x] RC-07.3: Durable PostgreSQL read/search intents, explicit signed device consent, one-use lease, actual Agent library read and durable receipt; HTTP testing only.
+- [ ] RC-07A (P0): Native Laravel Rust queue worker, Rust device execution worker, job adapters, service lifecycle, restart/reconciliation and concurrency tests.
+- [ ] RC-07B (P0): Concurrent shared-host execution, resource/latency/overhead benchmarks and failure isolation.
+- [ ] RC-08: Scoped filesystem and search tools; path confinement and atomic edits.
+  - [x] RC-08.1: Local pinned-root openat2 read/search, SHA256 revision, bounded output and CLI; remote write/approval pending.
+  - [x] RC-08.2: Local cooperative revision-guarded atomic edit/create, escape and concurrent-write tests; not remote write.
+- [ ] RC-09: Audit, approval and idempotency/reconciliation.
+  - [x] RC-09.1: Scope-bound local transactional job audit/receipt events and replay rejection.
+  - [x] RC-09.2: Central read intent/claim/receipt/Unknown audit, grant-scoped and signature-bound, exact duplicate result rejection/acceptance tests.
+  - [ ] RC-09A (P0): Scoped structured logs, resource metrics, retention/rollups and audit separation.
+    - [x] RC-09A.1: Bounded device observation persistence, duplicate/conflict detection, authenticated ingestion and tenant-scoped overview.
+- [ ] RC-10: MCP gateway and real client integration tests.
+  - [ ] RC-10A (P0): Authorized multi-client shared-host acceptance suite and scoped MCP routing.
+    - [x] RC-10A.1: Diagnostics-only MCP gate regression rejects all 33 operational/deferred/vendor tool names; no external OAuth or execution enabled.
+- [ ] RC-11: Linux installer, service lifecycle, dashboard and release hardening.
+
+  - [ ] RC-11A (P0): Central and local resource/worker monitoring, project tiles, scoped live logs, metrics charts and alert history.
+    - [x] RC-11A.1: Scoped central profile/session/observation page, test-only device telemetry ingestion, PostgreSQL integration and development migration verified.
+    - [x] RC-11A.2: Project Job requests and private result pages, HTTP membership/grant tests and frontend build (read lane testing-only).
+
+No production deployment or remote execution feature is enabled by starter import.

@@ -1,0 +1,22 @@
+# Optional user service. Install the reviewed binary explicitly; do not enable before enrollment.
+[Unit]
+Description=Roxi Native Agent (outbound connections and local monitoring)
+After=network-online.target
+
+[Service]
+Type=simple
+StateDirectory=roxi-agent
+StateDirectoryMode=0700
+ExecStart=%h/.local/bin/roxi-agent daemon %h/.local/state/roxi-agent
+UMask=0077
+NoNewPrivileges=true
+CPUWeight=50
+MemoryHigh=96M
+MemoryMax=128M
+TasksMax=32
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=default.target

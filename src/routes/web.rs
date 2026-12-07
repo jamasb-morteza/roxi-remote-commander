@@ -1,0 +1,136 @@
+use crate::domains::organizations::http::handlers::memberships;
+use crate::domains::profiles::http::handlers::profiles;
+use crate::domains::projects::http::handlers::projects;
+use crate::domains::{devices::http::handlers::devices, identity::http::handlers::verification};
+use laravel::http::middleware::PreventRequestForgery;
+use laravel::prelude::*;
+
+use crate::domains::{identity::http::handlers::sessions, organizations::http::handlers::organizations};
+use crate::http::handlers::welcome;
+use laravel::auth::{Authenticate, RedirectIfAuthenticated};
+use laravel::http::middleware::Throttle;
+
+pub fn routes(route: &mut Router) {
+    route.get("/", welcome::show);
+    route.middleware(RedirectIfAuthenticated).group(|route| {
+        route.get("/login", sessions::show_login);
+        route.get("/register", sessions::show_register);
+        route
+            .post("/login", sessions::login)
+            .middleware(Throttle::per_minute(5).bucket("login"));
+        route
+            .post("/register", sessions::register)
+            .middleware(Throttle::per_minute(3).bucket("register"));
+    });
+    route.middleware(Authenticate).group(|route| {
+        route.post("/logout", sessions::logout);
+        route.get("/verify-email", verification::notice);
+        route
+            .post("/verify-email", verification::resend)
+            .middleware(Throttle::per_minute(3).bucket("verify-resend"));
+        route
+            .get("/verify-email/{id}/{hash}", verification::verify)
+            .middleware(Throttle::per_minute(6).bucket("verify-link"));
+        route
+            .post("/organizations/{id}/pairing/approve", devices::approve)
+            .middleware(Throttle::per_minute(5).bucket("pair-approve"));
+        route
+            .post("/organizations/{id}/devices/{device_id}/revoke", devices::revoke)
+            .middleware(Throttle::per_minute(10).bucket("device-revoke"));
+        route
+            .post("/organizations/{org}/profiles/approve", profiles::approve)
+            .middleware(Throttle::per_minute(5).bucket("profile-approve"));
+        route
+            .post("/organizations/{org}/profiles/{profile}/revoke", profiles::revoke)
+            .middleware(Throttle::per_minute(10).bucket("profile-revoke"));
+        route.get("/dashboard", organizations::index);
+        route
+            .post("/organizations/{id}/invitations", memberships::invite)
+            .middleware(Throttle::per_minute(10).bucket("org-invite"));
+        route
+            .post("/invitations/{id}/accept", memberships::accept)
+            .middleware(Throttle::per_minute(10).bucket("org-accept"));
+        route
+            .post("/organizations/{id}/members/{user_id}/role", memberships::change)
+            .middleware(Throttle::per_minute(10).bucket("org-role"));
+        route
+            .post("/organizations/{id}/members/{user_id}/remove", memberships::remove)
+            .middleware(Throttle::per_minute(10).bucket("org-remove"));
+        route
+            .post("/organizations", organizations::store)
+            .middleware(Throttle::per_minute(10).bucket("organizations"));
+        route.get("/organizations/{id}", organizations::show);
+        route.get(
+            "/organizations/{id}/monitoring",
+            crate::domains::monitoring::http::handlers::monitoring::show,
+        );
+        route
+            .post("/organizations/{org}/projects", projects::store)
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+        route.get("/organizations/{org}/projects/{project}", projects::show);
+        route.get(
+            "/organizations/{org}/projects/{project}/jobs/{job}/result",
+            crate::domains::jobs::http::handlers::intents::result,
+        );
+        route.get(
+            "/organizations/{org}/projects/{project}/jobs",
+            crate::domains::jobs::http::handlers::intents::show,
+        );
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/jobs",
+                crate::domains::jobs::http::handlers::intents::store,
+            )
+            .middleware(Throttle::per_minute(20).bucket("job-intent"));
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/jobs/{job}/cancel",
+                crate::domains::jobs::http::handlers::intents::cancel,
+            )
+            .middleware(Throttle::per_minute(20).bucket("job-intent"));
+
+        route
+            .post("/organizations/{org}/projects/{project}/members", projects::set_member)
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/members/{user}/remove",
+                projects::remove_member,
+            )
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/workspaces",
+                projects::workspace,
+            )
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/workspaces/{workspace}/bindings",
+                projects::bind,
+            )
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/bindings/{binding}/revoke",
+                projects::revoke_binding,
+            )
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/bindings/{binding}/grants",
+                projects::grant,
+            )
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/bindings/{binding}/grants/{user}/remove",
+                projects::remove_grant,
+            )
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+    });
+
+    route
+        .fallback(async || laravel::abort(404))
+        .without_middleware::<PreventRequestForgery>();
+}
