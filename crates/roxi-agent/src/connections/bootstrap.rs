@@ -1,9 +1,9 @@
 use crate::{Error, Result, profiles::CsrRequest};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 use x509_parser::prelude::*;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Configuration {
     pub root_hex: String,

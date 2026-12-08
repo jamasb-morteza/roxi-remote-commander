@@ -77,3 +77,23 @@ pub async fn store_managed(
         "Device and exact certificate request approved. Return to the agent.",
     ))
 }
+
+pub async fn reapprove_managed(
+    user: Authenticated<User>,
+    Valid(input): Valid<ManagedApproval>,
+) -> laravel::Result<Redirect> {
+    crate::domains::profiles::actions::reapprove_certificate::execute(
+        user.id,
+        ApproveEnrollment {
+            organization_id: input.organization_id,
+            code: input.code,
+            fingerprint: input.fingerprint,
+        },
+        &input.csr_digest,
+    )
+    .await?;
+    Ok(Redirect::to("/dashboard").with(
+        "status",
+        "Initial certificate request reapproved. Resume the same agent profile.",
+    ))
+}

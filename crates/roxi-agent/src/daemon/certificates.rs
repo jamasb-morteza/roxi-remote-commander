@@ -53,17 +53,11 @@ pub enum CertificateRequest {
     },
 }
 impl CertificateRequest {
-    pub fn activation_target(&self) -> Option<Uuid> {
+    pub fn profile_id(&self) -> Uuid {
         match self {
-            Self::Activate { profile_id, .. } => Some(*profile_id),
-            _ => None,
-        }
-    }
-    pub fn execute(&self, store: &Store) -> Result<Value> {
-        let id = match self {
             Self::ConfigureManaged { profile_id, .. }
-            | Self::PrepareManaged { profile_id }
             | Self::PrepareRecovery { profile_id, .. }
+            | Self::PrepareManaged { profile_id }
             | Self::Expiry { profile_id }
             | Self::Csr { profile_id }
             | Self::Status { profile_id }
@@ -72,7 +66,19 @@ impl CertificateRequest {
             | Self::RotationProof { profile_id, .. }
             | Self::Activate { profile_id, .. }
             | Self::Discard { profile_id, .. } => *profile_id,
-        };
+        }
+    }
+    pub fn activation_target(&self) -> Option<Uuid> {
+        match self {
+            Self::Activate { profile_id, .. } => Some(*profile_id),
+            _ => None,
+        }
+    }
+    pub fn execute(&self, store: &Store) -> Result<Value> {
+        let id = self.profile_id();
+        if store.enrollment_pending(id)? {
+            return Err(Error::Conflict);
+        }
         if store.managed_config(id)?.is_some() {
             if store.enabled(id)? && !matches!(self, Self::Status { .. } | Self::Expiry { .. }) {
                 return Err(Error::Conflict);

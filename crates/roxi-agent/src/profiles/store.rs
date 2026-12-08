@@ -55,16 +55,43 @@ pub(super) fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
-    Ok(())
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let parent = path.parent().ok_or(Error::Invalid)?;
+    let temporary = parent.join(format!(".write-{}", Uuid::new_v4()));
+    let result = (|| {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&temporary)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        let from = CString::new(temporary.as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
+        let to = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
+        // Atomic no-replace; a crash cannot publish a partially written credential.
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                from.as_ptr(),
+                libc::AT_FDCWD,
+                to.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
+
 fn origin(value: &str) -> Result<String> {
     let u = Url::parse(value).map_err(|_| Error::Invalid)?;
     if u.scheme() != "https"
@@ -271,7 +298,7 @@ impl Store {
     }
     pub fn set_enabled(&self, id: Uuid, enabled: bool) -> Result<()> {
         self.load(id)?;
-        if enabled && self.binding(id)?.is_none() {
+        if enabled && (self.binding(id)?.is_none() || self.enrollment_pending(id)?) {
             return Err(Error::Authentication);
         }
         if self.enabled(id)? == enabled {

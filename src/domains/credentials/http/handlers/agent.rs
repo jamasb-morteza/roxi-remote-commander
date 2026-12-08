@@ -128,3 +128,15 @@ pub async fn claim_managed(request: Request) -> laravel::Result<Response> {
         .await?,
     ))
 }
+
+pub async fn cancel_managed(request: Request) -> laravel::Result<Response> {
+    laravel::abort_unless(crate::config::alpha_web::enrollment_allowed(&request), 404)?;
+    let input: ClaimRequest = parse(&request)?;
+    crate::domains::profiles::actions::cancel_enrollment::execute(ClaimEnrollment {
+        enrollment_id: input.enrollment_id,
+        claim_secret: input.claim_secret,
+        signature: input.signature,
+    })
+    .await?;
+    Ok(reply(json!({"state":"cancelled"})))
+}

@@ -207,9 +207,91 @@ The profile stays disabled until explicit enablement.
 
 If the certificate request is already persisted, retry issuance using:
 `roxi-agent connect-certificate DIR PROFILE_ID`. Exact receipt replay uses
-the existing managed certificate recovery lane. Crash-safe claim replay and
-recovery between profile claim, managed config and request persistence are
-not yet implemented; do not blindly retry an ambiguous claim. ALPHA-02C
-also covers user-service integration and enrollment beside a running daemon.
+the existing managed certificate recovery lane. ALPHA-02C below supersedes the historical limitation: crash-safe managed claim replay, durable local enrollment and user-service integration are now implemented within the documented recovery window.
 External issuer/gateway connectivity remains ALPHA-03. No remote terminal,
 filesystem write, or public bearer-auth endpoints are enabled here.
+
+
+### ALPHA-02C — resumable enrollment and user service
+
+Apply migration `2026_12_08_050000_add_enrollment_claim_receipts` together with
+ALPHA-02B migration 18 before activating this release. No production migration
+or feature activation has been performed as part of the implementation.
+The production enrollment switch remains off until external ingress acceptance.
+
+Install only the native Linux Agent as the intended non-root user, from the
+reviewed repository (Rust toolchain required), or supply a reviewed binary and
+its independently trusted SHA-256 digest:
+
+```bash
+./deploy/scripts/install-agent-user.sh --build --start --linger
+# Alternative, using a reviewed prebuilt binary:
+./deploy/scripts/install-agent-user.sh /path/to/roxi-agent EXPECTED_SHA256 --start --linger
+```
+
+Without `--start`, the installer only installs the binary and unit. With
+`--start` it enables and starts the systemd user service; `--linger` explicitly
+requests startup before login and continued operation after logout, subject to
+local logind authorization. An active daemon is not replaced or stopped by the
+installer. It never installs the web server or generates CA material.
+State lives at `${XDG_STATE_HOME:-$HOME/.local/state}/roxi-agent`.
+
+After ALPHA-03 live ingress configuration and operator enrollment opt-in:
+
+```bash
+STATE="${XDG_STATE_HOME:-$HOME/.local/state}/roxi-agent"
+~/.local/bin/roxi-agent connect "$STATE" https://commander.roxivia.ir "My device"
+~/.local/bin/roxi-agent connect-resume "$STATE" PROFILE_ID
+~/.local/bin/roxi-agent connect-cancel "$STATE" PROFILE_ID
+~/.local/bin/roxi-agent connect-profile "$STATE" PROFILE_ID
+~/.local/bin/roxi-agent profile-status "$STATE"
+systemctl --user status roxi-agent.service
+```
+
+Use the same printed local profile ID when resuming. Ctrl+C pauses local
+waiting; it is not a remote cancellation. The CLI uses the exclusive store
+offline or the authenticated same-UID control socket when the daemon owns it.
+The daemon runs at most four concurrent bounded enrollment network steps,
+rather than holding its control loop across HTTPS requests. Existing
+connections are not stopped. Profiles remain disabled until explicit
+`connect-profile` (or offline `enable`). The installer is not an automatic
+unattended enrollment authorization mechanism.
+
+The local mode-0600 journal is atomically persisted before displaying an
+approval link and before submitting the signed claim. It retains the original
+CSR generation, validated bootstrap metadata, offer and claim receipt. A
+lost managed claim response may be recovered within 24 hours of consumption
+by replaying the exact signed request; the server checks the original device,
+key, organization, installation, verified account and current membership.
+No duplicate device or additional certificate authorization is created.
+Legacy pairing remains single-use. The ten-minute unclaimed offer window
+and initial 15-minute certificate approval window are unchanged.
+
+If the issuer denies the initial certificate request and its approval
+actually expired, the CLI supplies a separate browser reapproval link.
+Only the original verified approving account can authorize the exact
+never-issued CSR again within the 24-hour receipt window; an existing pin,
+issuance, revoked device, altered CSR or active approval is rejected.
+This is explicit human authorization, not automatic extension. After
+reapproval, resume the same profile. Exact already-issued certificate
+receipt replay remains handled by the native issuer.
+
+Cancellation is separately signed and idempotent before claim. It cannot
+cancel an already claimed device; use normal device/profile revocation for
+that case. A claim with an ambiguous outcome must be resumed first. If
+recovery has expired, use an operator-reviewed revocation/re-enrollment;
+do not blindly create a duplicate profile. If a begin response was lost
+before an approval link was persisted/displayed, the unused offer expires
+and a new CSR/offer can be attempted without creating a remote device.
+An abrupt process termination during local file staging can leave unused
+private staging files; no automatic deletion of unrelated profiles or keys.
+
+Validation: signed receipt replay, expiry, cancellation, reapproval, real
+TLS/mTLS gateway and issuer integration, local journal reopening after
+a deliberately lost HTTPS claim response, daemon control responsiveness
+during a stalled TLS enrollment, local store/identity regressions, and
+a temporary-home installer smoke test using mocked systemctl/loginctl.
+Live public ingress, real systemd user-manager/linger startup on the target
+agent host, actual reboot, and concurrent enrollment alongside an externally
+connected device remain acceptance work. Production remote execution and
+public MCP remain disabled.

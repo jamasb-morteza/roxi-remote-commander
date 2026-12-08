@@ -1,4 +1,4 @@
-# Optional user service. Install the reviewed binary explicitly; do not enable before enrollment.
+# User service. Unpaired profiles stay disabled; no remote execution.
 [Unit]
 Description=Roxi Native Agent (outbound connections and local monitoring)
 After=network-online.target
@@ -7,7 +7,7 @@ After=network-online.target
 Type=simple
 StateDirectory=roxi-agent
 StateDirectoryMode=0700
-ExecStart=%h/.local/bin/roxi-agent daemon %h/.local/state/roxi-agent
+ExecStart=%h/.local/bin/roxi-agent daemon %S/roxi-agent
 UMask=0077
 NoNewPrivileges=true
 CPUWeight=50

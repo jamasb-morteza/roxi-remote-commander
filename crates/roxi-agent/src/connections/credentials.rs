@@ -13,7 +13,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 const MAX_RESPONSE: usize = 140000;
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EnrollmentOffer {
     pub enrollment_id: Uuid,
@@ -188,9 +188,6 @@ impl CredentialClient {
         offer: &EnrollmentOffer,
     ) -> Result<(ServerBinding, Uuid)> {
         self.check_profile(store, id)?;
-        if store.binding(id)?.is_some() {
-            return Err(Error::Conflict);
-        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Claim {
@@ -213,8 +210,28 @@ impl CredentialClient {
         if response.organization_id.is_nil() {
             return Err(Error::Authentication);
         }
-        store.record_binding(id, &response.binding)?;
         Ok((response.binding, response.organization_id))
+    }
+
+    pub async fn cancel_managed(&self, store: &Store, id: Uuid, offer: &EnrollmentOffer) -> Result<()> {
+        self.check_profile(store, id)?;
+        let proof = Zeroizing::new(format!(
+            "roxi-profile-cancel-v1\n{}\n{}\n{}",
+            offer.enrollment_id,
+            store.installation_id()?,
+            offer.claim_secret
+        ));
+        let signature = store.sign(id, proof.as_bytes())?;
+        let result: serde_json::Value = self
+            .post(
+                "/api/agent/v1/pairing/managed/cancel",
+                json!({"enrollment_id":offer.enrollment_id,"claim_secret":offer.claim_secret,"signature":signature}),
+            )
+            .await?;
+        if result["state"] != "cancelled" {
+            return Err(Error::Authentication);
+        }
+        Ok(())
     }
 
     pub async fn begin(&self, store: &Store, id: Uuid) -> Result<EnrollmentOffer> {
@@ -230,7 +247,7 @@ impl CredentialClient {
             .await?;
         self.validate_offer(&p.public_key, offer)
     }
-    fn validate_offer(&self, public_key: &str, offer: EnrollmentOffer) -> Result<EnrollmentOffer> {
+    pub(crate) fn validate_offer(&self, public_key: &str, offer: EnrollmentOffer) -> Result<EnrollmentOffer> {
         let fingerprint = hex::encode(ring::digest::digest(
             &ring::digest::SHA256,
             &hex::decode(public_key).map_err(|_| Error::Invalid)?,

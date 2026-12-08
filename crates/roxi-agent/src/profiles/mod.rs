@@ -6,3 +6,5 @@ pub use tls_identity::{CertificateStatus, CsrRequest, PinProof};
 
 mod managed_tls;
 pub use managed_tls::{ExpiryStatus, IssuedCertificate, ManagedConfig, ManagedRequest};
+
+pub mod enrollment;

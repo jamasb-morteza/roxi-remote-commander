@@ -391,8 +391,125 @@ async fn managed_bootstrap_api_commits_csr_before_browser_approval(app: Applicat
     let result = app.post(route).json(&claim).await;
     result.assert_ok().assert_header_contains("cache-control", "no-store");
     assert_eq!(result.json()["organization_id"], o);
-    let device = result.json()["binding"]["device_id"].as_str().unwrap().to_owned();
-    assert_eq!(db::query!("SELECT device_id::text FROM device_certificate_approvals WHERE request_id=CAST({request_id} AS uuid) AND csr_digest={digest} AND consumed_at IS NULL").scalar::<String>().await?,Some(device));
+    let original = result.json();
+    let device = original["binding"]["device_id"].as_str().unwrap().to_owned();
+    let expiry=db::query!("SELECT extract(epoch FROM expires_at)::text FROM device_certificate_approvals WHERE request_id=CAST({request_id} AS uuid)").scalar::<String>().await?;
+    let replay = app.post(route).json(&claim).await;
+    replay.assert_ok();
+    assert_eq!(replay.json(), original);
+    assert_eq!(
+        db::query!("SELECT count(*) FROM devices WHERE id=CAST({device} AS uuid)")
+            .scalar::<i64>()
+            .await?,
+        Some(1)
+    );
+    assert_eq!(db::query!("SELECT extract(epoch FROM expires_at)::text FROM device_certificate_approvals WHERE request_id=CAST({request_id} AS uuid)").scalar::<String>().await?,expiry);
+    let reapprove = "/connect/managed/reapprove";
+    app.post(reapprove)
+        .acting_as(&owner)
+        .form(form)
+        .await
+        .assert_status(409);
+    db::query!("UPDATE device_certificate_approvals SET expires_at=clock_timestamp()-interval '1 second' WHERE request_id=CAST({request_id} AS uuid)").update().await?;
+    app.post(route).json(&claim).await.assert_ok();
+    assert_eq!(db::query!("SELECT expires_at<clock_timestamp() FROM device_certificate_approvals WHERE request_id=CAST({request_id} AS uuid)").scalar::<bool>().await?,Some(true));
+    member(&o, &outsider).await?;
+    app.post(reapprove)
+        .acting_as(&outsider)
+        .form(form)
+        .await
+        .assert_status(404);
+    let wrong_digest = "00".repeat(32);
+    let wrong = [
+        ("organization_id", o.as_str()),
+        ("code", code),
+        ("fingerprint", fp),
+        ("csr_digest", wrong_digest.as_str()),
+    ];
+    app.post(reapprove)
+        .acting_as(&owner)
+        .form(wrong)
+        .await
+        .assert_status(404);
+    app.post(reapprove)
+        .acting_as(&owner)
+        .form(form)
+        .await
+        .assert_redirect_to("/dashboard");
+    assert_eq!(db::query!("SELECT expires_at>clock_timestamp() FROM device_certificate_approvals WHERE request_id=CAST({request_id} AS uuid)").scalar::<bool>().await?,Some(true));
+    app.post(reapprove)
+        .acting_as(&owner)
+        .form(form)
+        .await
+        .assert_status(409);
+    let mut forged = claim.clone();
+    forged["signature"] = json!(hex::encode(key().sign(msg.as_bytes()).as_ref()));
+    app.post(route).json(&forged).await.assert_status(403);
+    let cancel_msg = format!("roxi-profile-cancel-v1\n{id}\n{INSTALL}\n{secret}");
+    let cancel = json!({"enrollment_id":id,"claim_secret":secret,"signature":hex::encode(k.sign(cancel_msg.as_bytes()).as_ref())});
+    app.post("/api/agent/v1/pairing/managed/cancel")
+        .json(&cancel)
+        .await
+        .assert_status(404);
+    db::query!(
+        "UPDATE device_enrollments SET consumed_at=clock_timestamp()-interval '25 hours' WHERE id=CAST({id} AS uuid)"
+    )
+    .update()
+    .await?;
     app.post(route).json(&claim).await.assert_status(404);
+    db::query!("UPDATE device_enrollments SET consumed_at=clock_timestamp() WHERE id=CAST({id} AS uuid)")
+        .update()
+        .await?;
+    db::query!("UPDATE devices SET revoked_at=clock_timestamp() WHERE id=CAST({device} AS uuid)")
+        .update()
+        .await?;
+    app.post(route).json(&claim).await.assert_status(404);
+    Ok(())
+}
+
+#[laravel::test(app = bootstrap_app)]
+async fn managed_cancel_is_signed_idempotent_and_blocks_approval_and_claim(app: Application) -> laravel::Result<()> {
+    use serde_json::json;
+    let owner = User::factory().create().await?;
+    let o = org(&owner).await?;
+    let k = key();
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let digest = "ab".repeat(32);
+    let proof = format!("roxi-enrollment-csr-v1\n{INSTALL}\n{request_id}\n{digest}");
+    let body = json!({"installation_id":INSTALL,"display_name":"Cancel fixture","public_key":hex::encode(k.public_key().as_ref()),"certificate":{"request_id":request_id,"csr_digest":digest,"signature":hex::encode(k.sign(proof.as_bytes()).as_ref())}});
+    let result = app.post("/api/agent/v1/pairing/managed/begin").json(&body).await;
+    result.assert_ok();
+    let data = result.json();
+    let id = data["enrollment_id"].as_str().unwrap();
+    let secret = data["claim_secret"].as_str().unwrap();
+    let proof = format!("roxi-profile-cancel-v1\n{id}\n{INSTALL}\n{secret}");
+    let mut payload = json!({"enrollment_id":id,"claim_secret":secret,"signature":hex::encode(key().sign(proof.as_bytes()).as_ref())});
+    let route = "/api/agent/v1/pairing/managed/cancel";
+    app.post(route).json(&payload).await.assert_status(403);
+    payload["signature"] = json!(hex::encode(k.sign(proof.as_bytes()).as_ref()));
+    let form = [
+        ("organization_id", o.as_str()),
+        ("code", data["code"].as_str().unwrap()),
+        ("fingerprint", data["fingerprint"].as_str().unwrap()),
+        ("csr_digest", digest.as_str()),
+    ];
+    app.post("/connect/managed")
+        .acting_as(&owner)
+        .form(form)
+        .await
+        .assert_redirect_to("/dashboard");
+    app.post(route).json(&payload).await.assert_ok();
+    app.post(route).json(&payload).await.assert_ok();
+    app.post("/connect/managed")
+        .acting_as(&owner)
+        .form(form)
+        .await
+        .assert_status(404);
+    let proof = claim_profile::proof_message(id, INSTALL, secret);
+    payload["signature"] = json!(hex::encode(k.sign(proof.as_bytes()).as_ref()));
+    app.post("/api/agent/v1/pairing/managed/claim")
+        .json(&payload)
+        .await
+        .assert_status(404);
     Ok(())
 }

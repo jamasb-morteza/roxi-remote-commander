@@ -13,6 +13,9 @@ pub fn routes(route: &mut Router) {
         .post("/agent/v1/pairing/managed/begin", agent::begin_managed)
         .middleware(Throttle::per_minute(10).bucket("agent-begin"));
     route
+        .post("/agent/v1/pairing/managed/cancel", agent::cancel_managed)
+        .middleware(Throttle::per_minute(10).bucket("agent-cancel"));
+    route
         .post("/agent/v1/pairing/managed/claim", agent::claim_managed)
         .middleware(Throttle::per_minute(10).bucket("agent-claim"));
     route

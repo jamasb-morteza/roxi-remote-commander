@@ -22,6 +22,7 @@ pub async fn run(root: &Path) -> Result<()> {
     let monitor = HostMonitor::open(store.root()).await?;
     let control = super::control::Control::bind(&store)?;
     let mut supervisor = Supervisor::default();
+    let mut enrollments = super::enrollment::Tasks::default();
 
     for id in store.profile_ids()? {
         match start_profile(&store, &mut supervisor, id) {
@@ -48,7 +49,7 @@ pub async fn run(root: &Path) -> Result<()> {
                     Ok(request)=>request,
                     Err(_)=>continue,
                 };
-                let outcome=apply_control(&store,&mut supervisor,request).await;
+                let outcome=apply_control(&store,&mut supervisor,&mut enrollments,request).await;
                 let profiles=super::control::snapshot(&store,&supervisor).unwrap_or_default();
                 let reply=match outcome {
                     Ok(data)=>super::control::Reply{ok:true,profiles,error:None,data},
@@ -71,6 +72,7 @@ pub async fn run(root: &Path) -> Result<()> {
             }
         }
     }
+    enrollments.stop().await;
     for id in store.profile_ids()? {
         if supervisor.state(id).is_some() {
             supervisor.stop(id).await?;
@@ -131,13 +133,25 @@ fn start_profile(store: &Arc<Store>, supervisor: &mut Supervisor, id: Uuid) -> R
 async fn apply_control(
     store: &Arc<Store>,
     sup: &mut Supervisor,
+    enrollments: &mut super::enrollment::Tasks,
     request: super::control::Request,
 ) -> Result<Option<serde_json::Value>> {
     use super::control::Request;
     match request {
         Request::Status => Ok(None),
+        Request::EnrollmentCreate { origin, label } => {
+            let p = store.create(&origin, &label)?;
+            Ok(Some(serde_json::json!({"profile_id":p.id})))
+        }
+        Request::EnrollmentStep { profile_id, cancel } => {
+            if sup.state(profile_id).is_some() || store.enabled(profile_id)? {
+                return Err(Error::Conflict);
+            }
+            let step = enrollments.step(store, profile_id, cancel).await?;
+            Ok(Some(serde_json::to_value(step).map_err(|_| Error::Invalid)?))
+        }
         Request::Connect { profile_id: id } => {
-            if sup.state(id).is_some() {
+            if sup.state(id).is_some() || enrollments.busy(id) {
                 return Err(Error::Conflict);
             }
             store.set_enabled(id, true)?;
@@ -165,6 +179,9 @@ async fn apply_control(
             Ok(None)
         }
         Request::Certificate { request } => {
+            if enrollments.busy(request.profile_id()) {
+                return Err(Error::Conflict);
+            }
             // Validate and durably activate first. Failure must not stop a working connection.
             let data = request.execute(store)?;
             if let Some(id) = request.activation_target() {

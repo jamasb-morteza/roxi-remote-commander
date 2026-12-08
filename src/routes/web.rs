@@ -36,6 +36,13 @@ pub fn routes(route: &mut Router) {
         route.post("/logout", sessions::logout);
         route
             .post(
+                "/connect/managed/reapprove",
+                crate::domains::profiles::http::handlers::enrollment::reapprove_managed,
+            )
+            .middleware(crate::http::middleware::allow_enrollment)
+            .middleware(Throttle::per_minute(5).bucket("browser-enrollment"));
+        route
+            .post(
                 "/connect/managed",
                 crate::domains::profiles::http::handlers::enrollment::store_managed,
             )

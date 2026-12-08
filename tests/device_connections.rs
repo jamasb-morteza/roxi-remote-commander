@@ -1940,7 +1940,7 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
             assert!(claim_profile::execute(claim()).await.is_err());
             let result = claim_profile::execute_managed(claim()).await?;
             assert_eq!(result.organization_id, org);
-            assert!(claim_profile::execute_managed(claim()).await.is_err());
+            assert_eq!(claim_profile::execute_managed(claim()).await?.binding, result.binding);
             result.binding
         } else {
             claim_profile::execute(claim()).await?

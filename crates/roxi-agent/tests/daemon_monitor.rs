@@ -160,3 +160,69 @@ async fn local_control_denies_unpaired_connect_and_reports_status() {
     assert!(!root.join("control.sock").exists());
     assert!(Store::open(&root).is_ok());
 }
+
+#[tokio::test]
+async fn enrollment_network_step_does_not_block_daemon_control() {
+    use roxi_agent::daemon::{
+        control::{self, Request},
+        enrollment,
+    };
+    use roxi_agent::profiles::enrollment::Step;
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        net::TcpListener,
+        process::Command,
+        time::{Duration, timeout},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("state");
+    let s = Store::open(&root).unwrap();
+    let other = s.create("https://server.example.test", "Existing profile").unwrap();
+    drop(s);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+        .arg("daemon")
+        .arg(&root)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    timeout(Duration::from_secs(8), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let id = enrollment::create(&root, &origin, "Pending profile").await.unwrap();
+    assert!(matches!(
+        enrollment::local_step(&root, id, false).await.unwrap(),
+        Step::Running
+    ));
+    let (_stalled, _) = timeout(Duration::from_secs(4), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let status = timeout(Duration::from_secs(2), control::request(&root, &Request::Status))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.ok && status.profiles.len() == 2);
+    assert!(status.profiles.iter().any(|p| p.id == other.id && !p.enabled));
+    assert!(matches!(
+        enrollment::local_step(&root, id, false).await.unwrap(),
+        Step::Running
+    ));
+    let pid = child.id().unwrap();
+    assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGTERM) }, 0);
+    assert!(
+        timeout(Duration::from_secs(5), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let s = Store::open(&root).unwrap();
+    assert!(s.load(id).is_ok() && s.load(other.id).is_ok());
+}

@@ -23,6 +23,15 @@ const LIMIT: usize = 73728;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Status,
+    EnrollmentCreate {
+        origin: String,
+        label: String,
+    },
+    EnrollmentStep {
+        profile_id: Uuid,
+        cancel: bool,
+    },
+
     Connect {
         profile_id: Uuid,
     },
