@@ -165,7 +165,7 @@ export default function Monitoring({
                                 value={approval.data.request_json}
                                 onChange={(e) => approval.setData('request_json', e.target.value)}
                             />
-                            <Button disabled={approval.processing || !approval.data.request_json}>
+                            <Button type="submit" disabled={approval.processing || !approval.data.request_json}>
                                 Approve request
                             </Button>
                             {approval.errors.request_json && (

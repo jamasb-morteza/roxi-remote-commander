@@ -45,7 +45,7 @@ function BindingForm({ base, workspace, devices }: { base: string; workspace: Wo
                     value={form.data.requested_root}
                     onChange={(e) => form.setData('requested_root', e.target.value)}
                 />
-                <Button disabled={form.processing}>Request binding</Button>
+                <Button type="submit" disabled={form.processing}>Request binding</Button>
             </div>
             <p className="text-xs text-destructive">{form.errors.device_id || form.errors.requested_root}</p>
         </form>
@@ -87,7 +87,7 @@ function GrantForm({ base, binding, members }: { base: string; binding: Binding;
                 <option value="read">Read</option>
                 {member?.role !== 'viewer' && <option value="execute">Execute</option>}
             </select>
-            <Button variant="outline" disabled={form.processing}>
+            <Button type="submit" variant="outline" disabled={form.processing}>
                 Request grant
             </Button>
             <p className="text-xs text-destructive">{form.errors.user_id || form.errors.capability}</p>
@@ -236,7 +236,7 @@ export default function Project({
                                 <option value="developer">Developer</option>
                                 <option value="viewer">Viewer</option>
                             </select>
-                            <Button disabled={member.processing}>Add member</Button>
+                            <Button type="submit" disabled={member.processing}>Add member</Button>
                             <p className="text-xs text-destructive">{member.errors.user_id || member.errors.role}</p>
                         </form>
                     )}
@@ -333,7 +333,7 @@ export default function Project({
                                 value={workspace.data.name}
                                 onChange={(e) => workspace.setData('name', e.target.value)}
                             />
-                            <Button disabled={workspace.processing}>Create workspace</Button>
+                            <Button type="submit" disabled={workspace.processing}>Create workspace</Button>
                             <p className="text-xs text-destructive">{workspace.errors.name}</p>
                         </form>
                     )}

@@ -97,7 +97,7 @@ export default function Organization({
                                 value={projectForm.data.name}
                                 onChange={(e) => projectForm.setData('name', e.target.value)}
                             />
-                            <Button disabled={projectForm.processing}>Create project</Button>
+                            <Button type="submit" disabled={projectForm.processing}>Create project</Button>
                             <p className="text-sm text-destructive">{projectForm.errors.name}</p>
                         </form>
                     )}
@@ -166,7 +166,7 @@ export default function Organization({
                                     <option value="member">Member</option>
                                     <option value="admin">Admin</option>
                                 </select>
-                                <Button disabled={invite.processing}>Invite</Button>
+                                <Button type="submit" disabled={invite.processing}>Invite</Button>
                             </div>
                             <p className="text-sm text-destructive">{invite.errors.email || invite.errors.role}</p>
                         </form>
@@ -278,7 +278,7 @@ export default function Organization({
                                 />
                                 <p className="text-xs text-destructive">{profileForm.errors.fingerprint}</p>
                             </div>
-                            <Button disabled={profileForm.processing}>Approve my profile</Button>
+                            <Button type="submit" disabled={profileForm.processing}>Approve my profile</Button>
                         </form>
                     ) : (
                         <Link href="/verify-email" className="text-sm underline">
@@ -364,7 +364,7 @@ export default function Organization({
                                 />
                                 <p className="text-destructive text-sm">{form.errors.fingerprint}</p>
                             </div>
-                            <Button disabled={form.processing}>Approve pairing</Button>
+                            <Button type="submit" disabled={form.processing}>Approve pairing</Button>
                         </form>
                     </CardContent>
                 </Card>

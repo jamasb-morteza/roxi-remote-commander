@@ -128,8 +128,8 @@ export default function Login({ registrationOpen, googleOnly, googleClientId, go
                             />
                             <p className="text-sm text-destructive">{form.errors.password}</p>
                         </div>
-                        <Button className="w-full" disabled={form.processing}>
-                            Sign in
+                        <Button type="submit" className="w-full" disabled={form.processing}>
+                            {form.processing ? "Signing in…" : "Sign in"}
                         </Button>
                     </form>}
                     {googleClientId && googleNonce && <div className="mt-4 space-y-3">

@@ -98,7 +98,7 @@ export default function JobIntents({
                                     })
                                 }
                             />
-                            <Button disabled={form.processing || !form.data.binding_id || !form.data.path}>
+                            <Button type="submit" disabled={form.processing || !form.data.binding_id || !form.data.path}>
                                 Request read
                             </Button>
                             <p className="text-sm text-destructive">

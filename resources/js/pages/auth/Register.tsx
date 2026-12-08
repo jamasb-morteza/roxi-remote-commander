@@ -19,7 +19,7 @@ export default function Register({ localAuth }: { localAuth?: boolean }) {
                         className="space-y-4"
                         onSubmit={(e) => {
                             e.preventDefault();
-                            form.post('/register', { onFinish: () => form.reset('password', 'password_confirmation') });
+                            form.post('/register', { onSuccess: () => form.reset('password', 'password_confirmation') });
                         }}
                     >
                         {(
@@ -45,11 +45,11 @@ export default function Register({ localAuth }: { localAuth?: boolean }) {
                                     value={form.data[f.key]}
                                     onChange={(e) => form.setData(f.key, e.target.value)}
                                 />
-                                <p className="text-sm text-destructive">{form.errors[f.key]}</p>
+                                {form.errors[f.key] && <p role="alert" className="text-sm text-destructive">{form.errors[f.key]}</p>}
                             </div>
                         ))}
-                        <Button className="w-full" disabled={form.processing}>
-                            Create account
+                        <Button type="submit" className="w-full" disabled={form.processing}>
+                            {form.processing ? "Creating account…" : "Create account"}
                         </Button>
                     </form>
                     <p className="mt-4 text-sm text-muted-foreground">

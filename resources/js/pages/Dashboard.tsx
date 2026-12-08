@@ -91,7 +91,7 @@ export default function Dashboard({
                                 value={form.data.name}
                                 onChange={(e) => form.setData('name', e.target.value)}
                             />
-                            <Button disabled={form.processing || !user.email_verified_at}>Create</Button>
+                            <Button type="submit" disabled={form.processing || !user.email_verified_at}>Create</Button>
                         </form>
                         <p className="text-sm text-destructive">{form.errors.name}</p>
                     </CardContent>
