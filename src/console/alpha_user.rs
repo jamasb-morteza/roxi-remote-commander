@@ -29,10 +29,10 @@ async fn create_user(console: &mut Console) -> laravel::Result<()> {
         return Ok(());
     }
     let password = console
-        .password("Choose a password (at least 16 characters)")
+        .password("Choose a password (at least 8 characters)")
         .required(true)
         .await?;
-    laravel::abort_if(password.chars().count() < 16 || password.len() > 72, 422)?;
+    laravel::abort_if(!valid_local_password(&password), 422)?;
     let confirmation = console.password("Confirm password").required(true).await?;
     laravel::abort_unless(password == confirmation, 422)?;
     if !console
@@ -93,10 +93,10 @@ async fn verify_local_account(console: &mut Console) -> laravel::Result<()> {
         return Ok(());
     }
     let password = console
-        .password("New password (at least 16 characters)")
+        .password("New password (at least 8 characters)")
         .required(true)
         .await?;
-    laravel::abort_if(password.chars().count() < 16 || password.len() > 72, 422)?;
+    laravel::abort_if(!valid_local_password(&password), 422)?;
     let confirmation = console.password("Confirm password").required(true).await?;
     laravel::abort_unless(password == confirmation, 422)?;
     // Rotate the original registration password so an email-squatting account
@@ -168,10 +168,10 @@ async fn admin(console: &mut Console) -> laravel::Result<()> {
         .default(false).await? { return Ok(()); }
     let password = if existing.as_ref().is_none_or(|user| user.email_verified_at.is_none()) {
         let password = console
-            .password("Set password (at least 16 characters)")
+            .password("Set password (at least 8 characters)")
             .required(true)
             .await?;
-        laravel::abort_if(password.chars().count() < 16 || password.len() > 72, 422)?;
+        laravel::abort_if(!valid_local_password(&password), 422)?;
         let confirmation = console.password("Confirm password").required(true).await?;
         laravel::abort_unless(password == confirmation, 422)?;
         Some(laravel::hash::make(&password).await?)
@@ -189,4 +189,21 @@ async fn admin(console: &mut Console) -> laravel::Result<()> {
     let (id, role) = provision_admin::execute(account, organization).await?;
     console.success(format!("Account verified. Organization {id}; role: {role}."));
     Ok(())
+}
+
+fn valid_local_password(password: &str) -> bool {
+    password.chars().count() >= 8 && password.len() <= 72
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_local_password;
+
+    #[test]
+    fn local_cli_password_accepts_eight_characters_and_respects_bcrypt_limit() {
+        assert!(!valid_local_password("1234567"));
+        assert!(valid_local_password("12345678"));
+        assert!(valid_local_password(&"a".repeat(72)));
+        assert!(!valid_local_password(&"a".repeat(73)));
+    }
 }
