@@ -10,9 +10,11 @@ export default function Dashboard({
     user,
     organizations,
     invitations,
+    localAuth,
 }: {
     user: { name: string; email: string; email_verified_at: string | null };
     organizations: Organization[];
+    localAuth?: boolean;
     invitations: { id: string; organization_name: string; role: string }[];
 }) {
     const form = useForm({ name: '' });
@@ -61,9 +63,9 @@ export default function Dashboard({
                 )}
                 {!user.email_verified_at && (
                     <div className="rounded-lg border p-4 text-sm">
-                        Verify your email before managing devices or memberships.{' '}
+                        {localAuth ? "Your account is pending administrator verification. Contact your administrator to activate workspace access." : "Verify your email before managing devices or memberships."}{' '}
                         <Link className="underline" href="/verify-email">
-                            Request verification
+                            {localAuth ? "Verification details" : "Request verification"}
                         </Link>
                     </div>
                 )}
@@ -89,7 +91,7 @@ export default function Dashboard({
                                 value={form.data.name}
                                 onChange={(e) => form.setData('name', e.target.value)}
                             />
-                            <Button disabled={form.processing}>Create</Button>
+                            <Button disabled={form.processing || !user.email_verified_at}>Create</Button>
                         </form>
                         <p className="text-sm text-destructive">{form.errors.name}</p>
                     </CardContent>

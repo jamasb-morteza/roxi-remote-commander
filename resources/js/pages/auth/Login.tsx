@@ -40,7 +40,13 @@ function GoogleLogin({ clientId, nonce }: { clientId: string; nonce: string }) {
                             headers: { 'Content-Type': 'application/json', Accept: 'application/json', 'X-XSRF-TOKEN': decodeURIComponent(csrf) },
                             body: JSON.stringify({ credential }),
                         });
-                        if (!response.ok || !(await response.json()).ok) throw new Error('Login denied');
+                        if (!response.ok) {
+                            if (active) setError(response.status === 503
+                                ? 'Google authentication is temporarily unavailable. Use your email and password if available.'
+                                : 'Google sign-in was denied. Check your invitation and reload.');
+                            return;
+                        }
+                        if (!(await response.json()).ok) throw new Error('Login denied');
                         window.location.assign('/dashboard');
                     } catch {
                         if (active) setError('Google sign-in failed. Check your invitation and reload to try again.');
@@ -90,7 +96,6 @@ export default function Login({ registrationOpen, googleOnly, googleClientId, go
                     <CardDescription>Sign in to your workspace.</CardDescription>
                 </CardHeader>
                 <CardContent>
-                    {googleClientId && googleNonce && <GoogleLogin clientId={googleClientId} nonce={googleNonce} />}
                     {googleOnly && !googleClientId && <p role="alert">Google sign-in is not configured. Contact your administrator.</p>}
                     {!googleOnly && <form
                         className="space-y-4"
@@ -127,6 +132,10 @@ export default function Login({ registrationOpen, googleOnly, googleClientId, go
                             Sign in
                         </Button>
                     </form>}
+                    {googleClientId && googleNonce && <div className="mt-4 space-y-3">
+                        {!googleOnly && <p className="text-center text-xs text-muted-foreground">Or continue with Google</p>}
+                        <GoogleLogin clientId={googleClientId} nonce={googleNonce} />
+                    </div>}
                     {registrationOpen && <p className="mt-4 text-sm text-muted-foreground">
                         New here?{' '}
                         <Link href="/register" className="underline text-foreground">

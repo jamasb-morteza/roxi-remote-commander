@@ -1,6 +1,6 @@
 # ALPHA-01 — Production Web Deployment (joolio-dev)
 
-The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolated managed transport (18741/18742) remain independent. This deployment uses the existing production database on PostgreSQL 5432, with a new restricted application role (`roxi_commander_web`) and a distinct APP_KEY, not the transport private key or development configuration. Production web/queue/scheduler use native Rust and a dedicated non-login OS identity (`roxi_commander_web`), immutable versioned releases and private writable storage. Public self-registration is disabled in production; an operator provisions Google-invited accounts in the default Google-only mode. Resend remains optional for password/email mode. Organization owners are not global superusers. Remote command execution and public MCP remain disabled.
+The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolated managed transport (18741/18742) remain independent. This deployment uses the existing production database on PostgreSQL 5432, with a new restricted application role (`roxi_commander_web`) and a distinct APP_KEY, not the transport private key or development configuration. Production web/queue/scheduler use native Rust and a dedicated non-login OS identity (`roxi_commander_web`), immutable versioned releases and private writable storage. Public self-registration is disabled in production; an operator provisions Google-invited accounts in the default local mode. Resend remains optional for password/email mode. Organization owners are not global superusers. Remote command execution and public MCP remain disabled.
 
 ## Prepare (administrator, root shell only)
 
@@ -11,7 +11,7 @@ The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolat
    ```bash
    deploy/scripts/install-alpha-web.sh prepare
    ```
-   Edit /etc/roxi-web/production.env (root:root 0600). Generate an independent 32-byte key (`openssl rand -base64 32`, prefix base64:). URL-encode the new roxi_commander_web password. Configure Google Identity Services as described below (default Google-only mode), or configure real Resend if deliberately enabling password/email mode. Do not paste secrets into chats or commit them. The template requires secure encrypted database sessions, exact HTTPS origin and proxy address, database queue/cache, and disabled managed transport/MCP exposure.
+   Edit /etc/roxi-web/production.env (root:root 0600). Generate an independent 32-byte key (`openssl rand -base64 32`, prefix base64:). URL-encode the new roxi_commander_web password. Configure Google Identity Services as described below (default local mode), or configure real Resend if deliberately enabling password/email mode. Do not paste secrets into chats or commit them. The template requires secure encrypted database sessions, exact HTTPS origin and proxy address, database queue/cache, and disabled managed transport/MCP exposure.
 5. Stage and activate (root, use the actual reviewed release identifier):
    ```bash
    deploy/scripts/install-alpha-web.sh stage alpha01-REVIEWED-COMMIT storage/local/alpha-web-build
@@ -20,7 +20,23 @@ The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolat
    The installer checks hashes, migration status, exact production settings and role/DB target, installs a dedicated nftables table restricting TCP 18743 to loopback and the reviewed proxy, starts only the three new units, and checks local health. Previous release is restored on failed health where available. It does not modify the host's existing nftables tables or existing services. Verify the firewall is still present after any host-wide firewall reload; do not expose the backend until a negative probe from a different machine succeeds. If the Caddy container uses a different source IP, stop and review the peer IP and update both boundaries (nftables and app trust) together; never permit the entire LAN.
 6. In existing CaddyUI, create a managed HTTPS domain for commander.roxivia.ir pointing to http://192.168.50.73:18743. Use the reviewed Caddy fragment in deploy/caddy/alpha-web.caddy.example as guidance, preserve other domains, and confirm actual proxy source IP. Caddy must replace client-supplied forwarded host/proto; its normal reverse_proxy behavior constructs X-Forwarded-For from the trusted connection. Do not configure issuer/agent listeners as HTTP proxy upstreams (ALPHA-03). Confirm public DNS and trusted certificate, HTTP-to-HTTPS redirect, and no direct backend access from another LAN client.
 
-## Google Identity Services (Alpha default)
+## Local password login (Alpha default)
+
+Local auth works without mail or Google connectivity. Set:
+```dotenv
+MAIL_MAILER=log
+ROXI_GOOGLE_ONLY=false
+ROXI_WEB_LOCAL_AUTH=true
+ROXI_WEB_INVITE_ONLY=false
+```
+Keep the existing Google client ID if desired; Google sign-in is optional and its outage does not affect local login. Set invite-only to true to close the public signup form while retaining local password login. Registration creates an unverified account with a hashed password and a session. Workspace creation and sensitive membership/device actions require verification. A trusted operator must independently verify identity/email ownership (e.g. in person); never approve an address solely because it appears on the signup form.
+
+```bash
+deploy/scripts/install-alpha-web.sh console roxi:user:approve-local
+```
+The operator selects the account by email, explicitly confirms independent verification, and sets a fresh password interactively, invalidating the original password and sessions. This also converts an unverified account previously provisioned for Google to local access without deleting it. Share the new password securely with the verified account holder. No new database migration is required beyond the existing Google login migration. No SMTP, Resend, or fake verification links are required. Existing verified accounts can still use their password.
+
+## Google Identity Services (optional Google-only mode)
 
 Create a dedicated Google Auth Platform OAuth client of type Web application. Add the exact authorized JavaScript origin `https://commander.roxivia.ir`, configure the consent screen and add the pilot accounts to Test users when required. The GIS official button and One Tap use the same signed browser ID token callback, not the OAuth redirect/code flow; no redirect URI or Google client secret is used by this implementation. One Tap depends on browser policy and the Google session; the normal button remains available.
 
@@ -28,6 +44,8 @@ Replace the old mail configuration lines with:
 ```dotenv
 MAIL_MAILER=log
 ROXI_GOOGLE_ONLY=true
+ROXI_WEB_LOCAL_AUTH=false
+ROXI_WEB_INVITE_ONLY=true
 GOOGLE_CLIENT_ID=YOUR_ACTUAL_CLIENT_ID.apps.googleusercontent.com
 ```
 Remove unused MAIL_FROM_ADDRESS / RESEND_API_KEY placeholders. Password login, public registration and email verification sending are disabled in this mode. Only explicitly provisioned Google invitations are accepted. Gmail or authoritative Google Workspace email is required at first sign-in, and the exact Google subject is pinned; email/subject changes are refused. No Google access/refresh token is stored. The normal password/Resend mode remains available only when explicitly configured.

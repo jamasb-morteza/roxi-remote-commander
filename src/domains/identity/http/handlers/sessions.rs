@@ -31,7 +31,10 @@ pub async fn show_login(session: Session) -> laravel::Result<Page> {
 }
 pub async fn show_register() -> laravel::Result<Page> {
     laravel::abort_unless(crate::config::alpha_web::registration_open(), 404)?;
-    Ok(inertia::render("auth/Register", props! {}))
+    Ok(inertia::render(
+        "auth/Register",
+        props! { localAuth => crate::config::alpha_web::local_auth() },
+    ))
 }
 
 pub async fn login(auth: Auth<User>, Valid(input): Valid<Login>) -> laravel::Result<Redirect> {

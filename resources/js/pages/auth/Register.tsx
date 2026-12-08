@@ -4,7 +4,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 
-export default function Register() {
+export default function Register({ localAuth }: { localAuth?: boolean }) {
     const form = useForm({ name: '', email: '', password: '', password_confirmation: '' });
     return (
         <main className="min-h-screen flex items-center justify-center bg-muted/40 p-6">
@@ -12,7 +12,7 @@ export default function Register() {
             <Card className="w-full max-w-sm">
                 <CardHeader>
                     <CardTitle>Create your Roxi account</CardTitle>
-                    <CardDescription>Start with your own organization.</CardDescription>
+                    <CardDescription>{localAuth ? "Create an account. Your administrator will confirm your identity before workspace access." : "Start with your own organization."}</CardDescription>
                 </CardHeader>
                 <CardContent>
                     <form

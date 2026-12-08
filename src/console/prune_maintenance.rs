@@ -44,3 +44,11 @@ async fn google_login_ready(console: &mut Console) -> laravel::Result<()> {
     console.success("Google-only login is configured.");
     Ok(())
 }
+
+/// Validate explicitly configured local authentication.
+#[command("roxi:local-login-ready")]
+async fn local_login_ready(console: &mut Console) -> laravel::Result<()> {
+    laravel::abort_unless(crate::config::alpha_web::local_auth(), 422)?;
+    console.success("Local authentication is configured. Email delivery disabled.");
+    Ok(())
+}

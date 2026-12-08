@@ -208,3 +208,58 @@ async fn invitation_only_blocks_public_registration_before_validation(app: Appli
     app.get("/login").await.assert_ok();
     Ok(())
 }
+
+fn local_auth_app() -> Application {
+    app::testing::configure()
+        .with_envs([
+            ("ROXI_WEB_LOCAL_AUTH", "true"),
+            ("ROXI_GOOGLE_ONLY", "false"),
+            ("ROXI_WEB_INVITE_ONLY", "false"),
+            ("MAIL_MAILER", "log"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = local_auth_app)]
+async fn local_registration_and_password_login_require_no_google_or_mail(app: Application) -> laravel::Result<()> {
+    let email = "local-pilot@example.test";
+    let password = "Strong-local-fixture-password-42!";
+    app.get("/register").await.assert_ok();
+    let registration = app
+        .post("/register")
+        .form([
+            ("name", "Local Pilot"),
+            ("email", email),
+            ("password", password),
+            ("password_confirmation", password),
+        ])
+        .await;
+    registration.assert_redirect_to("/dashboard");
+    let user = User::query().filter(User::email.eq(email)).first().await?.unwrap();
+    assert!(user.email_verified_at.is_none());
+    assert!(!user.google_invited);
+    registration.assert_authenticated_as(&user);
+    app.post("/verify-email").acting_as(&user).await.assert_status(404);
+    app.post("/organizations")
+        .acting_as(&user)
+        .form([("name", "Unauthorized")])
+        .await
+        .assert_status(403);
+    let logged_in = app
+        .post("/login")
+        .form([("email", email), ("password", password)])
+        .await;
+    logged_in.assert_authenticated_as(&user);
+    app.get("/dashboard").with_cookies_from(&logged_in).await.assert_ok();
+    let id = user.id;
+    // Simulate trusted operator confirmation; no browser route can set this field.
+    db::query!("UPDATE users SET email_verified_at=now() WHERE id={id}")
+        .update()
+        .await?;
+    app.post("/organizations")
+        .with_cookies_from(&logged_in)
+        .form([("name", "Approved workspace")])
+        .await
+        .assert_redirect_to("/dashboard");
+    Ok(())
+}

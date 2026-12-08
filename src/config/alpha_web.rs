@@ -6,6 +6,8 @@ pub struct AlphaWeb {
     pub invite_only: bool,
     #[env("ROXI_GOOGLE_ONLY", default = false)]
     pub google_only: bool,
+    #[env("ROXI_WEB_LOCAL_AUTH", default = false)]
+    pub local_auth: bool,
     #[env("GOOGLE_CLIENT_ID")]
     pub google_client_id: Option<String>,
     #[env("ROXI_WEB_TRUSTED_PROXY")]
@@ -16,6 +18,16 @@ pub struct AlphaWeb {
 
 pub fn google_only() -> bool {
     laravel::config().section::<AlphaWeb>().google_only
+}
+
+pub fn local_auth() -> bool {
+    let config = laravel::config();
+    let alpha = config.section::<AlphaWeb>();
+    alpha.local_auth && !alpha.google_only
+}
+
+pub fn mail_verification_enabled() -> bool {
+    !google_only() && !local_auth()
 }
 
 pub fn google_client_id() -> Option<String> {
@@ -36,13 +48,12 @@ pub fn valid_google_client_id(id: &str) -> bool {
 
 pub fn registration_open() -> bool {
     let config = laravel::config();
-    registration_allowed(config.app.env.as_str())
-        && !config.section::<AlphaWeb>().invite_only
-        && !config.section::<AlphaWeb>().google_only
+    let alpha = config.section::<AlphaWeb>();
+    registration_allowed(config.app.env.as_str(), alpha.local_auth) && !alpha.invite_only && !alpha.google_only
 }
 
-fn registration_allowed(environment: &str) -> bool {
-    matches!(environment, "local" | "testing")
+fn registration_allowed(environment: &str, local_auth: bool) -> bool {
+    matches!(environment, "local" | "testing") || (environment == "production" && local_auth)
 }
 
 pub fn trusted_proxy(value: Option<&str>) -> Option<String> {
@@ -70,10 +81,12 @@ mod tests {
 
     #[test]
     fn public_registration_is_closed_outside_development() {
-        assert!(registration_allowed("local"));
-        assert!(registration_allowed("testing"));
+        assert!(registration_allowed("local", false));
+        assert!(registration_allowed("testing", false));
+        assert!(registration_allowed("production", true));
+        assert!(!registration_allowed("staging", true));
         for env in ["production", "staging", "unknown", ""] {
-            assert!(!registration_allowed(env));
+            assert!(!registration_allowed(env, false));
         }
     }
 }

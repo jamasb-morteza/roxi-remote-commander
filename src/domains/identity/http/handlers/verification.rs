@@ -12,7 +12,7 @@ pub async fn notice(user: Authenticated<User>) -> Response {
     }
     inertia::render(
         "auth/VerifyEmail",
-        props! { email => &user.email, googleOnly => crate::config::alpha_web::google_only() },
+        props! { email => &user.email, googleOnly => crate::config::alpha_web::google_only(), localAuth => crate::config::alpha_web::local_auth() },
     )
     .into_response()
 }

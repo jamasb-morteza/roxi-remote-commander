@@ -37,11 +37,11 @@ pub fn routes(route: &mut Router) {
         route.get("/verify-email", verification::notice);
         route
             .post("/verify-email", verification::resend)
-            .middleware(crate::http::middleware::allow_password_auth)
+            .middleware(crate::http::middleware::allow_mail_verification)
             .middleware(Throttle::per_minute(3).bucket("verify-resend"));
         route
             .get("/verify-email/{id}/{hash}", verification::verify)
-            .middleware(crate::http::middleware::allow_password_auth)
+            .middleware(crate::http::middleware::allow_mail_verification)
             .middleware(Throttle::per_minute(6).bucket("verify-link"));
         route
             .post("/organizations/{id}/pairing/approve", devices::approve)
