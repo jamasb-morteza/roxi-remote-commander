@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Head, Link, router } from '@inertiajs/react';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
@@ -27,6 +28,13 @@ type Device = {
     sample: string | null;
     sample_received_at: string | null;
 };
+type Rollup = {
+    sample_count: number;
+    max_memory_bytes: number | null;
+    avg_memory_bytes: number | null;
+    total_oom_kills: number | null;
+    latest_observed_at_ms: number | null;
+};
 const bytes = (v: number | null | undefined) =>
     v == null
         ? 'Not available'
@@ -48,6 +56,33 @@ export default function Monitoring({
     organization: { id: string; name: string };
     devices: Device[];
 }) {
+    const [rollups, setRollups] = useState<Record<string, Rollup>>({});
+    const [loadingRollup, setLoadingRollup] = useState<Record<string, boolean>>({});
+    const [rollupError, setRollupError] = useState<Record<string, string>>({});
+
+    const loadRollup = async (deviceId: string) => {
+        setLoadingRollup((prev) => ({ ...prev, [deviceId]: true }));
+        setRollupError((prev) => {
+            const next = { ...prev };
+            delete next[deviceId];
+            return next;
+        });
+        try {
+            const res = await fetch(`/organizations/${organization.id}/monitoring/${deviceId}/rollup`, {
+                headers: { Accept: 'application/json' },
+            });
+            if (!res.ok) {
+                throw new Error(`HTTP ${res.status}`);
+            }
+            const data: Rollup = await res.json();
+            setRollups((prev) => ({ ...prev, [deviceId]: data }));
+        } catch {
+            setRollupError((prev) => ({ ...prev, [deviceId]: 'Unable to load 24h rollup' }));
+        } finally {
+            setLoadingRollup((prev) => ({ ...prev, [deviceId]: false }));
+        }
+    };
+
     return (
         <main className="mx-auto max-w-6xl p-6 space-y-6">
             <Head title="Resource monitoring" />
@@ -111,9 +146,48 @@ export default function Monitoring({
                             </CardDescription>
                         </CardHeader>
                         <CardContent className="space-y-3">
-                            <p className="text-xs text-muted-foreground">
-                                Last sample received: {d.sample_received_at ?? 'No sample received'}
-                            </p>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <p className="text-xs text-muted-foreground">
+                                    Last sample received: {d.sample_received_at ?? 'No sample received'}
+                                </p>
+                                <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={Boolean(loadingRollup[d.device_id])}
+                                    onClick={() => void loadRollup(d.device_id)}
+                                >
+                                    {loadingRollup[d.device_id] ? 'Loading 24h rollup...' : 'Load 24h rollup'}
+                                </Button>
+                            </div>
+                            {rollupError[d.device_id] && (
+                                <p className="text-xs text-destructive">{rollupError[d.device_id]}</p>
+                            )}
+                            {rollups[d.device_id] && (
+                                <div className="grid gap-3 sm:grid-cols-4 rounded-md border bg-muted/30 p-3">
+                                    <div>
+                                        <p className="text-xs text-muted-foreground">24h samples</p>
+                                        <p className="font-medium">{number(rollups[d.device_id].sample_count)}</p>
+                                    </div>
+                                    <div>
+                                        <p className="text-xs text-muted-foreground">24h max RAM</p>
+                                        <p className="font-medium">{bytes(rollups[d.device_id].max_memory_bytes)}</p>
+                                    </div>
+                                    <div>
+                                        <p className="text-xs text-muted-foreground">24h avg RAM</p>
+                                        <p className="font-medium">
+                                            {bytes(
+                                                rollups[d.device_id].avg_memory_bytes != null
+                                                    ? Math.round(rollups[d.device_id].avg_memory_bytes!)
+                                                    : null,
+                                            )}
+                                        </p>
+                                    </div>
+                                    <div>
+                                        <p className="text-xs text-muted-foreground">24h OOM kills</p>
+                                        <p className="font-medium">{number(rollups[d.device_id].total_oom_kills)}</p>
+                                    </div>
+                                </div>
+                            )}
                             <div className="grid gap-3 sm:grid-cols-3">
                                 {[
                                     { label: 'RAM', value: bytes(sample?.memory_current_bytes) },

@@ -64,6 +64,10 @@ pub fn routes(route: &mut Router) {
             "/organizations/{id}/monitoring",
             crate::domains::monitoring::http::handlers::monitoring::show,
         );
+        route.get(
+            "/organizations/{id}/monitoring/{device}/rollup",
+            crate::domains::monitoring::http::handlers::monitoring::rollup,
+        );
         route
             .post("/organizations/{org}/projects", projects::store)
             .middleware(Throttle::per_minute(30).bucket("project-write"));

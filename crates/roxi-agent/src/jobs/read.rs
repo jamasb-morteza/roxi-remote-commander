@@ -2,7 +2,7 @@
 use crate::{
     Error, Result,
     filesystem::Workspace,
-    journal::{JobIdentity, Journal, Receipt, TerminalState},
+    journal::{JobIdentity, Journal, Receipt, TerminalState, UnreconciledReceipt},
     profiles::ServerBinding,
 };
 use serde::{Deserialize, Serialize};
@@ -217,5 +217,46 @@ pub fn wire(r: &Receipt) -> Result<WireReceipt> {
         stdout: r.stdout.clone(),
         stderr: r.stderr.clone(),
         truncated: r.truncated,
+    })
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconciliationReport {
+    pub reconciled: usize,
+    pub permanently_rejected: usize,
+    pub deferred: usize,
+    pub unknown_jobs: Vec<JobIdentity>,
+}
+/// Submits durable terminal receipts after reconnect without ever re-executing an operation.
+pub async fn reconcile_journal<F, Fut>(journal: &Journal, mut submit: F) -> Result<ReconciliationReport>
+where
+    F: FnMut(UnreconciledReceipt) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
+    let pending = journal.unreconciled_receipts().await?;
+    let mut reconciled = 0usize;
+    let mut permanently_rejected = 0usize;
+    let mut deferred = 0usize;
+    for item in pending {
+        let id = item.identity.id;
+        match submit(item).await {
+            Ok(()) => {
+                journal.mark_reconciled(id).await?;
+                reconciled += 1;
+            }
+            Err(Error::Authentication | Error::Conflict | Error::Invalid) => {
+                journal.mark_reconciled(id).await?;
+                permanently_rejected += 1;
+            }
+            Err(_) => {
+                deferred += 1;
+            }
+        }
+    }
+    let unknown_jobs = journal.unknown_jobs().await?;
+    Ok(ReconciliationReport {
+        reconciled,
+        permanently_rejected,
+        deferred,
+        unknown_jobs,
     })
 }

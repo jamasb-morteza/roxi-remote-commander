@@ -65,6 +65,12 @@ impl Receipt {
         Ok(())
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreconciledReceipt {
+    pub identity: JobIdentity,
+    pub digest: String,
+    pub receipt: Receipt,
+}
 pub struct Journal {
     pool: SqlitePool,
     profile: Uuid,
@@ -121,7 +127,15 @@ impl Journal {
         if bound != profile.to_string() {
             return Err(Error::Invalid);
         }
-        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY,project_id TEXT NOT NULL,workspace_id TEXT NOT NULL,actor_id INTEGER NOT NULL CHECK(actor_id>0),digest TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('accepted','running','unknown','succeeded','failed','cancelled')))").execute(&pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY,project_id TEXT NOT NULL,workspace_id TEXT NOT NULL,actor_id INTEGER NOT NULL CHECK(actor_id>0),digest TEXT NOT NULL,state TEXT NOT NULL CHECK(state IN ('accepted','running','unknown','succeeded','failed','cancelled')),reconciled INTEGER NOT NULL DEFAULT 0)").execute(&pool).await?;
+        let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('jobs')")
+            .fetch_all(&pool)
+            .await?;
+        if !columns.iter().any(|name| name == "reconciled") {
+            sqlx::query("ALTER TABLE jobs ADD COLUMN reconciled INTEGER NOT NULL DEFAULT 0")
+                .execute(&pool)
+                .await?;
+        }
         sqlx::query("CREATE INDEX IF NOT EXISTS jobs_actor_scope ON jobs(project_id,actor_id,state)")
             .execute(&pool)
             .await?;
@@ -285,6 +299,58 @@ impl Journal {
             return Err(Error::Invalid);
         }
         Ok(sqlx::query_as("SELECT id,digest,state FROM jobs WHERE project_id=? AND actor_id=? AND state IN ('accepted','running','unknown') ORDER BY id LIMIT ?").bind(project.to_string()).bind(actor).bind(limit).fetch_all(&self.pool).await?)
+    }
+    pub async fn unreconciled_receipts(&self) -> Result<Vec<UnreconciledReceipt>> {
+        let rows: Vec<(String, String, String, i64, String, String)> = sqlx::query_as(
+            "SELECT j.id,j.project_id,j.workspace_id,j.actor_id,j.digest,r.body FROM jobs j JOIN job_receipts r ON r.job_id=j.id WHERE j.reconciled=0 AND j.state IN ('succeeded','failed','cancelled') ORDER BY j.id LIMIT 1000",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, project_id, workspace_id, actor_id, digest, body)| {
+                Ok(UnreconciledReceipt {
+                    identity: JobIdentity {
+                        id: Uuid::parse_str(&id).map_err(|_| Error::Invalid)?,
+                        project_id: Uuid::parse_str(&project_id).map_err(|_| Error::Invalid)?,
+                        workspace_id: Uuid::parse_str(&workspace_id).map_err(|_| Error::Invalid)?,
+                        actor_id: u64::try_from(actor_id).map_err(|_| Error::Invalid)?,
+                    },
+                    digest,
+                    receipt: serde_json::from_str(&body).map_err(|_| Error::Invalid)?,
+                })
+            })
+            .collect()
+    }
+    pub async fn unknown_jobs(&self) -> Result<Vec<JobIdentity>> {
+        let rows: Vec<(String, String, String, i64)> = sqlx::query_as(
+            "SELECT id,project_id,workspace_id,actor_id FROM jobs WHERE state='unknown' ORDER BY id LIMIT 1000",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|(id, project_id, workspace_id, actor_id)| {
+                Ok(JobIdentity {
+                    id: Uuid::parse_str(&id).map_err(|_| Error::Invalid)?,
+                    project_id: Uuid::parse_str(&project_id).map_err(|_| Error::Invalid)?,
+                    workspace_id: Uuid::parse_str(&workspace_id).map_err(|_| Error::Invalid)?,
+                    actor_id: u64::try_from(actor_id).map_err(|_| Error::Invalid)?,
+                })
+            })
+            .collect()
+    }
+    pub async fn mark_reconciled(&self, job_id: Uuid) -> Result<()> {
+        if job_id.is_nil() {
+            return Err(Error::Invalid);
+        }
+        let n = sqlx::query("UPDATE jobs SET reconciled=1 WHERE id=? AND state IN ('succeeded','failed','cancelled')")
+            .bind(job_id.to_string())
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
     }
     pub async fn append_metric(&self, sample: &crate::resources::Sample) -> Result<i64> {
         self.append_metrics(std::slice::from_ref(sample)).await

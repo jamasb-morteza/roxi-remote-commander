@@ -56,3 +56,11 @@ pub struct Accepted {
     pub inserted: usize,
     pub duplicates: usize,
 }
+#[derive(Clone, Debug, Serialize, Deserialize, laravel::db::FromRow, PartialEq)]
+pub struct DeviceMetricRollup {
+    pub sample_count: i64,
+    pub max_memory_bytes: Option<i64>,
+    pub avg_memory_bytes: Option<f64>,
+    pub total_oom_kills: Option<i64>,
+    pub latest_observed_at_ms: Option<i64>,
+}

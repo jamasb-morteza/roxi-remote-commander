@@ -1,7 +1,7 @@
 use crate::{
     domains::{
         monitoring::{
-            actions::{ingest, overview},
+            actions::{ingest, overview, rollup as load_rollup},
             dto::observation::Batch,
         },
         organizations::actions::get_organization,
@@ -20,6 +20,13 @@ pub async fn show(user: Authenticated<User>, Params(org): Params<String>) -> lar
         "Monitoring",
         props! { organization=>organization, devices=>devices },
     ))
+}
+pub async fn rollup(
+    user: Authenticated<User>,
+    Params((org, device)): Params<(String, String)>,
+) -> laravel::Result<Response> {
+    let summary = load_rollup::execute(user.id, &org, &device).await?;
+    Ok(Json(summary).with_header("cache-control", "no-store"))
 }
 pub async fn submit(request: Request) -> laravel::Result<Response> {
     laravel::abort_unless(laravel::config().app.env.as_str() == "testing", 404)?;
