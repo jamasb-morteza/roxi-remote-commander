@@ -95,6 +95,16 @@ impl Workspace {
             root: unsafe { File::from_raw_fd(fd as i32) },
         })
     }
+    pub(crate) fn lease_identity(&self) -> Result<(u64, u64)> {
+        let m = self.root.metadata()?;
+        Ok((m.dev(), m.ino()))
+    }
+    pub(crate) fn lease_mount_id(&self) -> Result<u64> {
+        let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.root.as_raw_fd()))?;
+        info.lines()
+            .find_map(|line| line.strip_prefix("mnt_id:").and_then(|v| v.trim().parse().ok()))
+            .ok_or(Error::Isolation)
+    }
     fn open_file(&self, path: &str) -> Result<File> {
         if path.is_empty()
             || path.len() > 4096

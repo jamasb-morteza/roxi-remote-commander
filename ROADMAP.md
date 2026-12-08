@@ -27,7 +27,7 @@ Baseline (2026-12-08, commit `a0c33bb`): production database and 16 migrations p
   - [ ] Test expired/replayed codes, wrong account, cross-tenant claim, invalid signature, untrusted TLS, concurrent claims and partial enrollment recovery; test actual CLI/browser/issuer/gateway path.
 - [ ] ALPHA-03 (P0): Edge and External Connectivity (RC-04C.2e.2, RC-05.2).
   - [x] ALPHA-03A implementation/preflight: confirmed existing public/internal DNS, native server certificate SANs and CaddyUI shared HTTPS SNI support on live hosts; validated live-derived Caddy candidate without applying it. Added dedicated LAN-only socket-activated relays, exact proxy-source nft/UFW restriction, TLS identity/negative-auth preflight, root-only bootstrap configuration, staged migration/backup command and deployment runbook. Built and verified d33d1c9 web artifact.
-  - [ ] ALPHA-03B operator deployment: install relay sockets, persist the two exact SNI passthrough routes in CaddyUI, stage/migrate/activate web release, compare independently recorded Root fingerprint and enable enrollment. Root and CaddyUI operator actions pending; production unchanged.
+  - [ ] ALPHA-03B operator deployment: install relay sockets, persist the two exact SNI passthrough routes in CaddyUI, stage/migrate/activate web release, compare independently recorded Root fingerprint and enable enrollment. LAN relay sockets and firewall active; both native endpoints reachable from proxy-manager with matching TLS leaf and negative authentication verified. New web release staged; migration/activation not verified. CaddyUI authenticated Layer4 write still blocked; production web remains on e55b5c7.
   - [ ] Verify real external agent connection, certificate renewal/revocation, independent reconnect and server/agent restart; record a sustained multi-profile soak.
 
 ### Phase 2 — Useful remote operations (security prerequisites apply)
@@ -39,6 +39,8 @@ Baseline (2026-12-08, commit `a0c33bb`): production database and 16 migrations p
   - [ ] Authorized read/write/edit/list/create-directory/move and bounded cancellable search; revision-guarded atomic writes, pinned workspace confinement and conflict handling.
   - [ ] Test traversal, symlink/race escapes, cross-workspace access, concurrent edits, cancellation and audit; defer unrestricted deletion and bulk transfer until separately approved and tested.
 - [ ] ALPHA-06 (P0): Multi-Agent and Multi-Project Execution (RC-04D/E, RC-05A, RC-06A/B, RC-07B).
+  - [x] ALPHA-06A: hierarchical profile-first/project-second fair admission, aggregate host/profile/project/actor queue caps, explicit locally registered scope-bound pinned workspace roots, conservative exclusive overlap leases across profiles and root-replacement denial. 7 new and 18 regression tests passed. Cooperative in-process admission only; not yet wired into live daemon dispatch.
+  - [ ] ALPHA-06B: integrate the scoped scheduler into a durable local execution supervisor, bind authenticated offers to approved local workspace registry, scope-aware cancellation/revocation and receipt reconciliation; hold slots until verified termination. Keep unsupported execution disabled.
   - [ ] Independent account/profile/project routing and concurrent bounded workers; fair admission, workspace leases, scoped journals, restart reconciliation and isolation between siblings.
   - [ ] Demonstrate real simultaneous workloads from independent accounts/projects, not only diagnostic fixtures.
 - [ ] ALPHA-07 (P0): Real MCP Integration (RC-02B.2, RC-10A).

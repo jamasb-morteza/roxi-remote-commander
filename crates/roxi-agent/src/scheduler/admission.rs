@@ -1,6 +1,8 @@
 //! Admission and fair slot allocation only. No shell dispatch is implemented.
+use super::workspaces::Workspaces;
 use crate::{Error, Result};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::Path;
 use uuid::Uuid;
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
 pub struct Scope {
@@ -32,15 +34,38 @@ pub struct Admission {
     pub memory_available: Option<u64>,
     pub min_memory_available: u64,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct QueueLimits {
+    pub per_profile: usize,
+    pub per_actor: usize,
+}
 pub struct Scheduler {
     limits: Limits,
     queues: BTreeMap<Scope, VecDeque<Request>>,
     order: VecDeque<Scope>,
+    profiles: VecDeque<Uuid>,
+    queue_limits: QueueLimits,
+    workspaces: Option<Workspaces>,
     running: BTreeMap<Uuid, Request>,
     known: BTreeSet<Uuid>,
 }
 impl Scheduler {
+    /// Legacy diagnostic-only scheduler; IDs alone do not establish workspace isolation.
     pub fn new(limits: Limits) -> Result<Self> {
+        Self::build(
+            limits,
+            QueueLimits {
+                per_profile: limits.queue_total,
+                per_actor: limits.queue_per_project,
+            },
+            None,
+        )
+    }
+    /// Explicit local bindings are required for all scoped requests.
+    pub fn new_scoped(limits: Limits, queue_limits: QueueLimits) -> Result<Self> {
+        Self::build(limits, queue_limits, Some(Workspaces::default()))
+    }
+    fn build(limits: Limits, queue_limits: QueueLimits, workspaces: Option<Workspaces>) -> Result<Self> {
         if limits.host == 0
             || limits.host > 128
             || limits.per_profile == 0
@@ -53,6 +78,10 @@ impl Scheduler {
             || limits.per_project > limits.host
             || limits.per_actor > limits.host
             || limits.queue_per_project > limits.queue_total
+            || queue_limits.per_profile == 0
+            || queue_limits.per_actor == 0
+            || queue_limits.per_profile > limits.queue_total
+            || queue_limits.per_actor > queue_limits.per_profile
         {
             return Err(Error::Invalid);
         }
@@ -60,9 +89,29 @@ impl Scheduler {
             limits,
             queues: BTreeMap::new(),
             order: VecDeque::new(),
+            profiles: VecDeque::new(),
+            queue_limits,
+            workspaces,
             running: BTreeMap::new(),
             known: BTreeSet::new(),
         })
+    }
+    pub fn register_workspace(&mut self, scope: Scope, id: Uuid, root: &Path) -> Result<()> {
+        self.workspaces
+            .as_mut()
+            .ok_or(Error::Isolation)?
+            .register(scope, id, root)
+    }
+    pub fn unregister_workspace(&mut self, scope: Scope, id: Uuid) -> Result<()> {
+        if self
+            .running
+            .values()
+            .chain(self.queues.values().flatten())
+            .any(|r| r.scope == scope && r.workspace == id)
+        {
+            return Err(Error::Conflict);
+        }
+        self.workspaces.as_mut().ok_or(Error::Isolation)?.remove(scope, id)
     }
     pub fn enqueue(&mut self, req: Request) -> Result<()> {
         if [req.id, req.scope.profile, req.scope.project, req.actor, req.workspace]
@@ -77,10 +126,27 @@ impl Scheduler {
         if self.known.len() - self.running.len() >= self.limits.queue_total {
             return Err(Error::Capacity);
         }
-        let q = self.queues.entry(req.scope).or_default();
-        if q.len() >= self.limits.queue_per_project {
+        if self
+            .workspaces
+            .as_ref()
+            .is_some_and(|w| !w.current(req.scope, req.workspace))
+        {
+            return Err(Error::Authentication);
+        }
+        let queued = || self.queues.values().flatten();
+        if queued().filter(|r| r.scope.profile == req.scope.profile).count() >= self.queue_limits.per_profile
+            || queued().filter(|r| r.scope.project == req.scope.project).count() >= self.limits.queue_per_project
+            || queued()
+                .filter(|r| r.scope.profile == req.scope.profile && r.actor == req.actor)
+                .count()
+                >= self.queue_limits.per_actor
+        {
             return Err(Error::Capacity);
         }
+        if !self.profiles.contains(&req.scope.profile) {
+            self.profiles.push_back(req.scope.profile);
+        }
+        let q = self.queues.entry(req.scope).or_default();
         if q.is_empty() {
             self.order.push_back(req.scope);
         }
@@ -97,36 +163,75 @@ impl Scheduler {
         {
             return None;
         }
-        for _ in 0..self.order.len() {
-            let scope = self.order.pop_front()?;
-            let profile_count = self
-                .running
-                .values()
-                .filter(|j| j.scope.profile == scope.profile)
-                .count();
-            let project_count = self
-                .running
-                .values()
-                .filter(|j| j.scope.project == scope.project)
-                .count();
-            let q = self.queues.get_mut(&scope)?;
-            // Stable round-robin among scopes; eligible work within a scope may bypass blocked actor.
-            let index = if profile_count < self.limits.per_profile && project_count < self.limits.per_project {
-                q.iter().position(|req| {
-                    (!req.write_heavy || admission.disk_free.is_some_and(|d| d >= self.limits.min_disk_free))
-                        && self.running.values().filter(|j| j.actor == req.actor).count() < self.limits.per_actor
-                        && !self.running.values().any(|j| j.workspace == req.workspace)
-                })
-            } else {
-                None
-            };
-            let selected = index.and_then(|i| q.remove(i));
-            if q.is_empty() {
-                self.queues.remove(&scope);
-            } else {
-                self.order.push_back(scope);
+        // A changed active root invalidates the overlap proof. Until the owner
+        // releases it, do not admit new scoped work on an uncertain topology.
+        if self
+            .workspaces
+            .as_ref()
+            .is_some_and(|w| self.running.values().any(|r| !w.current(r.scope, r.workspace)))
+        {
+            return None;
+        }
+        // Bound filesystem revalidation to distinct workspaces per scheduling turn,
+        // even when a blocked scope contains many queued operations.
+        let mut current_roots = BTreeMap::new();
+        // Round-robin across profiles first, then projects within a profile.
+        // Opening extra projects cannot multiply a profile's scheduling turns.
+        for _ in 0..self.profiles.len() {
+            let profile = self.profiles.pop_front()?;
+            self.profiles.push_back(profile);
+            if self.running.values().filter(|r| r.scope.profile == profile).count() >= self.limits.per_profile {
+                continue;
             }
-            if let Some(req) = selected {
+            let mut selected = None;
+            for scope in self.order.iter().copied().filter(|s| s.profile == profile) {
+                if self
+                    .running
+                    .values()
+                    .filter(|r| r.scope.project == scope.project)
+                    .count()
+                    >= self.limits.per_project
+                {
+                    continue;
+                }
+                let q = self.queues.get(&scope)?;
+                if let Some(index) = q.iter().position(|req| {
+                    (!req.write_heavy || admission.disk_free.is_some_and(|d| d >= self.limits.min_disk_free))
+                        && self
+                            .running
+                            .values()
+                            .filter(|j| j.scope.profile == profile && j.actor == req.actor)
+                            .count()
+                            < self.limits.per_actor
+                        && self.workspaces.as_ref().is_none_or(|w| {
+                            *current_roots
+                                .entry((req.scope, req.workspace))
+                                .or_insert_with(|| w.current(req.scope, req.workspace))
+                        })
+                        && !self.running.values().any(|j| {
+                            if let Some(w) = &self.workspaces {
+                                w.conflicts(*j, *req)
+                            } else {
+                                j.workspace == req.workspace
+                            }
+                        })
+                }) {
+                    selected = Some((scope, index));
+                    break;
+                }
+            }
+            if let Some((scope, index)) = selected {
+                let q = self.queues.get_mut(&scope)?;
+                let req = q.remove(index)?;
+                self.order.retain(|s| *s != scope);
+                if q.is_empty() {
+                    self.queues.remove(&scope);
+                } else {
+                    self.order.push_back(scope);
+                }
+                if !self.order.iter().any(|s| s.profile == profile) {
+                    self.profiles.retain(|p| *p != profile);
+                }
                 self.running.insert(req.id, req);
                 return Some(req);
             }
@@ -149,6 +254,9 @@ impl Scheduler {
         if q.is_empty() {
             self.queues.remove(&scope);
             self.order.retain(|s| *s != scope);
+            if !self.order.iter().any(|s| s.profile == scope.profile) {
+                self.profiles.retain(|p| *p != scope.profile);
+            }
         }
         Ok(())
     }
