@@ -10,6 +10,9 @@ pub fn routes(route: &mut Router) {
         .post("/agent/v1/pairing/begin", agent::begin)
         .middleware(Throttle::per_minute(10).bucket("agent-begin"));
     route
+        .post("/agent/v1/pairing/status", agent::status)
+        .middleware(Throttle::per_minute(30).bucket("agent-pairing-status"));
+    route
         .post("/agent/v1/pairing/claim", agent::claim)
         .middleware(Throttle::per_minute(10).bucket("agent-claim"));
     route

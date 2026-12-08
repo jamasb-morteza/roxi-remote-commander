@@ -248,3 +248,76 @@ async fn duplicate_profile_claims_and_expired_requests_fail_closed(_app: Applica
     assert_eq!(list_profiles::execute(a.id, &o).await?.len(), 1);
     Ok(())
 }
+
+#[laravel::test]
+async fn browser_link_requires_verified_membership_and_signed_status(app: Application) -> laravel::Result<()> {
+    use serde_json::json;
+    let owner = User::factory().create().await?;
+    let outsider = User::factory().create().await?;
+    let unverified = User::factory().unverified().create().await?;
+    let o = org(&owner).await?;
+    member(&o, &unverified).await?;
+    let k = key();
+    let g = begin(&k).await?;
+    let proof = format!(
+        "roxi-profile-status-v1\n{}\n{}\n{}",
+        g.enrollment_id, INSTALL, g.claim_secret
+    );
+    let payload = json!({"enrollment_id":g.enrollment_id,"claim_secret":g.claim_secret,"signature":hex::encode(k.sign(proof.as_bytes()).as_ref())});
+    let path = "/api/agent/v1/pairing/status";
+    app.get("/connect").await.assert_redirect_to("/login");
+    app.get("/connect").acting_as(&unverified).await.assert_status(403);
+    app.get("/connect")
+        .acting_as(&owner)
+        .await
+        .assert_ok()
+        .assert_dont_see(&g.claim_secret);
+    let res = app.post(path).json(&payload).await;
+    res.assert_ok().assert_header_contains("cache-control", "no-store");
+    assert_eq!(res.json()["state"], "pending");
+    let mut forged = payload.clone();
+    forged["signature"] = json!(hex::encode(key().sign(proof.as_bytes()).as_ref()));
+    app.post(path).json(&forged).await.assert_status(403);
+    let approve = [
+        ("organization_id", o.as_str()),
+        ("code", g.code.as_str()),
+        ("fingerprint", g.fingerprint.as_str()),
+    ];
+    app.post("/connect")
+        .acting_as(&outsider)
+        .form(approve)
+        .await
+        .assert_status(404);
+    app.post("/connect")
+        .acting_as(&unverified)
+        .form(approve)
+        .await
+        .assert_status(404);
+    app.post("/connect")
+        .acting_as(&owner)
+        .form(approve)
+        .await
+        .assert_redirect_to("/dashboard");
+    assert_eq!(app.post(path).json(&payload).await.json()["state"], "approved");
+    app.post("/connect")
+        .acting_as(&owner)
+        .form(approve)
+        .await
+        .assert_status(404);
+    // Status signatures cannot claim the device.
+    let mut invalid_claim = claim(&g, &k);
+    invalid_claim.signature = payload["signature"].as_str().unwrap().into();
+    assert!(claim_profile::execute(invalid_claim).await.is_err());
+    claim_profile::execute(claim(&g, &k)).await?;
+    app.post(path).json(&payload).await.assert_status(404);
+    let expired = begin(&key()).await?;
+    let id = expired.enrollment_id;
+    db::query!(
+        "UPDATE device_enrollments SET expires_at=clock_timestamp()-interval '1 second' WHERE id=CAST({id} AS uuid)"
+    )
+    .update()
+    .await?;
+    let expired_proof = format!("roxi-profile-status-v1\n{}\n{}\n{}", id, INSTALL, expired.claim_secret);
+    app.post(path).json(json!({"enrollment_id":id,"claim_secret":expired.claim_secret,"signature":hex::encode(k.sign(expired_proof.as_bytes()).as_ref())})).await.assert_status(404);
+    Ok(())
+}

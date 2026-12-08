@@ -161,6 +161,60 @@ impl CredentialClient {
         }
         Ok(offer)
     }
+    pub fn authorization_url(&self, offer: &EnrollmentOffer) -> String {
+        // Only the browser approval code and public fingerprint are in the fragment.
+        format!(
+            "{}/connect#code={}&fingerprint={}",
+            self.origin, offer.code, offer.fingerprint
+        )
+    }
+
+    pub async fn approved(&self, store: &Store, id: Uuid, offer: &EnrollmentOffer) -> Result<bool> {
+        self.check_profile(store, id)?;
+        if store.binding(id)?.is_some() {
+            return Err(Error::Conflict);
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Status {
+            state: String,
+        }
+        let proof = Zeroizing::new(format!(
+            "roxi-profile-status-v1\n{}\n{}\n{}",
+            offer.enrollment_id,
+            store.installation_id()?,
+            offer.claim_secret
+        ));
+        let signature = store.sign(id, proof.as_bytes())?;
+        let result: Status = self
+            .post(
+                "/api/agent/v1/pairing/status",
+                json!({"enrollment_id":offer.enrollment_id,"claim_secret":offer.claim_secret,"signature":signature}),
+            )
+            .await?;
+        match result.state.as_str() {
+            "pending" => Ok(false),
+            "approved" => Ok(true),
+            _ => Err(Error::Authentication),
+        }
+    }
+
+    /// Bounded poll. Never retry a claim after an ambiguous response.
+    pub async fn wait_for_approval(&self, store: &Store, id: Uuid, offer: &EnrollmentOffer) -> Result<()> {
+        let waiting = async {
+            loop {
+                if self.approved(store, id, offer).await? {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_secs(6)).await;
+            }
+        };
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(540),waiting) => result.map_err(|_|Error::Authentication)?,
+            _ = tokio::signal::ctrl_c() => Err(Error::Authentication),
+        }
+    }
+
     /// Invoke only after the human has approved the displayed code and fingerprint.
     pub async fn claim(&self, store: &Store, id: Uuid, offer: &EnrollmentOffer) -> Result<ServerBinding> {
         self.check_profile(store, id)?;

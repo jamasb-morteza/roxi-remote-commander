@@ -11,10 +11,12 @@ export default function Dashboard({
     organizations,
     invitations,
     localAuth,
+    status,
 }: {
     user: { name: string; email: string; email_verified_at: string | null };
     organizations: Organization[];
     localAuth?: boolean;
+    status?: string;
     invitations: { id: string; organization_name: string; role: string }[];
 }) {
     const form = useForm({ name: '' });
@@ -37,6 +39,7 @@ export default function Dashboard({
                     <h1 className="text-2xl font-semibold">Organizations</h1>
                     <p className="text-muted-foreground text-sm">Welcome, {user.name}. Manage your workspaces.</p>
                 </div>
+                {status && <p role="status" className="rounded-lg border p-4 text-sm">{status}</p>}
                 {invitations.length > 0 && (
                     <Card>
                         <CardHeader>

@@ -27,3 +27,9 @@ pub async fn allow_mail_verification(request: Request, next: Next) -> laravel::R
     laravel::abort_unless(crate::config::alpha_web::mail_verification_enabled(), 404)?;
     Ok(next.run(request).await)
 }
+
+#[middleware]
+pub async fn allow_enrollment(request: Request, next: Next) -> laravel::Result<Response> {
+    laravel::abort_unless(crate::config::alpha_web::enrollment_allowed(&request), 404)?;
+    Ok(next.run(request).await)
+}

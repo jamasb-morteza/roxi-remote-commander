@@ -15,7 +15,9 @@ pub async fn execute() -> laravel::Result<u64> {
         )
         .delete()
         .await?;
-        Ok(challenges.saturating_add(credentials))
+        // Retain approved/consumed enrollment evidence; only remove abandoned offers.
+        let abandoned = db::query!(tx, "DELETE FROM device_enrollments WHERE approved_at IS NULL AND consumed_at IS NULL AND expires_at < clock_timestamp() - interval '1 day'").delete().await?;
+        Ok(challenges.saturating_add(credentials).saturating_add(abandoned))
     })
     .await
 }

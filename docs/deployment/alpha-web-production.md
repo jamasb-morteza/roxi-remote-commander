@@ -117,3 +117,39 @@ or owner of a newly created organization. Existing owners are preserved.
 Already verified accounts keep their passwords. The account and membership
 updates are transactional. No global administrator bypass, new migration,
 SMTP, or Google connection is required.
+
+
+### ALPHA-02A — browser-link pairing (opt-in preview)
+
+The public web service retains `ROXI_MANAGED_TRANSPORT_ENABLED=0`. The
+separate `ROXI_WEB_ENROLLMENT_ENABLED` switch defaults to false; only enable
+it for controlled enrollment acceptance after reviewing HTTPS, exact trusted
+host/proxy and rate limits. It enables pairing begin/status/claim and the
+authenticated browser approval page, not public bearer authentication,
+certificate signing or remote command execution. No new schema migration.
+
+On the agent host, with a verified local account and an organization:
+
+```bash
+roxi-agent connect "$HOME/.roxi-agent" https://commander.roxivia.ir "My device"
+```
+
+The command prints a local profile ID, authorization link and public key
+fingerprint. Sign in on a trusted browser, then open the link, select the
+organization, compare the terminal fingerprint, and explicitly approve.
+The code is in the URL fragment, not a server query string; the claim secret
+never enters the browser. The signed status poll runs every six seconds for
+at most nine minutes, with independent ten-minute server expiry. The device
+profile is claimed once and remains disabled. The private key remains in
+the existing mode-0600 store. Ctrl+C cancels waiting locally; unused offers
+expire. Unapproved expired offers older than one day are pruned, while
+approved/consumed evidence is retained.
+
+If an unclaimed profile needs a fresh offer, use `roxi-agent connect-resume DIR PROFILE_ID`.
+This is a new offer, not crash-safe replay of a prior claim. Do not retry an
+ambiguous claim without checking the server record. The existing exclusive
+store lock means a running daemon must not share the same writable store
+with the enrollment CLI. Automatic CSR issuance, trust bootstrap, durable
+recovery, user-service integration and external mTLS remain ALPHA-02B/C
+and ALPHA-03 acceptance work. Keep the production switch off until that
+controlled test is scheduled.

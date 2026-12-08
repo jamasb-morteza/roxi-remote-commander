@@ -5,7 +5,7 @@ use crate::domains::{
     },
     devices::dto::enrollment::ClaimEnrollment,
     profiles::{
-        actions::{begin_profile, claim_profile},
+        actions::{begin_profile, claim_profile, enrollment_status},
         dto::profile::BeginProfile,
     },
 };
@@ -16,7 +16,6 @@ fn guard() -> laravel::Result<()> {
     laravel::abort_unless(laravel::config().app.env.as_str() == "testing", 404)
 }
 fn parse<T: serde::de::DeserializeOwned>(request: &Request) -> laravel::Result<T> {
-    guard()?;
     laravel::abort_if(
         request.header("content-type").and_then(|s| s.split(';').next()) != Some("application/json"),
         415,
@@ -29,6 +28,7 @@ fn reply(value: impl serde::Serialize) -> Response {
     Json(value).with_header("cache-control", "no-store")
 }
 pub async fn begin(request: Request) -> laravel::Result<Response> {
+    laravel::abort_unless(crate::config::alpha_web::enrollment_allowed(&request), 404)?;
     let input: BeginRequest = parse(&request)?;
     let g = begin_profile::execute(BeginProfile {
         installation_id: input.installation_id,
@@ -41,6 +41,7 @@ pub async fn begin(request: Request) -> laravel::Result<Response> {
     ))
 }
 pub async fn claim(request: Request) -> laravel::Result<Response> {
+    laravel::abort_unless(crate::config::alpha_web::enrollment_allowed(&request), 404)?;
     let input: ClaimRequest = parse(&request)?;
     Ok(reply(
         claim_profile::execute(ClaimEnrollment {
@@ -52,10 +53,12 @@ pub async fn claim(request: Request) -> laravel::Result<Response> {
     ))
 }
 pub async fn challenge(request: Request) -> laravel::Result<Response> {
+    guard()?;
     let input: ChallengeRequest = parse(&request)?;
     Ok(reply(create_challenge::execute(&input.device_id).await?))
 }
 pub async fn exchange(request: Request) -> laravel::Result<Response> {
+    guard()?;
     let input: ExchangeRequest = parse(&request)?;
     Ok(reply(
         exchange_credential::execute(&input.challenge_id, &input.signature).await?,
@@ -65,4 +68,16 @@ pub async fn whoami(request: Request) -> laravel::Result<Response> {
     guard()?;
     let token = request.bearer_token().or_abort(401)?;
     Ok(reply(authenticate_device::execute(token).await?))
+}
+
+pub async fn status(request: Request) -> laravel::Result<Response> {
+    laravel::abort_unless(crate::config::alpha_web::enrollment_allowed(&request), 404)?;
+    let input: ClaimRequest = parse(&request)?;
+    let state = enrollment_status::execute(ClaimEnrollment {
+        enrollment_id: input.enrollment_id,
+        claim_secret: input.claim_secret,
+        signature: input.signature,
+    })
+    .await?;
+    Ok(reply(json!({"state":state})))
 }

@@ -175,3 +175,51 @@ async fn real_https_pairing_and_signed_refresh_with_fixture() {
     let binding = std::fs::read_to_string(store.profile_dir(p.id).join("server-binding.json")).unwrap();
     assert!(!binding.contains(a.token.as_str()) && !binding.contains(b.token.as_str()));
 }
+
+#[tokio::test]
+async fn browser_authorization_url_and_signed_poll_use_separate_proof() {
+    let (acceptor, tls) = support::tls_fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(&tmp.path().join("agent")).unwrap();
+    let p = store.create(&origin, "Browser fixture").unwrap();
+    let public = hex::decode(&p.public_key).unwrap();
+    let install = store.installation_id().unwrap();
+    let enrollment = Uuid::new_v4();
+    let secret = "ef".repeat(32);
+    let expected_secret = secret.clone();
+    let server = tokio::spawn(async move {
+        let key = UnparsedPublicKey::new(&ED25519, public.clone());
+        for i in 0..3 {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut stream = acceptor.accept(tcp).await.unwrap();
+            let (line, _, data) = request(&mut stream).await;
+            let body = if i == 0 {
+                assert!(line.starts_with("POST /api/agent/v1/pairing/begin "));
+                json!({"enrollment_id":enrollment,"code":"ab".repeat(12),"claim_secret":expected_secret,"fingerprint":hex::encode(ring::digest::digest(&ring::digest::SHA256,&public))})
+            } else {
+                assert!(line.starts_with("POST /api/agent/v1/pairing/status "));
+                assert_eq!(data["enrollment_id"], enrollment.to_string());
+                assert_eq!(data["claim_secret"], expected_secret);
+                let proof = format!("roxi-profile-status-v1\n{enrollment}\n{install}\n{expected_secret}");
+                let sig = hex::decode(data["signature"].as_str().unwrap()).unwrap();
+                key.verify(proof.as_bytes(), &sig).unwrap();
+                let claim = format!("roxi-profile-enrollment-v1\n{enrollment}\n{install}\n{expected_secret}");
+                assert!(key.verify(claim.as_bytes(), &sig).is_err());
+                json!({"state":if i==1 {"pending"} else {"approved"}})
+            };
+            reply(&mut stream, "200 OK", &body).await;
+        }
+    });
+    let client = CredentialClient::new(&origin, (*tls).clone()).unwrap();
+    let offer = client.begin(&store, p.id).await.unwrap();
+    let link = client.authorization_url(&offer);
+    assert!(link.starts_with(&format!("{origin}/connect#code=")));
+    assert!(!link.contains(&secret));
+    assert!(!link.contains(&enrollment.to_string()));
+    assert!(!client.approved(&store, p.id, &offer).await.unwrap());
+    assert!(client.approved(&store, p.id, &offer).await.unwrap());
+    assert!(store.binding(p.id).unwrap().is_none());
+    timeout(Duration::from_secs(8), server).await.unwrap().unwrap();
+}

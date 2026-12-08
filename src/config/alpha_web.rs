@@ -8,6 +8,8 @@ pub struct AlphaWeb {
     pub google_only: bool,
     #[env("ROXI_WEB_LOCAL_AUTH", default = false)]
     pub local_auth: bool,
+    #[env("ROXI_WEB_ENROLLMENT_ENABLED", default = false)]
+    pub enrollment_enabled: bool,
     #[env("GOOGLE_CLIENT_ID")]
     pub google_client_id: Option<String>,
     #[env("ROXI_WEB_TRUSTED_PROXY")]
@@ -89,4 +91,20 @@ mod tests {
             assert!(!registration_allowed(env, false));
         }
     }
+}
+
+// Public pairing is a separate opt-in; bearer credentials and remote operations
+// remain restricted to their existing transport policies.
+pub fn enrollment_allowed(request: &laravel::prelude::Request) -> bool {
+    let config = laravel::config();
+    let alpha = config.section::<AlphaWeb>();
+    config.app.env.as_str() == "testing"
+        || (config.app.env.as_str() == "production"
+            && alpha.enrollment_enabled
+            && request.is_secure()
+            && trusted_proxy(alpha.trusted_proxy.as_deref()).is_some()
+            && alpha
+                .trusted_host
+                .as_ref()
+                .is_some_and(|host| !host.is_empty() && request.host() == host.as_str()))
 }

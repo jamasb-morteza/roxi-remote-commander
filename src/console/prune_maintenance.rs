@@ -12,7 +12,9 @@ async fn prune_sessions(console: &mut Console) -> laravel::Result<()> {
 #[command("roxi:prune-credentials")]
 async fn prune_credentials(console: &mut Console) -> laravel::Result<()> {
     let count = crate::domains::credentials::actions::prune_credentials::execute().await?;
-    console.line(format!("Pruned expired credentials/challenges: {count}"));
+    console.line(format!(
+        "Pruned expired credentials/challenges/abandoned enrollments: {count}"
+    ));
     Ok(())
 }
 
