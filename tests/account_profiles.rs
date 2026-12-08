@@ -321,3 +321,78 @@ async fn browser_link_requires_verified_membership_and_signed_status(app: Applic
     app.post(path).json(json!({"enrollment_id":id,"claim_secret":expired.claim_secret,"signature":hex::encode(k.sign(expired_proof.as_bytes()).as_ref())})).await.assert_status(404);
     Ok(())
 }
+
+fn bootstrap_app() -> Application {
+    use rcgen::{BasicConstraints, CertificateParams, IsCa, KeyPair, KeyUsagePurpose};
+    let mut params = CertificateParams::default();
+    params.is_ca = IsCa::Ca(BasicConstraints::Constrained(1));
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let root = params.self_signed(&KeyPair::generate().unwrap()).unwrap();
+    app::testing::configure()
+        .with_env("ROXI_BOOTSTRAP_ROOT_HEX", hex::encode(root.der()))
+        .with_env("ROXI_BOOTSTRAP_ISSUER_ORIGIN", "https://issuer.example.test")
+        .with_env("ROXI_BOOTSTRAP_GATEWAY_ORIGIN", "https://agent.example.test")
+        .create()
+}
+
+#[laravel::test(app = bootstrap_app)]
+async fn managed_bootstrap_api_commits_csr_before_browser_approval(app: Application) -> laravel::Result<()> {
+    use serde_json::json;
+    let root = app.get("/api/agent/v1/bootstrap").await;
+    root.assert_ok().assert_header_contains("cache-control", "no-store");
+    let cfg: roxi_agent::connections::bootstrap::Configuration = serde_json::from_value(root.json()).unwrap();
+    assert!(cfg.validate("https://web.example.test").is_ok());
+    let owner = User::factory().create().await?;
+    let outsider = User::factory().create().await?;
+    let o = org(&owner).await?;
+    let k = key();
+    let request_id = "12345678-1234-4234-8234-123456789abc";
+    let digest = "ab".repeat(32);
+    let msg = format!("roxi-enrollment-csr-v1\n{INSTALL}\n{request_id}\n{digest}");
+    let body = json!({"installation_id":INSTALL,"display_name":"Managed fixture","public_key":hex::encode(k.public_key().as_ref()),"certificate":{"request_id":request_id,"csr_digest":digest,"signature":hex::encode(k.sign(msg.as_bytes()).as_ref())}});
+    let mut bad = body.clone();
+    bad["certificate"]["csr_digest"] = json!("cd".repeat(32));
+    app.post("/api/agent/v1/pairing/managed/begin")
+        .json(&bad)
+        .await
+        .assert_status(403);
+    let r = app.post("/api/agent/v1/pairing/managed/begin").json(&body).await;
+    r.assert_ok().assert_header_contains("cache-control", "no-store");
+    let data = r.json();
+    let id = data["enrollment_id"].as_str().unwrap();
+    let secret = data["claim_secret"].as_str().unwrap();
+    let code = data["code"].as_str().unwrap();
+    let fp = data["fingerprint"].as_str().unwrap();
+    let msg = claim_profile::proof_message(id, INSTALL, secret);
+    let claim =
+        json!({"enrollment_id":id,"claim_secret":secret,"signature":hex::encode(k.sign(msg.as_bytes()).as_ref())});
+    let route = "/api/agent/v1/pairing/managed/claim";
+    app.post(route).json(&claim).await.assert_status(404);
+    let form = [
+        ("organization_id", o.as_str()),
+        ("code", code),
+        ("fingerprint", fp),
+        ("csr_digest", digest.as_str()),
+    ];
+    app.post("/connect/managed")
+        .acting_as(&outsider)
+        .form(form)
+        .await
+        .assert_status(404);
+    app.post("/connect/managed")
+        .acting_as(&owner)
+        .form(form)
+        .await
+        .assert_redirect_to("/dashboard");
+    app.post("/api/agent/v1/pairing/claim")
+        .json(&claim)
+        .await
+        .assert_status(404);
+    let result = app.post(route).json(&claim).await;
+    result.assert_ok().assert_header_contains("cache-control", "no-store");
+    assert_eq!(result.json()["organization_id"], o);
+    let device = result.json()["binding"]["device_id"].as_str().unwrap().to_owned();
+    assert_eq!(db::query!("SELECT device_id::text FROM device_certificate_approvals WHERE request_id=CAST({request_id} AS uuid) AND csr_digest={digest} AND consumed_at IS NULL").scalar::<String>().await?,Some(device));
+    app.post(route).json(&claim).await.assert_status(404);
+    Ok(())
+}

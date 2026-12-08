@@ -34,6 +34,13 @@ pub fn routes(route: &mut Router) {
     });
     route.middleware(Authenticate).group(|route| {
         route.post("/logout", sessions::logout);
+        route
+            .post(
+                "/connect/managed",
+                crate::domains::profiles::http::handlers::enrollment::store_managed,
+            )
+            .middleware(crate::http::middleware::allow_enrollment)
+            .middleware(Throttle::per_minute(5).bucket("browser-enrollment"));
         route.get("/connect", crate::domains::profiles::http::handlers::enrollment::show);
         route
             .post("/connect", crate::domains::profiles::http::handlers::enrollment::store)

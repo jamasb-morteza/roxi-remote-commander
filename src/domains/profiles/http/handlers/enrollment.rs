@@ -44,3 +44,36 @@ pub async fn store(user: Authenticated<User>, Valid(input): Valid<Approval>) -> 
     .await?;
     Ok(Redirect::to("/dashboard").with("status", "Device approved. Return to the agent to finish enrollment."))
 }
+
+#[laravel::input]
+#[validate(authenticated)]
+pub struct ManagedApproval {
+    #[validate(required, max_length(36))]
+    pub organization_id: String,
+    #[validate(required, max_length(24))]
+    pub code: String,
+    #[validate(required, max_length(64))]
+    pub fingerprint: String,
+    #[validate(required, max_length(64))]
+    pub csr_digest: String,
+}
+
+pub async fn store_managed(
+    user: Authenticated<User>,
+    Valid(input): Valid<ManagedApproval>,
+) -> laravel::Result<Redirect> {
+    approve_profile::execute_managed(
+        user.id,
+        ApproveEnrollment {
+            organization_id: input.organization_id,
+            code: input.code,
+            fingerprint: input.fingerprint,
+        },
+        &input.csr_digest,
+    )
+    .await?;
+    Ok(Redirect::to("/dashboard").with(
+        "status",
+        "Device and exact certificate request approved. Return to the agent.",
+    ))
+}

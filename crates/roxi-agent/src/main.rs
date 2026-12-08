@@ -108,6 +108,15 @@ async fn run() -> Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
             browser_enrollment(&s, id).await?;
         }
+        [cmd, dir, id] if cmd == "connect-certificate" => {
+            let s = Store::open(Path::new(dir))?;
+            let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            if s.enabled(id)? || s.pending_managed(id)?.is_none() {
+                return Err(Error::Conflict);
+            }
+            roxi_agent::connections::managed_tls::ensure_certificate(&s, id).await?;
+            println!("Certificate installed for profile {id}.");
+        }
         [cmd, dir, id] if cmd == "pair" => {
             let s = Store::open(Path::new(dir))?;
             let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
@@ -412,7 +421,7 @@ async fn run() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-read-intent DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
+                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-read-intent DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
             );
             return Err(Error::Invalid);
         }
@@ -426,20 +435,36 @@ async fn browser_enrollment(store: &Store, id: Uuid) -> Result<()> {
         return Err(Error::Conflict);
     }
     println!("Local profile: {id}");
-    let tls = roxi_agent::connections::tls::profile_tls(store, id)?;
+    let tls = roxi_agent::connections::tls::bootstrap_web_tls()?;
     let client = roxi_agent::connections::credentials::CredentialClient::new(&profile.origin, (*tls).clone())?;
-    let offer = client.begin(store, id).await?;
+    let config = client.bootstrap_configuration().await?;
+    let root = config.validate(&profile.origin)?;
+    if let Some(existing) = store.trust_anchor(id)? {
+        if existing != root {
+            return Err(Error::Authentication);
+        }
+    } else {
+        store.set_trust_anchor(id, &root)?;
+    }
+    let csr = store.create_tls_csr(id)?;
+    let offer = client.begin_managed(store, id, &csr).await?;
     println!(
-        "Sign in to {} first, then open this authorization link (headless: open on your own trusted browser):\n{}\nFingerprint: {}\nWaiting for approval; Ctrl+C cancels locally.",
+        "Sign in to {} first, then open the authorization link:\n{}\nFingerprint: {}\nCSR SHA-256: {}\nRoot CA SHA-256: {}\nWaiting for approval; Ctrl+C cancels locally.",
         profile.origin,
-        client.authorization_url(&offer),
-        offer.fingerprint
+        client.managed_authorization_url(&offer, &csr)?,
+        offer.fingerprint,
+        roxi_agent::connections::bootstrap::csr_digest(&csr)?,
+        config.root_sha256
     );
     client.wait_for_approval(store, id, &offer).await?;
-    let binding = client.claim(store, id, &offer).await?;
+    let (binding, org) = client.claim_managed(store, id, &offer).await?;
+    store.configure_bootstrap_tls(id, org, &config.issuer_origin, &config.gateway_origin)?;
+    store.prepare_initial_managed(id, csr.generation)?;
     println!(
-        "Device {} paired. Profile {} remains disabled until managed certificate setup and explicit connection enablement.",
-        binding.device_id, id
+        "Device {} paired. Requesting certificate from the private issuer.",
+        binding.device_id
     );
+    roxi_agent::connections::managed_tls::ensure_certificate(store, id).await?;
+    println!("Certificate installed for profile {id}. Profile remains disabled until explicitly enabled.");
     Ok(())
 }

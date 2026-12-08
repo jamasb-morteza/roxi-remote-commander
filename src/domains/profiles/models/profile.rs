@@ -7,6 +7,8 @@ pub struct ApprovedProfileEnrollment {
     pub reported_installation_id: String,
     pub display_name: String,
     pub public_key: String,
+    pub certificate_request_id: Option<String>,
+    pub certificate_csr_digest: Option<String>,
 }
 #[derive(db::FromRow, Serialize)]
 pub struct ProfileSummary {

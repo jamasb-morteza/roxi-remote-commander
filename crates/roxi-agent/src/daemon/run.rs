@@ -86,7 +86,7 @@ fn start_profile(store: &Arc<Store>, supervisor: &mut Supervisor, id: Uuid) -> R
         return Ok(false);
     }
     if let Some(config) = store.managed_config(id)? {
-        let origin = p.origin;
+        let origin = config.gateway_origin.clone().unwrap_or(p.origin);
         let local = store.clone();
         supervisor.start_with_status(id, move |status| {
             let local = local.clone();

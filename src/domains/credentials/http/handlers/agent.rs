@@ -6,7 +6,7 @@ use crate::domains::{
     devices::dto::enrollment::ClaimEnrollment,
     profiles::{
         actions::{begin_profile, claim_profile, enrollment_status},
-        dto::profile::BeginProfile,
+        dto::profile::{BeginProfile, CertificateCommitment},
     },
 };
 use laravel::prelude::*;
@@ -80,4 +80,51 @@ pub async fn status(request: Request) -> laravel::Result<Response> {
     })
     .await?;
     Ok(reply(json!({"state":state})))
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedBegin {
+    installation_id: String,
+    display_name: String,
+    public_key: String,
+    certificate: CertificateCommitment,
+}
+
+pub async fn bootstrap(request: Request) -> laravel::Result<Response> {
+    laravel::abort_unless(crate::config::alpha_web::enrollment_allowed(&request), 404)?;
+    Ok(reply(crate::domains::profiles::services::bootstrap::configuration()?))
+}
+
+pub async fn begin_managed(request: Request) -> laravel::Result<Response> {
+    laravel::abort_unless(crate::config::alpha_web::enrollment_allowed(&request), 404)?;
+    // Do not accept managed enrollment if the operator has not published trust metadata.
+    crate::domains::profiles::services::bootstrap::configuration()?;
+    let input: ManagedBegin = parse(&request)?;
+    let g = begin_profile::execute_managed(
+        BeginProfile {
+            installation_id: input.installation_id,
+            display_name: input.display_name,
+            public_key: input.public_key,
+        },
+        input.certificate,
+    )
+    .await?;
+    Ok(reply(
+        json!({"enrollment_id":g.enrollment_id,"code":g.code,"claim_secret":g.claim_secret,"fingerprint":g.fingerprint}),
+    ))
+}
+
+pub async fn claim_managed(request: Request) -> laravel::Result<Response> {
+    laravel::abort_unless(crate::config::alpha_web::enrollment_allowed(&request), 404)?;
+    crate::domains::profiles::services::bootstrap::configuration()?;
+    let input: ClaimRequest = parse(&request)?;
+    Ok(reply(
+        claim_profile::execute_managed(ClaimEnrollment {
+            enrollment_id: input.enrollment_id,
+            claim_secret: input.claim_secret,
+            signature: input.signature,
+        })
+        .await?,
+    ))
 }

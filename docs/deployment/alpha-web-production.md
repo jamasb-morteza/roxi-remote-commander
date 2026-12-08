@@ -119,7 +119,9 @@ updates are transactional. No global administrator bypass, new migration,
 SMTP, or Google connection is required.
 
 
-### ALPHA-02A — browser-link pairing (opt-in preview)
+### ALPHA-02A — historical browser-link pairing preview
+
+Superseded for new Agent connections by ALPHA-02B below.
 
 The public web service retains `ROXI_MANAGED_TRANSPORT_ENABLED=0`. The
 separate `ROXI_WEB_ENROLLMENT_ENABLED` switch defaults to false; only enable
@@ -149,7 +151,65 @@ If an unclaimed profile needs a fresh offer, use `roxi-agent connect-resume DIR 
 This is a new offer, not crash-safe replay of a prior claim. Do not retry an
 ambiguous claim without checking the server record. The existing exclusive
 store lock means a running daemon must not share the same writable store
-with the enrollment CLI. Automatic CSR issuance, trust bootstrap, durable
-recovery, user-service integration and external mTLS remain ALPHA-02B/C
-and ALPHA-03 acceptance work. Keep the production switch off until that
+with the enrollment CLI. Automatic CSR issuance and trust bootstrap are implemented in ALPHA-02B below; durable recovery, user-service integration and external mTLS remain ALPHA-02C and ALPHA-03 acceptance work. Keep the production switch off until that
 controlled test is scheduled.
+
+### ALPHA-02B — automatic managed certificate bootstrap
+
+This replaces the initial pairing-only CLI flow with certificate-bound enrollment.
+The native Issuer and Gateway continue to use their existing dedicated runtime
+and private CA. The public panel **never receives any CA or TLS private key**.
+Migration `2026_12_08_040000_add_enrollment_certificate_commitment` adds two
+nullable commitment fields on the existing enrollment table, preserving
+legacy pairing compatibility. Apply via the existing privileged migration
+procedure after a verified database backup, before activating the new web
+release. Existing table-level privileges suffice; no transport DB role expansion
+is needed.
+
+Keep the enrollment switch false until the externally reachable Layer-4
+issuer/gateway route and names have been tested (ALPHA-03). The operator will
+configure these values in `/etc/roxi-web/production.env`:
+
+```dotenv
+ROXI_WEB_ENROLLMENT_ENABLED=false
+ROXI_MANAGED_TRANSPORT_ENABLED=0
+# Public certificate DER, hex encoded (not PEM, not a private key)
+# ROXI_BOOTSTRAP_ROOT_HEX=<actual public root DER hex>
+ROXI_BOOTSTRAP_ISSUER_ORIGIN=https://issuer.commander.roxivia.ir
+ROXI_BOOTSTRAP_GATEWAY_ORIGIN=https://agent.commander.roxivia.ir
+```
+
+Only the approved public `root.der` may be encoded (e.g.
+`od -An -v -tx1 /path/to/approved/root.der | tr -d ' \n'`).
+Compare its SHA-256 to the offline CA ceremony record. The authenticated
+WebPKI HTTPS origin is the trust source for discovery; the accompanying digest
+is an integrity check, not independent pinning. The Agent rejects an invalid
+or expired Root, unsuitable CA constraints, bad self-signature, non-HTTPS
+or overlapping origins and changes to the already stored Root. The release
+installer runs `roxi:enrollment-bootstrap-ready` when enabling enrollment.
+
+Once live ingress and configuration are ready, the command is:
+
+```bash
+roxi-agent connect "$HOME/.roxi-agent" https://commander.roxivia.ir "My device"
+```
+
+Compare both the device key fingerprint and CSR SHA-256 in the browser.
+Approval is tied to the committed CSR digest and request UUID. A successful
+signed claim creates the device/profile and the exact short-lived initial
+certificate approval in one transaction. The Agent stores the signed CSR
+request before sending it to the private issuer. The existing native signer
+checks approval, signature, membership, revocation, CSR and policy; certificate
+import validates the chain, key match, fingerprint and validity before activation.
+The web origin uses system roots without client authentication; private issuer
+and gateway connections use the private Root and the installed device leaf.
+The profile stays disabled until explicit enablement.
+
+If the certificate request is already persisted, retry issuance using:
+`roxi-agent connect-certificate DIR PROFILE_ID`. Exact receipt replay uses
+the existing managed certificate recovery lane. Crash-safe claim replay and
+recovery between profile claim, managed config and request persistence are
+not yet implemented; do not blindly retry an ambiguous claim. ALPHA-02C
+also covers user-service integration and enrollment beside a running daemon.
+External issuer/gateway connectivity remains ALPHA-03. No remote terminal,
+filesystem write, or public bearer-auth endpoints are enabled here.

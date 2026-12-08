@@ -16,6 +16,8 @@ pub const RENEW_BEFORE_SECS: i64 = 48 * 3600;
 #[serde(deny_unknown_fields)]
 pub struct ManagedConfig {
     pub issuer_origin: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway_origin: Option<String>,
     pub organization_id: Uuid,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -90,7 +92,12 @@ impl Store {
         match read_private(&path, 4096) {
             Ok(bytes) => {
                 let c: ManagedConfig = serde_json::from_slice(&bytes).map_err(|_| Error::Invalid)?;
-                if origin(&c.issuer_origin)? != c.issuer_origin || c.organization_id.is_nil() {
+                if origin(&c.issuer_origin)? != c.issuer_origin
+                    || c.organization_id.is_nil()
+                    || c.gateway_origin
+                        .as_ref()
+                        .is_some_and(|g| origin(g).ok().as_ref() != Some(g))
+                {
                     return Err(Error::Invalid);
                 }
                 Ok(Some(c))
@@ -101,6 +108,30 @@ impl Store {
     }
     /// Explicit one-time opt-in. The selected issuer must use the profile's private CA.
     pub fn configure_managed_tls(&self, id: Uuid, organization_id: Uuid, issuer_origin: &str) -> Result<ManagedConfig> {
+        self.configure_managed(id, organization_id, issuer_origin, None)
+    }
+
+    pub fn configure_bootstrap_tls(
+        &self,
+        id: Uuid,
+        organization_id: Uuid,
+        issuer_origin: &str,
+        gateway_origin: &str,
+    ) -> Result<ManagedConfig> {
+        let gateway = origin(gateway_origin)?;
+        if gateway == origin(issuer_origin)? {
+            return Err(Error::Invalid);
+        }
+        self.configure_managed(id, organization_id, issuer_origin, Some(gateway))
+    }
+
+    fn configure_managed(
+        &self,
+        id: Uuid,
+        organization_id: Uuid,
+        issuer_origin: &str,
+        gateway_origin: Option<String>,
+    ) -> Result<ManagedConfig> {
         if self.enabled(id)?
             || self.binding(id)?.is_none()
             || self.trust_anchor(id)?.is_none()
@@ -113,6 +144,7 @@ impl Store {
         }
         let c = ManagedConfig {
             issuer_origin: origin(issuer_origin)?,
+            gateway_origin,
             organization_id,
         };
         let dir = self.profile_dir(id);
@@ -181,9 +213,42 @@ impl Store {
         self.new_managed_request(id, expected, true)
     }
     fn new_managed_request(&self, id: Uuid, old: Option<String>, replace: bool) -> Result<ManagedRequest> {
+        let csr = self.create_tls_csr(id)?;
+        self.persist_managed_request(id, csr, old, replace)
+    }
+
+    /// Use the original locally generated CSR already approved during pairing.
+    pub fn prepare_initial_managed(&self, id: Uuid, generation: Uuid) -> Result<ManagedRequest> {
+        if self.enabled(id)? || self.tls_expiry(id)?.is_some() {
+            return Err(Error::Conflict);
+        }
+        if let Some(req) = self.pending_managed(id)? {
+            if req.request_id != generation || req.previous_fingerprint.is_some() {
+                return Err(Error::Conflict);
+            }
+            return Ok(req);
+        }
+        let der = read_private(&self.tls_generation(id, generation)?.join("request.der"), 8192)?;
+        self.persist_managed_request(
+            id,
+            super::CsrRequest {
+                generation,
+                csr_hex: hex::encode(der),
+            },
+            None,
+            false,
+        )
+    }
+
+    fn persist_managed_request(
+        &self,
+        id: Uuid,
+        csr: super::CsrRequest,
+        old: Option<String>,
+        replace: bool,
+    ) -> Result<ManagedRequest> {
         let c = self.managed_config(id)?.ok_or(Error::Authentication)?;
         let b = self.binding(id)?.ok_or(Error::Authentication)?;
-        let csr = self.create_tls_csr(id)?;
         let mut req = ManagedRequest {
             request_id: csr.generation,
             organization_id: c.organization_id,

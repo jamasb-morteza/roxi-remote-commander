@@ -7,6 +7,15 @@ pub fn routes(route: &mut Router) {
     route.get("/version", async || Json(json!({ "laravel": laravel::VERSION })));
 
     route
+        .get("/agent/v1/bootstrap", agent::bootstrap)
+        .middleware(Throttle::per_minute(20).bucket("agent-bootstrap"));
+    route
+        .post("/agent/v1/pairing/managed/begin", agent::begin_managed)
+        .middleware(Throttle::per_minute(10).bucket("agent-begin"));
+    route
+        .post("/agent/v1/pairing/managed/claim", agent::claim_managed)
+        .middleware(Throttle::per_minute(10).bucket("agent-claim"));
+    route
         .post("/agent/v1/pairing/begin", agent::begin)
         .middleware(Throttle::per_minute(10).bucket("agent-begin"));
     route

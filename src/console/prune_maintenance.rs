@@ -54,3 +54,21 @@ async fn local_login_ready(console: &mut Console) -> laravel::Result<()> {
     console.success("Local authentication is configured. Email delivery disabled.");
     Ok(())
 }
+
+/// Validate public CA and separate managed transport origins without starting any listener.
+#[command("roxi:enrollment-bootstrap-ready")]
+async fn enrollment_bootstrap_ready(console: &mut Console) -> laravel::Result<()> {
+    let config = laravel::config();
+    laravel::abort_unless(
+        config
+            .section::<crate::config::alpha_web::AlphaWeb>()
+            .enrollment_enabled,
+        422,
+    )?;
+    let c = crate::domains::profiles::services::bootstrap::configuration()?;
+    console.line(format!("Root CA SHA-256: {}", c.root_sha256));
+    console.line(format!("Issuer: {}", c.issuer_origin));
+    console.line(format!("Gateway: {}", c.gateway_origin));
+    console.success("Managed enrollment configuration is valid; external connectivity is a separate acceptance gate.");
+    Ok(())
+}

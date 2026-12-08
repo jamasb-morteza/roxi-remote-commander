@@ -45,3 +45,20 @@ fn build_tls(store: &Store, id: Uuid, with_identity: bool) -> Result<Arc<rustls:
     config.resumption = rustls::client::Resumption::disabled();
     Ok(Arc::new(config))
 }
+
+/// Public WebPKI only; never send a private transport certificate to the web origin.
+#[allow(deprecated)]
+pub fn bootstrap_web_tls() -> Result<Arc<rustls::ClientConfig>> {
+    let mut roots = rustls::RootCertStore::empty();
+    let loaded = rustls_native_certs::load_native_certs();
+    if roots.add_parsable_certificates(loaded.certs).0 == 0 {
+        return Err(Error::Authentication);
+    }
+    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| Error::Invalid)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.resumption = rustls::client::Resumption::disabled();
+    Ok(Arc::new(config))
+}

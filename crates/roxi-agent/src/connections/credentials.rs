@@ -137,6 +137,86 @@ impl CredentialClient {
             .map_err(|_| Error::Transport)?;
         self.decode(r).await
     }
+    pub async fn bootstrap_configuration(&self) -> Result<super::bootstrap::Configuration> {
+        let response = self
+            .http
+            .get(format!("{}/api/agent/v1/bootstrap", self.origin))
+            .send()
+            .await
+            .map_err(|_| Error::Transport)?;
+        let config: super::bootstrap::Configuration = self.decode(response).await?;
+        config.validate(&self.origin)?;
+        Ok(config)
+    }
+
+    pub async fn begin_managed(
+        &self,
+        store: &Store,
+        id: Uuid,
+        csr: &crate::profiles::CsrRequest,
+    ) -> Result<EnrollmentOffer> {
+        let p = self.check_profile(store, id)?;
+        if store.binding(id)?.is_some() {
+            return Err(Error::Conflict);
+        }
+        let digest = super::bootstrap::csr_digest(csr)?;
+        let installation_id = store.installation_id()?;
+        let proof = format!(
+            "roxi-enrollment-csr-v1\n{installation_id}\n{}\n{digest}",
+            csr.generation
+        );
+        let offer:EnrollmentOffer=self.post("/api/agent/v1/pairing/managed/begin",json!({"installation_id":installation_id,"display_name":p.label,"public_key":p.public_key,"certificate":{"request_id":csr.generation,"csr_digest":digest,"signature":store.sign(id,proof.as_bytes())?}})).await?;
+        self.validate_offer(&p.public_key, offer)
+    }
+
+    pub fn managed_authorization_url(
+        &self,
+        offer: &EnrollmentOffer,
+        csr: &crate::profiles::CsrRequest,
+    ) -> Result<String> {
+        Ok(format!(
+            "{}&csr_digest={}",
+            self.authorization_url(offer),
+            super::bootstrap::csr_digest(csr)?
+        ))
+    }
+
+    pub async fn claim_managed(
+        &self,
+        store: &Store,
+        id: Uuid,
+        offer: &EnrollmentOffer,
+    ) -> Result<(ServerBinding, Uuid)> {
+        self.check_profile(store, id)?;
+        if store.binding(id)?.is_some() {
+            return Err(Error::Conflict);
+        }
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Claim {
+            binding: ServerBinding,
+            organization_id: Uuid,
+        }
+        let proof = Zeroizing::new(format!(
+            "roxi-profile-enrollment-v1\n{}\n{}\n{}",
+            offer.enrollment_id,
+            store.installation_id()?,
+            offer.claim_secret
+        ));
+        let signature = store.sign(id, proof.as_bytes())?;
+        let response: Claim = self
+            .post(
+                "/api/agent/v1/pairing/managed/claim",
+                json!({"enrollment_id":offer.enrollment_id,"claim_secret":offer.claim_secret,"signature":signature}),
+            )
+            .await?;
+        if response.organization_id.is_nil() {
+            return Err(Error::Authentication);
+        }
+        store.record_binding(id, &response.binding)?;
+        Ok((response.binding, response.organization_id))
+    }
+
     pub async fn begin(&self, store: &Store, id: Uuid) -> Result<EnrollmentOffer> {
         let p = self.check_profile(store, id)?;
         if store.binding(id)?.is_some() {
@@ -148,9 +228,12 @@ impl CredentialClient {
                 json!({"installation_id":store.installation_id()?,"display_name":p.label,"public_key":p.public_key}),
             )
             .await?;
+        self.validate_offer(&p.public_key, offer)
+    }
+    fn validate_offer(&self, public_key: &str, offer: EnrollmentOffer) -> Result<EnrollmentOffer> {
         let fingerprint = hex::encode(ring::digest::digest(
             &ring::digest::SHA256,
-            &hex::decode(p.public_key).map_err(|_| Error::Invalid)?,
+            &hex::decode(public_key).map_err(|_| Error::Invalid)?,
         ));
         if offer.enrollment_id.is_nil()
             || !hex_len(&offer.code, 24)

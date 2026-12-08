@@ -1866,30 +1866,85 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     let mut ids = Vec::new();
     let mut remote_ids = Vec::new();
     for (user, label) in [(&a, "A"), (&b, "B")] {
-        let p = store.create(&gateway_origin, label).unwrap();
+        let automated = user.id == a.id;
+        let p = store
+            .create(
+                if automated {
+                    "https://web.example.test"
+                } else {
+                    &gateway_origin
+                },
+                label,
+            )
+            .unwrap();
         store.set_trust_anchor(p.id, &ca).unwrap();
-        let g = begin_profile::execute(BeginProfile {
+        let begin = BeginProfile {
             installation_id: install.clone(),
             display_name: label.into(),
             public_key: p.public_key.clone(),
-        })
-        .await?;
-        approve_profile::execute(
-            user.id,
-            ApproveEnrollment {
-                organization_id: org.clone(),
-                code: g.code,
-                fingerprint: g.fingerprint,
-            },
-        )
-        .await?;
+        };
+        let csr = if automated {
+            Some(store.create_tls_csr(p.id).unwrap())
+        } else {
+            None
+        };
+        let g = if let Some(csr) = &csr {
+            use app::domains::profiles::dto::profile::CertificateCommitment;
+            let digest = roxi_agent::connections::bootstrap::csr_digest(csr).unwrap();
+            let message = format!("roxi-enrollment-csr-v1\n{install}\n{}\n{digest}", csr.generation);
+            begin_profile::execute_managed(
+                begin,
+                CertificateCommitment {
+                    request_id: csr.generation.to_string(),
+                    csr_digest: digest,
+                    signature: store.sign(p.id, message.as_bytes()).unwrap(),
+                },
+            )
+            .await?
+        } else {
+            begin_profile::execute(begin).await?
+        };
+        let approval = || ApproveEnrollment {
+            organization_id: org.clone(),
+            code: g.code.clone(),
+            fingerprint: g.fingerprint.clone(),
+        };
+        if let Some(csr) = &csr {
+            let digest = roxi_agent::connections::bootstrap::csr_digest(csr).unwrap();
+            assert!(approve_profile::execute(user.id, approval()).await.is_err());
+            assert!(
+                approve_profile::execute_managed(user.id, approval(), &"00".repeat(32))
+                    .await
+                    .is_err()
+            );
+            app.post("/connect/managed")
+                .acting_as(user)
+                .form([
+                    ("organization_id", org.as_str()),
+                    ("code", g.code.as_str()),
+                    ("fingerprint", g.fingerprint.as_str()),
+                    ("csr_digest", digest.as_str()),
+                ])
+                .await
+                .assert_redirect_to("/dashboard");
+        } else {
+            approve_profile::execute(user.id, approval()).await?;
+        }
         let proof = claim_profile::proof_message(&g.enrollment_id, &install, &g.claim_secret);
-        let remote = claim_profile::execute(ClaimEnrollment {
-            enrollment_id: g.enrollment_id,
-            claim_secret: g.claim_secret,
+        let claim = || ClaimEnrollment {
+            enrollment_id: g.enrollment_id.clone(),
+            claim_secret: g.claim_secret.clone(),
             signature: store.sign(p.id, proof.as_bytes()).unwrap(),
-        })
-        .await?;
+        };
+        let remote = if automated {
+            assert!(claim_profile::execute(claim()).await.is_err());
+            let result = claim_profile::execute_managed(claim()).await?;
+            assert_eq!(result.organization_id, org);
+            assert!(claim_profile::execute_managed(claim()).await.is_err());
+            result.binding
+        } else {
+            claim_profile::execute(claim()).await?
+        };
         let mut f = fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -1898,20 +1953,44 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
             .unwrap();
         f.write_all(&serde_json::to_vec(&remote).unwrap()).unwrap();
         f.sync_all().unwrap();
-        store.configure_managed_tls(p.id, org_uuid, &issuer_origin).unwrap();
-        let req = store.prepare_managed(p.id).unwrap();
+        let req = if let Some(csr) = &csr {
+            store
+                .configure_bootstrap_tls(p.id, org_uuid, &issuer_origin, &gateway_origin)
+                .unwrap();
+            assert_eq!(
+                store.managed_config(p.id).unwrap().unwrap().gateway_origin.as_deref(),
+                Some(gateway_origin.as_str())
+            );
+            let req = store.prepare_initial_managed(p.id, csr.generation).unwrap();
+            let expected_digest = roxi_agent::connections::bootstrap::csr_digest(csr).unwrap();
+            let request_id = req.request_id.to_string();
+            assert_eq!(
+                db::query!(
+                    "SELECT csr_digest FROM device_certificate_approvals WHERE request_id=CAST({request_id} AS uuid)"
+                )
+                .scalar::<String>()
+                .await?,
+                Some(expected_digest)
+            );
+            req
+        } else {
+            store.configure_managed_tls(p.id, org_uuid, &issuer_origin).unwrap();
+            store.prepare_managed(p.id).unwrap()
+        };
         assert_eq!(store.prepare_managed(p.id).unwrap().request_id, req.request_id);
         let input: IssueRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
-        assert!(ensure_certificate(&store, p.id).await.is_err());
         let other = if user.id == a.id { b.id } else { a.id };
         assert!(issue_certificate::approve(other, &input).await.is_err());
-        let approval_path = format!("/organizations/{org}/certificates/approve");
-        let body = serde_json::to_string(&input).unwrap();
-        app.post(&approval_path)
-            .acting_as(user)
-            .form([("request_json", body.as_str())])
-            .await
-            .assert_redirect_to(format!("/organizations/{org}/monitoring"));
+        if !automated {
+            assert!(ensure_certificate(&store, p.id).await.is_err());
+            let approval_path = format!("/organizations/{org}/certificates/approve");
+            let body = serde_json::to_string(&input).unwrap();
+            app.post(&approval_path)
+                .acting_as(user)
+                .form([("request_json", body.as_str())])
+                .await
+                .assert_redirect_to(format!("/organizations/{org}/monitoring"));
+        }
 
         // Simulate lost response: first issue without local activation, then retry same request.
         let tls = profile_tls(&store, p.id).unwrap();

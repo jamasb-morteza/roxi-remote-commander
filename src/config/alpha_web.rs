@@ -10,6 +10,12 @@ pub struct AlphaWeb {
     pub local_auth: bool,
     #[env("ROXI_WEB_ENROLLMENT_ENABLED", default = false)]
     pub enrollment_enabled: bool,
+    #[env("ROXI_BOOTSTRAP_ROOT_HEX")]
+    pub bootstrap_root_hex: Option<String>,
+    #[env("ROXI_BOOTSTRAP_ISSUER_ORIGIN")]
+    pub bootstrap_issuer_origin: Option<String>,
+    #[env("ROXI_BOOTSTRAP_GATEWAY_ORIGIN")]
+    pub bootstrap_gateway_origin: Option<String>,
     #[env("GOOGLE_CLIENT_ID")]
     pub google_client_id: Option<String>,
     #[env("ROXI_WEB_TRUSTED_PROXY")]

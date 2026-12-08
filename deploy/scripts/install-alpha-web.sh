@@ -138,6 +138,9 @@ case "$mode" in
         if grep -Fxq 'ROXI_WEB_LOCAL_AUTH=true' "$ENV_FILE"; then
             run_console "$dest" roxi:local-login-ready || fail "Release does not support local login."
         fi
+        if grep -Fxq 'ROXI_WEB_ENROLLMENT_ENABLED=true' "$ENV_FILE"; then
+            run_console "$dest" roxi:enrollment-bootstrap-ready || fail "Managed enrollment trust configuration is not ready."
+        fi
         status="$(run_console "$dest" migrate:status)"
         printf '%s\n' "$status"
         ! grep -Eiq 'pending|not registered|no migrations' <<< "$status" || fail "Migration status is not current. DBA must review."
