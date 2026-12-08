@@ -1,0 +1,45 @@
+# Production only. TLS must pass through an L4/SNI proxy; do not terminate mTLS upstream.
+[Unit]
+Description=Roxi managed certificate HTTPS and mTLS WSS transport
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=roxi-transport
+Group=roxi-transport
+# Isolate Laravel environment discovery from the development .env.
+WorkingDirectory=/var/lib/roxi-transport
+EnvironmentFile=/etc/roxi/managed-transport.env
+ExecStart=/usr/local/lib/roxi-transport/roxi-remote-commander roxi:serve-managed-transport
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectProc=invisible
+ProcSubset=pid
+LockPersonality=true
+RestrictSUIDSGID=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+IPAddressDeny=any
+IPAddressAllow=localhost
+ReadWritePaths=/var/lib/roxi-transport
+MemoryMax=512M
+TasksMax=64
+LimitNOFILE=4096
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+
+[Install]
+WantedBy=multi-user.target

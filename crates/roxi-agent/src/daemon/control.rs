@@ -17,14 +17,24 @@ use tokio::{
 };
 use uuid::Uuid;
 const WAIT: Duration = Duration::from_secs(2);
-const LIMIT: usize = 4096;
+// Only public DER (hex) and bounded local control metadata. Never private keys.
+const LIMIT: usize = 73728;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Status,
-    Connect { profile_id: Uuid },
-    Disconnect { profile_id: Uuid },
-    Retry { profile_id: Uuid },
+    Connect {
+        profile_id: Uuid,
+    },
+    Disconnect {
+        profile_id: Uuid,
+    },
+    Retry {
+        profile_id: Uuid,
+    },
+    Certificate {
+        request: super::certificates::CertificateRequest,
+    },
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProfileStatus {
@@ -37,6 +47,8 @@ pub struct Reply {
     pub ok: bool,
     pub profiles: Vec<ProfileStatus>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 pub struct Control {
     pub listener: UnixListener,
@@ -64,15 +76,23 @@ impl Drop for Control {
 async fn read_frame<T: serde::de::DeserializeOwned>(stream: &mut UnixStream) -> Result<T> {
     let mut buffer = Vec::new();
     timeout(WAIT, async {
+        let mut chunk = [0u8; 4096];
         loop {
-            let byte = stream.read_u8().await?;
-            if byte == b'\n' {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                return Err(Error::Transport);
+            }
+            if let Some(end) = chunk[..n].iter().position(|b| *b == b'\n') {
+                if end + 1 != n || buffer.len() + end > LIMIT {
+                    return Err(Error::Invalid);
+                }
+                buffer.extend_from_slice(&chunk[..end]);
                 break;
             }
-            if buffer.len() >= LIMIT {
+            if buffer.len() + n > LIMIT {
                 return Err(Error::Capacity);
             }
-            buffer.push(byte);
+            buffer.extend_from_slice(&chunk[..n]);
         }
         Ok::<(), Error>(())
     })

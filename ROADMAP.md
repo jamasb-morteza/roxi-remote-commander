@@ -22,6 +22,23 @@ Primary P0 product gate: concurrent independent developers/AI clients/projects o
     - [ ] RC-04C.2: Production TLS/mTLS transport, retention/rate limits, key rotation/recovery and actual agent live revocation; coordinate with RC-05/06A.
       - [x] RC-04C.2a: Expired challenge/credential retention pruning (`prune_credentials`) verified in PostgreSQL.
       - [x] RC-04C.2b: Local mTLS PKI issuance script (`deploy/scripts/issue-mtls.sh`) and TLS 1.3 client-certificate verification test (`mtls_tls13_requires_valid_client_certificate`).
+      - [x] RC-04C.2c: Device-scoped mTLS certificate pins, mandatory peer verification on actual Testing Gateway, bearer binding/downgrade prevention, independent live certificate revocation (13 targeted regression tests).
+      - [x] RC-04C.2d: Native per-profile CSR/key storage, explicit offline approved issuance, immutable certificate staging, atomic pin rotation, actual Agent mTLS reconnect with sibling unaffected, and local daemon certificate controls (Testing/manual pilot).
+      - [ ] RC-04C.2e: Production issuer/approval/renewal and recovery, expiry monitoring, certificate-bound HTTPS credential API and deployment; complete RC-05.2 real external acceptance.
+        - [x] RC-04C.2e.1: Native intermediate CA issuer, signed owner-approved CSR and durable issuance replay, automatic renewal/recovery, certificate-bound HTTPS credentials and WSS, profile expiry monitoring, opt-in deployment templates; real loopback TLS and PostgreSQL acceptance passed.
+        - [ ] RC-04C.2e.2: Production PKI/service identities, TLS-passthrough ingress, persistent daemon soak and external acceptance remain release gates.
+          - [x] Apply migrations 020001/020002 to the development PostgreSQL database after a verified pre-migration dump.
+          - [x] Atomic certificate revocation consumes pending approvals, challenges and credentials; database trigger closes sessions; actor-attributed revocation audit is durable.
+          - [x] Per-device challenge creation limit (10/minute), five failed proof attempts per challenge, approval limit (5/minute), and issuance limit (3/hour).
+          - [x] Dedicated transport PostgreSQL role SQL, OS-account provisioning script, hardened systemd unit and offline-root PKI ceremony documented.
+          - [x] Targeted TLS/issuer integration, credential, worker, frontend and compatibility checks pass.
+          - [x] Reproducible online CSR generation and offline Root signing scripts with exact CSR SHA-256 approval, fixed intermediate/server extensions and no Root-key transfer.
+          - [x] Public PKI installation helper with Root/Intermediate path validation, dual-DNS SAN/serverAuth validation, key-pair matching and stopped-service guard.
+          - [x] Managed transport activation preflight enforces 32-byte APP_KEY, dedicated PostgreSQL role, no DB routing overrides, fixed loopback listeners, key ownership/modes and certificate expiry.
+          - [x] Documented L4/SNI TLS passthrough with a same-host HAProxy TCP example; explicitly rejects ordinary TLS-terminating HTTP reverse proxy for mTLS.
+          - [x] Offline Root generation is encrypted-at-rest; server TLS identity rotation has a staged CSR/key path and explicit offline signing/activation flow.
+          - [ ] Provision offline production Root CA, online Intermediate and server identity; configure a production DB secret and DNS/SNI TLS-passthrough ingress.
+          - [ ] Activate the isolated service in the production environment and complete external client acceptance plus persistent multi-profile daemon soak.
   - [x] RC-04D (P0): Project/workspace domain, explicit project memberships, pending grants and scoped device bindings; 4 PostgreSQL tests, 36 total regression tests; local approval/runtime gates remain later.
   - [x] RC-04E (P0): Account profiles, tenant-scoped installation grouping and independent enrollment identity/revocation; 5 PostgreSQL tests, 41 total regression tests; real credentials, transport and local supervisor remain RC-04C/05/06A.
 - [ ] RC-05: Secure outbound device connection, heartbeat and reconnect.

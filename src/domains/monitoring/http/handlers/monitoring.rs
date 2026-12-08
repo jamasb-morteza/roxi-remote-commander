@@ -18,7 +18,7 @@ pub async fn show(user: Authenticated<User>, Params(org): Params<String>) -> lar
     let devices = overview::execute(user.id, &org).await?;
     Ok(inertia::render(
         "Monitoring",
-        props! { organization=>organization, devices=>devices },
+        props! { organization=>organization, devices=>devices,certificateApprovalEnabled=>crate::config::managed_transport::enabled() && user.email_verified_at.is_some() },
     ))
 }
 pub async fn rollup(

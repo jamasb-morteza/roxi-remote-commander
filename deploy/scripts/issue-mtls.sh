@@ -19,7 +19,7 @@ openssl ecparam -name prime256v1 -genkey -noout -out "${TARGET_DIR}/ca.key"
 chmod 0600 "${TARGET_DIR}/ca.key"
 openssl req -x509 -new -key "${TARGET_DIR}/ca.key" -sha256 -days 365 \
   -subj "/CN=Roxi Local mTLS CA" \
-  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "basicConstraints=critical,CA:TRUE,pathlen:1" \
   -addext "keyUsage=critical,keyCertSign,cRLSign" \
   -out "${TARGET_DIR}/ca.pem"
 

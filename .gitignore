@@ -17,3 +17,4 @@
 /.cargo/config.local.toml
 .env.testing
 /storage/local/
+/storage/backups/

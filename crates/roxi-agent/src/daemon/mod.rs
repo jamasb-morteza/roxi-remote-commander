@@ -4,3 +4,5 @@ pub use monitor::*;
 pub use run::*;
 
 pub mod control;
+
+pub mod certificates;

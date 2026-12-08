@@ -10,9 +10,11 @@ pub fn proof_message(id: &str, device: &str, nonce: &str) -> String {
 pub async fn execute(id: &str, signature: &str) -> laravel::Result<Credential> {
     validate_id(id)?;
     db::transaction(async |tx|{
-  let c:AuthChallenge=db::query!(tx,"SELECT c.device_id::text AS device_id,d.organization_id::text AS organization_id,d.public_key,c.nonce FROM device_auth_challenges c JOIN devices d ON d.id=c.device_id JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id JOIN organization_memberships m ON m.organization_id=p.organization_id AND m.user_id=p.user_id JOIN users u ON u.id=p.user_id WHERE c.id=CAST({id} AS uuid) AND c.consumed_at IS NULL AND c.expires_at>clock_timestamp() AND d.revoked_at IS NULL AND p.revoked_at IS NULL AND u.email_verified_at IS NOT NULL FOR UPDATE OF d,c FOR SHARE OF m,u").select_one_as().await?.or_abort(401)?;
+  let c:AuthChallenge=db::query!(tx,"SELECT c.device_id::text AS device_id,d.organization_id::text AS organization_id,d.public_key,c.nonce FROM device_auth_challenges c JOIN devices d ON d.id=c.device_id JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id JOIN organization_memberships m ON m.organization_id=p.organization_id AND m.user_id=p.user_id JOIN users u ON u.id=p.user_id WHERE c.id=CAST({id} AS uuid) AND c.certificate_fingerprint IS NULL AND c.consumed_at IS NULL AND c.expires_at>clock_timestamp() AND d.revoked_at IS NULL AND p.revoked_at IS NULL AND u.email_verified_at IS NOT NULL FOR UPDATE OF d,c FOR SHARE OF m,u").select_one_as().await?.or_abort(401)?;
   crypto::verify(&c.public_key,signature,&proof_message(id,&c.device_id,&c.nonce))?;
   let device=&c.device_id;let org=&c.organization_id;
+  let managed=db::query!(tx,"SELECT EXISTS(SELECT 1 FROM device_certificate_pins WHERE device_id=CAST({device} AS uuid) AND not_after IS NOT NULL)").scalar::<bool>().await?.unwrap_or(true);
+  laravel::abort_if(managed,401)?;
   let n=db::query!(tx,"UPDATE device_auth_challenges SET consumed_at=clock_timestamp() WHERE id=CAST({id} AS uuid) AND consumed_at IS NULL AND expires_at>clock_timestamp()").update().await?;
   laravel::abort_unless(n==1,401)?;
   let token=crypto::random_hex::<32>()?;let digest=crypto::digest_hex(&token);

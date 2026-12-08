@@ -1,7 +1,7 @@
 //! Isolated TLS WebSocket heartbeat relay. No job dispatch or production listener.
 use crate::domains::{
     connections::{
-        actions::{open_session, session_liveness},
+        actions::{certificate_pins, open_session, session_liveness},
         dto::session::{SessionIdentity, Welcome},
     },
     devices::{
@@ -15,13 +15,21 @@ use crate::domains::{
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use std::{
     io,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
     net::{TcpListener, TcpStream},
     time::{MissedTickBehavior, interval, timeout},
 };
-use tokio_rustls::{TlsAcceptor, rustls::ProtocolVersion, server::TlsStream};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        self, ProtocolVersion,
+        pki_types::{CertificateDer, PrivateKeyDer},
+    },
+    server::TlsStream,
+};
 use tokio_tungstenite::{
     WebSocketStream, accept_hdr_async_with_config,
     tungstenite::{
@@ -46,10 +54,42 @@ fn refusal(status: StatusCode) -> ErrorResponse {
 
 /// Only an ephemeral loopback Testing listener may serve this transport prototype.
 pub async fn serve(listener: TcpListener, tls: TlsAcceptor) -> io::Result<()> {
-    if laravel::config().app.env.as_str() != "testing" || !listener.local_addr()?.ip().is_loopback() {
+    serve_inner(listener, tls, false).await
+}
+
+/// Mutual TLS is mandatory here. Construct the verifier ourselves, so a caller cannot
+/// accidentally supply an acceptor with optional or disabled client authentication.
+#[allow(deprecated)]
+pub async fn serve_mtls(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+) -> io::Result<()> {
+    let invalid = |_| io::Error::new(io::ErrorKind::InvalidInput, "invalid mTLS configuration");
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid client CA"))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(invalid)?
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(server_chain, server_key)
+        .map_err(invalid)?;
+    config.send_tls13_tickets = 0;
+    config.max_early_data_size = 0;
+    serve_inner(listener, TlsAcceptor::from(Arc::new(config)), true).await
+}
+
+async fn serve_inner(listener: TcpListener, tls: TlsAcceptor, require_certificate: bool) -> io::Result<()> {
+    if !(laravel::config().app.env.as_str() == "testing"
+        || (require_certificate && crate::config::managed_transport::production_enabled()))
+        || !listener.local_addr()?.ip().is_loopback()
+    {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "isolated test relay only",
+            "transport not enabled or not loopback",
         ));
     }
     let mut connections = FuturesUnordered::new();
@@ -57,19 +97,29 @@ pub async fn serve(listener: TcpListener, tls: TlsAcceptor) -> io::Result<()> {
         tokio::select! {
          accepted=listener.accept(), if connections.len()<MAX_CONNECTIONS=>{
           let (stream,peer)=accepted?;
-          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone()));}
+          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone(),require_certificate));}
          },
          _=connections.next(), if !connections.is_empty()=>{},
         }
     }
 }
-async fn handle_connection(stream: TcpStream, tls: TlsAcceptor) {
+async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certificate: bool) {
     let Ok(Ok(stream)) = timeout(IO_TIMEOUT, tls.accept(stream)).await else {
         return;
     };
     if stream.get_ref().1.protocol_version() != Some(ProtocolVersion::TLSv1_3) {
         return;
     }
+    let certificate = stream.get_ref().1.peer_certificates().and_then(|chain| chain.first());
+    let fingerprint = match (require_certificate, certificate) {
+        (true, Some(leaf)) => match certificate_pins::fingerprint(leaf.as_ref()) {
+            Ok(fp) => Some(fp),
+            Err(_) => return,
+        },
+        (false, None) => None,
+        // Never silently downgrade a certificate-bearing connection to bearer-only.
+        _ => return,
+    };
     let mut token = None;
     let config = WebSocketConfig::default()
         .read_buffer_size(4096)
@@ -119,7 +169,13 @@ async fn handle_connection(stream: TcpStream, tls: TlsAcceptor) {
     };
     let Some(token) = token.take() else { return };
     // The upgrade may succeed, but no application message is accepted until DB authentication.
-    let Ok(Ok(session)) = timeout(IO_TIMEOUT, open_session::execute(&token)).await else {
+    let auth = async {
+        match fingerprint.as_deref() {
+            Some(fp) => open_session::execute_mtls(&token, fp).await,
+            None => open_session::execute(&token).await,
+        }
+    };
+    let Ok(Ok(session)) = timeout(IO_TIMEOUT, auth).await else {
         let _ = timeout(IO_TIMEOUT, socket.close(None)).await;
         return;
     };

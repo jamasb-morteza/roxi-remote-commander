@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Head, Link, router } from '@inertiajs/react';
+import { Head, Link, router, useForm } from '@inertiajs/react';
 import { Card, CardHeader, CardTitle, CardDescription, CardContent } from '@/components/ui/card';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -25,6 +25,10 @@ type Device = {
     online: boolean;
     revoked: boolean;
     last_seen: string | null;
+    certificate_not_after: number | null;
+    certificate_fingerprint: string | null;
+    own_profile: boolean;
+    certificate_state: 'unavailable' | 'manual' | 'valid' | 'renewal_due' | 'expired' | 'revoked';
     sample: string | null;
     sample_received_at: string | null;
 };
@@ -52,10 +56,13 @@ const parse = (s: string | null): Observation | null => {
 export default function Monitoring({
     organization,
     devices,
+    certificateApprovalEnabled,
 }: {
     organization: { id: string; name: string };
     devices: Device[];
+    certificateApprovalEnabled: boolean;
 }) {
+    const approval = useForm({ request_json: '' });
     const [rollups, setRollups] = useState<Record<string, Rollup>>({});
     const [loadingRollup, setLoadingRollup] = useState<Record<string, boolean>>({});
     const [rollupError, setRollupError] = useState<Record<string, string>>({});
@@ -104,11 +111,15 @@ export default function Monitoring({
                     Refresh
                 </Button>
             </div>
-            <div className="grid gap-3 sm:grid-cols-3">
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                 {[
                     { label: 'Visible profiles (max 100)', value: devices.length },
                     { label: 'Valid sessions', value: devices.filter((d) => d.online).length },
                     { label: 'Profiles with a sample', value: devices.filter((d) => d.sample !== null).length },
+                    {
+                        label: 'Certificates needing attention',
+                        value: devices.filter((d) => ['renewal_due', 'expired'].includes(d.certificate_state)).length,
+                    },
                 ].map((s) => (
                     <Card key={s.label}>
                         <CardHeader>
@@ -126,6 +137,44 @@ export default function Monitoring({
                     data is never displayed as zero.
                 </p>
             </div>
+            {certificateApprovalEnabled && (
+                <Card>
+                    <CardHeader>
+                        <CardTitle>Approve an exact device CSR</CardTitle>
+                        <CardDescription>
+                            Copy the signed request from your locally controlled device; verify its identity before
+                            approval. The grant expires in 15 minutes.
+                        </CardDescription>
+                    </CardHeader>
+                    <CardContent>
+                        <form
+                            className="space-y-3"
+                            onSubmit={(event) => {
+                                event.preventDefault();
+                                if (window.confirm('Approve this exact device certificate request?'))
+                                    approval.post('/organizations/' + organization.id + '/certificates/approve', {
+                                        onSuccess: () => approval.reset(),
+                                    });
+                            }}
+                        >
+                            <textarea
+                                required
+                                maxLength={20000}
+                                aria-label="Signed certificate request JSON"
+                                className="min-h-32 w-full rounded-md border bg-background p-3 font-mono text-xs"
+                                value={approval.data.request_json}
+                                onChange={(e) => approval.setData('request_json', e.target.value)}
+                            />
+                            <Button disabled={approval.processing || !approval.data.request_json}>
+                                Approve request
+                            </Button>
+                            {approval.errors.request_json && (
+                                <p className="text-sm text-destructive">{approval.errors.request_json}</p>
+                            )}
+                        </form>
+                    </CardContent>
+                </Card>
+            )}
             {devices.length === 0 && <p className="text-sm text-muted-foreground">No visible enrolled profiles.</p>}
             {devices.map((d) => {
                 const sample = parse(d.sample);
@@ -146,6 +195,68 @@ export default function Monitoring({
                             </CardDescription>
                         </CardHeader>
                         <CardContent className="space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border p-3 text-sm">
+                                <div>
+                                    <p className="font-medium">Device certificate</p>
+                                    {d.certificate_fingerprint && (
+                                        <p className="break-all font-mono text-xs text-muted-foreground">
+                                            {d.certificate_fingerprint}
+                                        </p>
+                                    )}
+                                    <p className="text-xs text-muted-foreground">
+                                        Expires:{' '}
+                                        {d.certificate_not_after == null
+                                            ? 'Not available'
+                                            : new Date(d.certificate_not_after * 1000).toLocaleString()}
+                                    </p>
+                                </div>
+                                <Badge
+                                    variant={
+                                        d.certificate_state === 'expired' || d.certificate_state === 'revoked'
+                                            ? 'destructive'
+                                            : 'secondary'
+                                    }
+                                >
+                                    {
+                                        {
+                                            unavailable: 'Not provisioned',
+                                            manual: 'Manual certificate · expiry unknown',
+                                            valid: 'Valid',
+                                            renewal_due: 'Renewal due',
+                                            expired: 'Expired',
+                                            revoked: 'Revoked',
+                                        }[d.certificate_state]
+                                    }
+                                </Badge>
+                                {certificateApprovalEnabled &&
+                                    d.own_profile &&
+                                    d.certificate_fingerprint &&
+                                    !d.revoked && (
+                                        <Button
+                                            size="sm"
+                                            variant="outline"
+                                            onClick={() => {
+                                                if (
+                                                    window.confirm(
+                                                        'Revoke this certificate and terminate its connection?',
+                                                    )
+                                                )
+                                                    router.post(
+                                                        '/organizations/' +
+                                                            organization.id +
+                                                            '/certificates/' +
+                                                            d.device_id +
+                                                            '/' +
+                                                            d.certificate_fingerprint +
+                                                            '/revoke',
+                                                    );
+                                            }}
+                                        >
+                                            Revoke certificate
+                                        </Button>
+                                    )}
+                            </div>
+
                             <div className="flex flex-wrap items-center justify-between gap-2">
                                 <p className="text-xs text-muted-foreground">
                                     Last sample received: {d.sample_received_at ?? 'No sample received'}

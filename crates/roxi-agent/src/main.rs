@@ -258,9 +258,151 @@ async fn run() -> Result<()> {
             let ack = c.complete_read(&s, id, &access, job, lease, &receipt).await?;
             println!("{}", serde_json::to_string_pretty(&ack).map_err(|_| Error::Invalid)?);
         }
+        [cmd, dir, id] if cmd == "tls-csr" || cmd == "tls-status" => {
+            use roxi_agent::daemon::certificates::{CertificateRequest, local_request};
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let req = if cmd == "tls-csr" {
+                CertificateRequest::Csr { profile_id }
+            } else {
+                CertificateRequest::Status { profile_id }
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&local_request(Path::new(dir), req).await?).map_err(|_| Error::Invalid)?
+            );
+        }
+        [cmd, dir, id, generation, arg] if matches!(cmd.as_str(), "tls-import" | "tls-activate" | "tls-pin-proof") => {
+            use roxi_agent::daemon::certificates::{CertificateRequest, local_request};
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let generation = Uuid::parse_str(generation).map_err(|_| Error::Invalid)?;
+            let req = match cmd.as_str() {
+                "tls-import" => {
+                    use std::io::Read;
+                    let mut der = Vec::new();
+                    std::fs::File::open(arg)?.take(32769).read_to_end(&mut der)?;
+                    if der.len() > 32768 {
+                        return Err(Error::Capacity);
+                    }
+                    CertificateRequest::Import {
+                        profile_id,
+                        generation,
+                        certificate_hex: hex::encode(der),
+                    }
+                }
+                "tls-activate" => CertificateRequest::Activate {
+                    profile_id,
+                    generation,
+                    fingerprint: arg.clone(),
+                },
+                _ => CertificateRequest::PinProof {
+                    profile_id,
+                    generation,
+                    organization_id: Uuid::parse_str(arg).map_err(|_| Error::Invalid)?,
+                },
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&local_request(Path::new(dir), req).await?).map_err(|_| Error::Invalid)?
+            );
+        }
+        [cmd, dir, id, generation, org, old] if cmd == "tls-rotation-proof" => {
+            use roxi_agent::daemon::certificates::{CertificateRequest, local_request};
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let generation = Uuid::parse_str(generation).map_err(|_| Error::Invalid)?;
+            let organization_id = Uuid::parse_str(org).map_err(|_| Error::Invalid)?;
+            let req = CertificateRequest::RotationProof {
+                profile_id,
+                generation,
+                organization_id,
+                old_fingerprint: old.clone(),
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&local_request(Path::new(dir), req).await?).map_err(|_| Error::Invalid)?
+            );
+        }
+        [cmd, dir, id, generation] if cmd == "tls-discard" => {
+            use roxi_agent::daemon::certificates::{CertificateRequest, local_request};
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let generation = Uuid::parse_str(generation).map_err(|_| Error::Invalid)?;
+            println!(
+                "Discard inactive TLS generation {generation} from profile {profile_id}? Do not discard an issuer-approved pending certificate. Type YES."
+            );
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "YES" {
+                return Err(Error::Authentication);
+            }
+            local_request(Path::new(dir), CertificateRequest::Discard { profile_id, generation }).await?;
+            println!("Inactive generation discarded.");
+        }
+        [cmd, dir, id, org, issuer] if cmd == "tls-configure-managed" => {
+            use roxi_agent::daemon::certificates::{CertificateRequest, local_request};
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let organization_id = Uuid::parse_str(org).map_err(|_| Error::Invalid)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &local_request(
+                        Path::new(dir),
+                        CertificateRequest::ConfigureManaged {
+                            profile_id,
+                            organization_id,
+                            issuer_origin: issuer.clone()
+                        }
+                    )
+                    .await?
+                )
+                .map_err(|_| Error::Invalid)?
+            );
+        }
+        [cmd, dir, id] if cmd == "tls-prepare-managed" || cmd == "tls-expiry" => {
+            use roxi_agent::daemon::certificates::{CertificateRequest, local_request};
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let req = if cmd == "tls-expiry" {
+                CertificateRequest::Expiry { profile_id }
+            } else {
+                CertificateRequest::PrepareManaged { profile_id }
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&local_request(Path::new(dir), req).await?).map_err(|_| Error::Invalid)?
+            );
+        }
+        [cmd, dir, id, expected] if cmd == "tls-prepare-recovery" => {
+            use roxi_agent::daemon::certificates::{CertificateRequest, local_request};
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            println!(
+                "Replace the pending issuance request? Profile must be disabled. Verify the current server fingerprint (or none) independently. This requires new owner approval. Type YES."
+            );
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "YES" {
+                return Err(Error::Authentication);
+            }
+            let expected_fingerprint = if expected == "none" {
+                None
+            } else {
+                Some(expected.clone())
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &local_request(
+                        Path::new(dir),
+                        CertificateRequest::PrepareRecovery {
+                            profile_id,
+                            expected_fingerprint
+                        }
+                    )
+                    .await?
+                )
+                .map_err(|_| Error::Invalid)?
+            );
+        }
         _ => {
             eprintln!(
-                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-read-intent DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID"
+                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-read-intent DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
             );
             return Err(Error::Invalid);
         }

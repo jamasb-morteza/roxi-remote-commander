@@ -1,0 +1,37 @@
+# Example only: same-host HAProxy TCP/SNI passthrough.
+# Use a dedicated edge IP/listener; do not conflict with an existing Caddy :443 bind.
+# Replace the two example.invalid names and <EDGE_IP> before loading.
+global
+    log stdout format raw local0
+
+defaults
+    log global
+    mode tcp
+    timeout connect 5s
+    timeout client  2m
+    timeout server  2m
+
+frontend roxi_managed_tls
+    bind <EDGE_IP>:443
+    mode tcp
+    tcp-request inspect-delay 5s
+    tcp-request content accept if { req.ssl_hello_type 1 }
+
+    acl roxi_issuer_sni req.ssl_sni -i issuer.example.invalid
+    acl roxi_agent_sni  req.ssl_sni -i agent.example.invalid
+
+    use_backend roxi_issuer if roxi_issuer_sni
+    use_backend roxi_agent if roxi_agent_sni
+    default_backend roxi_reject
+
+backend roxi_issuer
+    mode tcp
+    server local_issuer 127.0.0.1:18741 check
+
+backend roxi_agent
+    mode tcp
+    server local_agent 127.0.0.1:18742 check
+
+backend roxi_reject
+    mode tcp
+    server reject_sink 127.0.0.1:9

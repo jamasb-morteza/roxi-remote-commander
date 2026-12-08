@@ -60,6 +60,18 @@ pub fn routes(route: &mut Router) {
             .post("/organizations", organizations::store)
             .middleware(Throttle::per_minute(10).bucket("organizations"));
         route.get("/organizations/{id}", organizations::show);
+        route
+            .post(
+                "/organizations/{id}/certificates/approve",
+                crate::domains::connections::http::handlers::certificates::approve,
+            )
+            .middleware(Throttle::per_minute(5).bucket("certificate-approve"));
+        route
+            .post(
+                "/organizations/{org}/certificates/{device}/{fingerprint}/revoke",
+                crate::domains::connections::http::handlers::certificates::revoke,
+            )
+            .middleware(Throttle::per_minute(5).bucket("certificate-revoke"));
         route.get(
             "/organizations/{id}/monitoring",
             crate::domains::monitoring::http::handlers::monitoring::show,

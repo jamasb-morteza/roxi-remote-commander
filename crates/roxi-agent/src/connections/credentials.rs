@@ -11,7 +11,7 @@ use tokio_rustls::rustls;
 use url::Url;
 use uuid::Uuid;
 use zeroize::Zeroizing;
-const MAX_RESPONSE: usize = 32768;
+const MAX_RESPONSE: usize = 140000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -185,6 +185,24 @@ impl CredentialClient {
     }
     pub async fn refresh(&self, store: &Store, id: Uuid) -> Result<Access> {
         self.check_profile(store, id)?;
+        if store.managed_config(id)?.is_some() {
+            return Err(Error::Authentication);
+        }
+        self.refresh_inner(store, id, None).await
+    }
+    pub async fn refresh_managed(&self, store: &Store, id: Uuid) -> Result<Access> {
+        let c = store.managed_config(id)?.ok_or(Error::Authentication)?;
+        if self.origin != c.issuer_origin {
+            return Err(Error::Authentication);
+        }
+        let status = store.tls_status(id)?.ok_or(Error::Authentication)?;
+        let access = self.refresh_inner(store, id, Some(&status.fingerprint)).await?;
+        if access.principal.organization_id != c.organization_id {
+            return Err(Error::Authentication);
+        }
+        Ok(access)
+    }
+    async fn refresh_inner(&self, store: &Store, id: Uuid, certificate: Option<&str>) -> Result<Access> {
         let binding = store.binding(id)?.ok_or(Error::Authentication)?;
         let c: Challenge = self
             .post("/api/agent/v1/auth/challenge", json!({"device_id":binding.device_id}))
@@ -192,10 +210,16 @@ impl CredentialClient {
         if c.challenge_id.is_nil() || c.device_id != binding.device_id || !hex_len(&c.nonce, 64) || c.expires_in != 60 {
             return Err(Error::Authentication);
         }
-        let proof = format!(
-            "roxi-device-access-v1\n{}\n{}\n{}",
-            c.challenge_id, c.device_id, c.nonce
-        );
+        let proof = match certificate {
+            Some(fp) => format!(
+                "roxi-device-access-mtls-v1\n{}\n{}\n{}\n{fp}",
+                c.challenge_id, c.device_id, c.nonce
+            ),
+            None => format!(
+                "roxi-device-access-v1\n{}\n{}\n{}",
+                c.challenge_id, c.device_id, c.nonce
+            ),
+        };
         let sig = store.sign(id, proof.as_bytes())?;
         let t: Token = self
             .post(
@@ -392,5 +416,28 @@ impl CredentialClient {
             return Err(Error::Authentication);
         }
         Ok(ack)
+    }
+}
+
+impl CredentialClient {
+    pub async fn issue_managed(
+        &self,
+        store: &Store,
+        id: Uuid,
+        request: &crate::profiles::ManagedRequest,
+    ) -> Result<crate::profiles::IssuedCertificate> {
+        let config = store.managed_config(id)?.ok_or(Error::Authentication)?;
+        let pending = store.pending_managed(id)?.ok_or(Error::Conflict)?;
+        if self.origin != config.issuer_origin
+            || pending.signature != request.signature
+            || pending.proof_message()? != request.proof_message()?
+        {
+            return Err(Error::Authentication);
+        }
+        self.post(
+            "/api/agent/v1/certificates/issue",
+            serde_json::to_value(request).map_err(|_| Error::Invalid)?,
+        )
+        .await
     }
 }

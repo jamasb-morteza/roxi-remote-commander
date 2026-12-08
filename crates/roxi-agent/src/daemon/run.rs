@@ -50,7 +50,10 @@ pub async fn run(root: &Path) -> Result<()> {
                 };
                 let outcome=apply_control(&store,&mut supervisor,request).await;
                 let profiles=super::control::snapshot(&store,&supervisor).unwrap_or_default();
-                let reply=super::control::Reply{ok:outcome.is_ok(),profiles,error:outcome.err().map(|e|e.to_string())};
+                let reply=match outcome {
+                    Ok(data)=>super::control::Reply{ok:true,profiles,error:None,data},
+                    Err(e)=>super::control::Reply{ok:false,profiles,error:Some(e.to_string()),data:None}
+                };
                 let _=super::control::respond(&mut stream,&reply).await;
             },
             _=tick.tick()=>{
@@ -82,6 +85,29 @@ fn start_profile(store: &Arc<Store>, supervisor: &mut Supervisor, id: Uuid) -> R
     if !store.enabled(id)? {
         return Ok(false);
     }
+    if let Some(config) = store.managed_config(id)? {
+        let origin = p.origin;
+        let local = store.clone();
+        supervisor.start_with_status(id, move |status| {
+            let local = local.clone();
+            let origin = origin.clone();
+            let config = config.clone();
+            async move {
+                let renewed = crate::connections::managed_tls::ensure_certificate(&local, id).await?;
+                if renewed {
+                    println!("{}", serde_json::json!({"event":"certificate_renewed","profile_id":id}));
+                }
+                let tls = profile_tls(&local, id)?;
+                let client = CredentialClient::new(&config.issuer_origin, (*tls).clone())?;
+                let access = client.refresh_managed(&local, id).await?;
+                tokio::select! {
+                    r=heartbeat_session_with_status(&origin,access.token.as_str(),tls,Some(status))=>r,
+                    _=tokio::time::sleep(Duration::from_secs(u64::from(access.expires_in.saturating_sub(60))))=>Ok(())
+                }
+            }
+        })?;
+        return Ok(true);
+    }
     let tls = profile_tls(store, id)?;
     let credentials = Arc::new(CredentialClient::new(&p.origin, (*tls).clone())?);
     let origin = p.origin;
@@ -102,10 +128,14 @@ fn start_profile(store: &Arc<Store>, supervisor: &mut Supervisor, id: Uuid) -> R
     Ok(true)
 }
 
-async fn apply_control(store: &Arc<Store>, sup: &mut Supervisor, request: super::control::Request) -> Result<()> {
+async fn apply_control(
+    store: &Arc<Store>,
+    sup: &mut Supervisor,
+    request: super::control::Request,
+) -> Result<Option<serde_json::Value>> {
     use super::control::Request;
     match request {
-        Request::Status => Ok(()),
+        Request::Status => Ok(None),
         Request::Connect { profile_id: id } => {
             if sup.state(id).is_some() {
                 return Err(Error::Conflict);
@@ -115,14 +145,14 @@ async fn apply_control(store: &Arc<Store>, sup: &mut Supervisor, request: super:
                 let _ = store.set_enabled(id, false);
                 return Err(e);
             }
-            Ok(())
+            Ok(None)
         }
         Request::Disconnect { profile_id: id } => {
             store.set_enabled(id, false)?;
             if sup.state(id).is_some() {
                 sup.stop(id).await?;
             }
-            Ok(())
+            Ok(None)
         }
         Request::Retry { profile_id: id } => {
             if !store.enabled(id)? {
@@ -132,7 +162,21 @@ async fn apply_control(store: &Arc<Store>, sup: &mut Supervisor, request: super:
                 sup.stop(id).await?;
             }
             start_profile(store, sup, id)?;
-            Ok(())
+            Ok(None)
+        }
+        Request::Certificate { request } => {
+            // Validate and durably activate first. Failure must not stop a working connection.
+            let data = request.execute(store)?;
+            if let Some(id) = request.activation_target() {
+                if sup.state(id).is_some() {
+                    sup.stop(id).await?;
+                }
+                if store.enabled(id)? {
+                    start_profile(store, sup, id)?;
+                }
+            }
+            // Use an explicit envelope, so an absent active certificate remains a JSON null.
+            Ok(Some(serde_json::json!({"certificate":data})))
         }
     }
 }

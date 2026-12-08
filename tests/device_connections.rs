@@ -1226,3 +1226,919 @@ async fn mtls_tls13_requires_valid_client_certificate() {
 
     server_task.await.unwrap();
 }
+
+#[laravel::test]
+async fn mtls_gateway_binds_peer_certificate_to_device_and_revokes_independently(
+    _app: Application,
+) -> laravel::Result<()> {
+    use app::domains::connections::actions::certificate_pins as pins;
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = FixtureDir(std::env::temp_dir().join(format!("roxi-pinned-mtls-{}", crypto::random_hex::<12>()?)));
+    std::fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/scripts/issue-mtls.sh");
+    let result = Command::new("bash").arg(script).arg(&dir.0).output().unwrap();
+    assert!(result.status.success(), "fixture PKI issuance failed");
+    let run = |args: &[&str]| {
+        let r = Command::new("openssl").args(args).current_dir(&dir.0).output().unwrap();
+        assert!(r.status.success(), "fixture certificate creation failed");
+    };
+    std::fs::write(
+        dir.0.join("client.cnf"),
+        "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n",
+    )
+    .unwrap();
+    for name in ["second", "unpinned"] {
+        run(&[
+            "ecparam",
+            "-name",
+            "prime256v1",
+            "-genkey",
+            "-noout",
+            "-out",
+            &format!("{name}.key"),
+        ]);
+        run(&[
+            "req",
+            "-new",
+            "-key",
+            &format!("{name}.key"),
+            "-subj",
+            "/CN=Roxi fixture",
+            "-out",
+            &format!("{name}.csr"),
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-in",
+            &format!("{name}.csr"),
+            "-CA",
+            "ca.pem",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-days",
+            "1",
+            "-extfile",
+            "client.cnf",
+            "-out",
+            &format!("{name}.pem"),
+        ]);
+    }
+    for name in ["ca", "server", "agent", "second", "unpinned"] {
+        run(&[
+            "x509",
+            "-in",
+            &format!("{name}.pem"),
+            "-outform",
+            "DER",
+            "-out",
+            &format!("{name}.der"),
+        ]);
+        if name != "ca" {
+            run(&[
+                "pkcs8",
+                "-topk8",
+                "-nocrypt",
+                "-in",
+                &format!("{name}.key"),
+                "-outform",
+                "DER",
+                "-out",
+                &format!("{name}.der.key"),
+            ]);
+        }
+    }
+    let cert = |name: &str| CertificateDer::from(std::fs::read(dir.0.join(format!("{name}.der"))).unwrap());
+    let private = |name: &str| PrivatePkcs8KeyDer::from(std::fs::read(dir.0.join(format!("{name}.der.key"))).unwrap());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert("ca")).unwrap();
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client = |name: &str| {
+        Arc::new(
+            rustls::ClientConfig::builder_with_provider(provider.clone())
+                .with_protocol_versions(&[&rustls::version::TLS13])
+                .unwrap()
+                .with_root_certificates(roots.clone())
+                .with_client_auth_cert(vec![cert(name)], private(name).into())
+                .unwrap(),
+        )
+    };
+    let no_cert = Arc::new(
+        rustls::ClientConfig::builder_with_provider(provider.clone())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_root_certificates(roots.clone())
+            .with_no_client_auth(),
+    );
+    let a = User::factory().create().await?;
+    let b = User::factory().create().await?;
+    let org = create_organization::execute(
+        a.id,
+        CreateOrganization {
+            name: "mTLS bound fixture".into(),
+        },
+    )
+    .await?;
+    let bid = b.id;
+    db::query!(
+        "INSERT INTO organization_memberships(organization_id,user_id,role) VALUES(CAST({org} AS uuid),{bid},'member')"
+    )
+    .insert()
+    .await?;
+    let (da, _, ka) = enrolled(&a, &org).await?;
+    let (device_b, _, kb) = enrolled(&b, &org).await?;
+    let ta = token(&da, &ka).await?;
+    let tb = token(&device_b, &kb).await?;
+    let old = open_session::execute(&ta).await?;
+    let cert_a = cert("agent");
+    let cert_b = cert("second");
+    let fp_a = pins::fingerprint(cert_a.as_ref())?;
+    let fp_b = pins::fingerprint(cert_b.as_ref())?;
+    let signature_a = hex::encode(ka.sign(pins::proof_message(&org, &da, &fp_a).as_bytes()).as_ref());
+    let signature_b = hex::encode(kb.sign(pins::proof_message(&org, &device_b, &fp_b).as_bytes()).as_ref());
+    assert!(
+        pins::bind(b.id, &org, &da, cert_a.as_ref(), &signature_a)
+            .await
+            .is_err()
+    );
+    assert!(
+        pins::bind(a.id, &org, &da, cert_a.as_ref(), &signature_b)
+            .await
+            .is_err()
+    );
+    pins::bind(a.id, &org, &da, cert_a.as_ref(), &signature_a).await?;
+    assert!(!session_liveness::is_current(&old).await?);
+    assert!(open_session::execute(&ta).await.is_err());
+    let duplicate = hex::encode(kb.sign(pins::proof_message(&org, &device_b, &fp_a).as_bytes()).as_ref());
+    assert!(
+        pins::bind(b.id, &org, &device_b, cert_a.as_ref(), &duplicate)
+            .await
+            .is_err()
+    );
+    pins::bind(b.id, &org, &device_b, cert_b.as_ref(), &signature_b).await?;
+    let config_a = client("agent");
+    let config_b = client("second");
+    let unknown = client("unpinned");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_chain = vec![cert("server")];
+    let server_key = private("server").into();
+    let relay = laravel::task::spawn(gateway::serve_mtls(listener, roots.clone(), server_chain, server_key));
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    if let Ok(mut tls) = TlsConnector::from(no_cert)
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+    {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0; 1];
+        assert!(
+            timeout(Duration::from_secs(8), tls.read(&mut buf))
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
+    let mut ws_a = connect(addr, config_a.clone(), &ta).await;
+    let wa = welcome(&mut ws_a).await;
+    beat(&mut ws_a, &wa, 1).await;
+    let mut ws_b = connect(addr, config_b.clone(), &tb).await;
+    let wb = welcome(&mut ws_b).await;
+    beat(&mut ws_b, &wb, 1).await;
+    let mut wrong = connect(addr, config_a.clone(), &tb).await;
+    closed(&mut wrong).await;
+    let mut unpinned = connect(addr, unknown, &ta).await;
+    closed(&mut unpinned).await;
+    // Authentication failure must not replace the legitimate sessions.
+    beat(&mut ws_a, &wa, 2).await;
+    beat(&mut ws_b, &wb, 2).await;
+    let sid = &wa.session_id;
+    assert_eq!(
+        db::query!("SELECT certificate_fingerprint FROM device_sessions WHERE id=CAST({sid} AS uuid)")
+            .scalar::<String>()
+            .await?,
+        Some(fp_a.clone())
+    );
+    assert!(pins::revoke(b.id, &org, &da, &fp_a).await.is_err());
+    pins::revoke(a.id, &org, &da, &fp_a).await?;
+    closed(&mut ws_a).await;
+    beat(&mut ws_b, &wb, 3).await;
+    let mut revoked = connect(addr, config_a, &ta).await;
+    closed(&mut revoked).await;
+    assert!(open_session::execute(&ta).await.is_err());
+    assert!(
+        pins::bind(a.id, &org, &da, cert_a.as_ref(), &signature_a)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        db::query!("SELECT count(*) FROM device_sessions WHERE closed_at IS NULL")
+            .scalar::<i64>()
+            .await?,
+        Some(1)
+    );
+    relay.abort();
+    Ok(())
+}
+
+#[laravel::test]
+async fn native_profile_csr_mtls_rotation_joins_real_gateway(_app: Application) -> laravel::Result<()> {
+    use app::domains::connections::actions::certificate_pins as pins;
+    use roxi_agent::{
+        connections::{client::heartbeat_session_with_status, supervisor::State, tls::profile_tls},
+        profiles::{CsrRequest, Store},
+    };
+    use std::{fs, os::unix::fs::DirBuilderExt};
+    let dir = FixtureDir(std::env::temp_dir().join(format!("roxi-native-rotation-{}", crypto::random_hex::<12>()?)));
+    fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/scripts/issue-mtls.sh");
+    assert!(
+        Command::new("bash")
+            .arg(script)
+            .arg(&dir.0)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let run = |args: &[&str]| {
+        assert!(
+            Command::new("openssl")
+                .args(args)
+                .current_dir(&dir.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    };
+    run(&["x509", "-in", "ca.pem", "-outform", "DER", "-out", "ca.der"]);
+    run(&["x509", "-in", "server.pem", "-outform", "DER", "-out", "server.der"]);
+    run(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        "server.key",
+        "-outform",
+        "DER",
+        "-out",
+        "server.der.key",
+    ]);
+    let ca = fs::read(dir.0.join("ca.der")).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(CertificateDer::from(ca.clone())).unwrap();
+    let issuer = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/scripts/issue-profile-certificate.sh");
+    let issue = |csr: &CsrRequest, name: &str| {
+        let file = dir.0.join(format!("{name}.csr"));
+        let body = hex::decode(&csr.csr_hex).unwrap();
+        fs::write(&file, &body).unwrap();
+        let fingerprint = pins::fingerprint(&body).unwrap();
+        let command = |approved: &str| {
+            Command::new("bash")
+                .arg(&issuer)
+                .arg(dir.0.join("ca.pem"))
+                .arg(dir.0.join("ca.key"))
+                .arg(&file)
+                .arg(approved)
+                .output()
+                .unwrap()
+        };
+        let rejected = command(&"0".repeat(64));
+        assert!(!rejected.status.success());
+        assert!(rejected.stdout.is_empty());
+        let signed = command(&fingerprint);
+        assert!(signed.status.success(), "offline issuer failed");
+        signed.stdout
+    };
+    let store = Store::open(&dir.0.join("agent-state")).unwrap();
+    let local_a = store.create("https://localhost", "Native A").unwrap();
+    let local_b = store.create("https://localhost", "Native B").unwrap();
+    for p in [&local_a, &local_b] {
+        store.set_trust_anchor(p.id, &ca).unwrap();
+    }
+    let a = User::factory().create().await?;
+    let b = User::factory().create().await?;
+    let org = create_organization::execute(
+        a.id,
+        CreateOrganization {
+            name: "CSR rotation fixture".into(),
+        },
+    )
+    .await?;
+    let bid = b.id;
+    db::query!(
+        "INSERT INTO organization_memberships(organization_id,user_id,role) VALUES(CAST({org} AS uuid),{bid},'member')"
+    )
+    .insert()
+    .await?;
+    let install = store.installation_id().unwrap().to_string();
+    let mut devices = Vec::new();
+    let mut tokens = Vec::new();
+    for (user, p) in [(&a, &local_a), (&b, &local_b)] {
+        let g = begin_profile::execute(BeginProfile {
+            installation_id: install.clone(),
+            display_name: p.label.clone(),
+            public_key: p.public_key.clone(),
+        })
+        .await?;
+        approve_profile::execute(
+            user.id,
+            ApproveEnrollment {
+                organization_id: org.clone(),
+                code: g.code,
+                fingerprint: g.fingerprint,
+            },
+        )
+        .await?;
+        let proof = claim_profile::proof_message(&g.enrollment_id, &install, &g.claim_secret);
+        let remote = claim_profile::execute(ClaimEnrollment {
+            enrollment_id: g.enrollment_id,
+            claim_secret: g.claim_secret,
+            signature: store.sign(p.id, proof.as_bytes()).unwrap(),
+        })
+        .await?;
+        {
+            use std::{io::Write, os::unix::fs::OpenOptionsExt};
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(store.profile_dir(p.id).join("server-binding.json"))
+                .unwrap();
+            file.write_all(&serde_json::to_vec(&remote).unwrap()).unwrap();
+            file.sync_all().unwrap();
+        }
+        let c = create_challenge::execute(&remote.device_id).await?;
+        let proof = exchange_credential::proof_message(&c.challenge_id, &remote.device_id, &c.nonce);
+        tokens.push(
+            exchange_credential::execute(&c.challenge_id, &store.sign(p.id, proof.as_bytes()).unwrap())
+                .await?
+                .access_token,
+        );
+        devices.push(remote.device_id);
+    }
+    let da = &devices[0];
+    let dbid = &devices[1];
+    let ta = &tokens[0];
+    let tb = &tokens[1];
+    let ca_req = store.create_tls_csr(local_a.id).unwrap();
+    let cb_req = store.create_tls_csr(local_b.id).unwrap();
+    let leaf_a = issue(&ca_req, "a");
+    let leaf_b = issue(&cb_req, "b");
+    let status_a = store
+        .import_tls_certificate(local_a.id, ca_req.generation, &leaf_a)
+        .unwrap();
+    let status_b = store
+        .import_tls_certificate(local_b.id, cb_req.generation, &leaf_b)
+        .unwrap();
+    let fp_a = &status_a.fingerprint;
+    let fp_b = &status_b.fingerprint;
+    let org_uuid = Uuid::parse_str(&org).unwrap();
+    let pa = store.tls_pin_proof(local_a.id, ca_req.generation, org_uuid).unwrap();
+    let pb = store.tls_pin_proof(local_b.id, cb_req.generation, org_uuid).unwrap();
+    assert_eq!(pa.device_id.to_string(), *da);
+    assert_eq!(&pa.fingerprint, fp_a);
+    pins::bind(a.id, &org, da, &leaf_a, &pa.signature).await?;
+    pins::bind(b.id, &org, dbid, &leaf_b, &pb.signature).await?;
+    store
+        .activate_tls_certificate(local_a.id, ca_req.generation, fp_a)
+        .unwrap();
+    store
+        .activate_tls_certificate(local_b.id, cb_req.generation, fp_b)
+        .unwrap();
+    let config_a = profile_tls(&store, local_a.id).unwrap();
+    let config_b = profile_tls(&store, local_b.id).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("https://localhost:{}", addr.port());
+    let chain = vec![CertificateDer::from(fs::read(dir.0.join("server.der")).unwrap())];
+    let key = PrivatePkcs8KeyDer::from(fs::read(dir.0.join("server.der.key")).unwrap()).into();
+    let relay = laravel::task::spawn(gateway::serve_mtls(listener, roots, chain, key));
+    let (a_status, mut a_rx) = tokio::sync::watch::channel(State::Connecting);
+    let oa = origin.clone();
+    let tsa = ta.clone();
+    let old_config = config_a.clone();
+    let a_task =
+        tokio::spawn(async move { heartbeat_session_with_status(&oa, &tsa, old_config, Some(a_status)).await });
+    timeout(Duration::from_secs(8), a_rx.wait_for(|s| *s == State::Online))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut ws_b = connect(addr, config_b, tb).await;
+    let wb = welcome(&mut ws_b).await;
+    beat(&mut ws_b, &wb, 1).await;
+    let next = store.create_tls_csr(local_a.id).unwrap();
+    let leaf_next = issue(&next, "next");
+    let status_next = store
+        .import_tls_certificate(local_a.id, next.generation, &leaf_next)
+        .unwrap();
+    let fp_next = &status_next.fingerprint;
+    assert!(
+        store
+            .tls_rotation_proof(local_a.id, next.generation, org_uuid, &"0".repeat(64))
+            .is_err()
+    );
+    let proof = store
+        .tls_rotation_proof(local_a.id, next.generation, org_uuid, fp_a)
+        .unwrap()
+        .signature;
+    assert!(pins::rotate(b.id, &org, da, fp_a, &leaf_next, &proof).await.is_err());
+    let bad = store
+        .sign(local_b.id, pins::rotation_message(&org, da, fp_a, fp_next).as_bytes())
+        .unwrap();
+    assert!(pins::rotate(a.id, &org, da, fp_a, &leaf_next, &bad).await.is_err());
+    let duplicate = store
+        .sign(local_a.id, pins::rotation_message(&org, da, fp_a, fp_b).as_bytes())
+        .unwrap();
+    assert!(pins::rotate(a.id, &org, da, fp_a, &leaf_b, &duplicate).await.is_err());
+    assert_eq!(
+        db::query!("SELECT count(*) FROM device_certificate_pins WHERE fingerprint={fp_a} AND revoked_at IS NULL")
+            .scalar::<i64>()
+            .await?,
+        Some(1)
+    );
+    assert!(!a_task.is_finished());
+    assert_eq!(pins::rotate(a.id, &org, da, fp_a, &leaf_next, &proof).await?, *fp_next);
+    assert!(timeout(Duration::from_secs(8), a_task).await.unwrap().unwrap().is_err());
+    beat(&mut ws_b, &wb, 2).await;
+    let mut old = connect(addr, config_a, ta).await;
+    closed(&mut old).await;
+    assert!(pins::rotate(a.id, &org, da, fp_a, &leaf_next, &proof).await.is_err());
+    store
+        .activate_tls_certificate(local_a.id, next.generation, fp_next)
+        .unwrap();
+    let (state, mut rx) = tokio::sync::watch::channel(State::Connecting);
+    let tls = profile_tls(&store, local_a.id).unwrap();
+    let token = ta.clone();
+    let next_task = tokio::spawn(async move { heartbeat_session_with_status(&origin, &token, tls, Some(state)).await });
+    timeout(Duration::from_secs(8), rx.wait_for(|s| *s == State::Online))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        db::query!(
+            "SELECT count(*) FROM device_sessions WHERE certificate_fingerprint={fp_next} AND closed_at IS NULL"
+        )
+        .scalar::<i64>()
+        .await?,
+        Some(1)
+    );
+    beat(&mut ws_b, &wb, 3).await;
+    next_task.abort();
+    relay.abort();
+    Ok(())
+}
+
+#[laravel::test]
+async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Application) -> laravel::Result<()> {
+    use app::domains::{
+        connections::{
+            actions::{certificate_pins, issue_certificate},
+            dto::issuance::IssueRequest,
+            services::{issuer::NativeIssuer, issuer_http},
+        },
+        credentials::actions::managed_credentials,
+    };
+    use roxi_agent::{
+        connections::{credentials::CredentialClient, managed_tls::ensure_certificate, tls::profile_tls},
+        profiles::Store,
+    };
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    };
+    let dir = FixtureDir(std::env::temp_dir().join(format!("roxi-managed-issuer-{}", crypto::random_hex::<12>()?)));
+    fs::DirBuilder::new().mode(0o700).create(&dir.0).unwrap();
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/scripts/issue-mtls.sh");
+    assert!(
+        Command::new("bash")
+            .arg(script)
+            .arg(&dir.0)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let run = |args: &[&str]| {
+        assert!(
+            Command::new("openssl")
+                .args(args)
+                .current_dir(&dir.0)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        )
+    };
+    for name in ["ca", "server"] {
+        run(&[
+            "x509",
+            "-in",
+            &format!("{name}.pem"),
+            "-outform",
+            "DER",
+            "-out",
+            &format!("{name}.der"),
+        ]);
+        run(&[
+            "pkcs8",
+            "-topk8",
+            "-nocrypt",
+            "-in",
+            &format!("{name}.key"),
+            "-outform",
+            "DER",
+            "-out",
+            &format!("{name}.der.key"),
+        ]);
+    }
+    let ca = fs::read(dir.0.join("ca.der")).unwrap();
+    let server_key = || PrivatePkcs8KeyDer::from(fs::read(dir.0.join("server.der.key")).unwrap()).into();
+    let server_chain = || vec![CertificateDer::from(fs::read(dir.0.join("server.der")).unwrap())];
+    run(&[
+        "ecparam",
+        "-name",
+        "prime256v1",
+        "-genkey",
+        "-noout",
+        "-out",
+        "issuer.key",
+    ]);
+    run(&[
+        "req",
+        "-new",
+        "-key",
+        "issuer.key",
+        "-subj",
+        "/CN=Roxi online issuer fixture",
+        "-out",
+        "issuer.csr",
+    ]);
+    fs::write(
+        dir.0.join("issuer.cnf"),
+        "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n",
+    )
+    .unwrap();
+    run(&[
+        "x509",
+        "-req",
+        "-in",
+        "issuer.csr",
+        "-CA",
+        "ca.pem",
+        "-CAkey",
+        "ca.key",
+        "-CAcreateserial",
+        "-days",
+        "30",
+        "-extfile",
+        "issuer.cnf",
+        "-out",
+        "issuer.pem",
+    ]);
+    let online = dir.0.join("online");
+    fs::DirBuilder::new().mode(0o700).create(&online).unwrap();
+    fs::write(online.join("root.der"), &ca).unwrap();
+    run(&[
+        "x509",
+        "-in",
+        "issuer.pem",
+        "-outform",
+        "DER",
+        "-out",
+        "online/issuer.der",
+    ]);
+    run(&[
+        "pkcs8",
+        "-topk8",
+        "-nocrypt",
+        "-in",
+        "issuer.key",
+        "-outform",
+        "DER",
+        "-out",
+        "online/issuer.pkcs8",
+    ]);
+    use std::os::unix::fs::PermissionsExt;
+    for name in ["root.der", "issuer.der"] {
+        fs::set_permissions(online.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    fs::set_permissions(online.join("issuer.pkcs8"), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(NativeIssuer::from_private_directory(&online).is_err());
+    fs::set_permissions(online.join("issuer.pkcs8"), fs::Permissions::from_mode(0o600)).unwrap();
+    // Online service loads no root key. Dispose of fixture root private key before serving.
+    fs::remove_file(dir.0.join("ca.key")).unwrap();
+    fs::remove_file(dir.0.join("ca.der.key")).unwrap();
+    let signer = Arc::new(NativeIssuer::from_private_directory(&online)?.with_test_validity(3600)?);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let issuer_origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
+    let wss = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = wss.local_addr().unwrap();
+    let gateway_origin = format!("https://localhost:{}", addr.port());
+    let http = laravel::task::spawn(issuer_http::serve(
+        listener,
+        signer.clone(),
+        server_chain(),
+        server_key(),
+    ));
+    let relay = laravel::task::spawn(gateway::serve_mtls(wss, signer.roots(), server_chain(), server_key()));
+    let store = Store::open(&dir.0.join("state")).unwrap();
+    let a = User::factory().create().await?;
+    let b = User::factory().create().await?;
+    let org = create_organization::execute(
+        a.id,
+        CreateOrganization {
+            name: "Managed issuance fixture".into(),
+        },
+    )
+    .await?;
+    let bid = b.id;
+    db::query!(
+        "INSERT INTO organization_memberships(organization_id,user_id,role) VALUES(CAST({org} AS uuid),{bid},'member')"
+    )
+    .insert()
+    .await?;
+    let org_uuid = Uuid::parse_str(&org).unwrap();
+    let install = store.installation_id().unwrap().to_string();
+    let mut ids = Vec::new();
+    let mut remote_ids = Vec::new();
+    for (user, label) in [(&a, "A"), (&b, "B")] {
+        let p = store.create(&gateway_origin, label).unwrap();
+        store.set_trust_anchor(p.id, &ca).unwrap();
+        let g = begin_profile::execute(BeginProfile {
+            installation_id: install.clone(),
+            display_name: label.into(),
+            public_key: p.public_key.clone(),
+        })
+        .await?;
+        approve_profile::execute(
+            user.id,
+            ApproveEnrollment {
+                organization_id: org.clone(),
+                code: g.code,
+                fingerprint: g.fingerprint,
+            },
+        )
+        .await?;
+        let proof = claim_profile::proof_message(&g.enrollment_id, &install, &g.claim_secret);
+        let remote = claim_profile::execute(ClaimEnrollment {
+            enrollment_id: g.enrollment_id,
+            claim_secret: g.claim_secret,
+            signature: store.sign(p.id, proof.as_bytes()).unwrap(),
+        })
+        .await?;
+        let mut f = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(store.profile_dir(p.id).join("server-binding.json"))
+            .unwrap();
+        f.write_all(&serde_json::to_vec(&remote).unwrap()).unwrap();
+        f.sync_all().unwrap();
+        store.configure_managed_tls(p.id, org_uuid, &issuer_origin).unwrap();
+        let req = store.prepare_managed(p.id).unwrap();
+        assert_eq!(store.prepare_managed(p.id).unwrap().request_id, req.request_id);
+        let input: IssueRequest = serde_json::from_value(serde_json::to_value(&req).unwrap()).unwrap();
+        assert!(ensure_certificate(&store, p.id).await.is_err());
+        let other = if user.id == a.id { b.id } else { a.id };
+        assert!(issue_certificate::approve(other, &input).await.is_err());
+        let approval_path = format!("/organizations/{org}/certificates/approve");
+        let body = serde_json::to_string(&input).unwrap();
+        app.post(&approval_path)
+            .acting_as(user)
+            .form([("request_json", body.as_str())])
+            .await
+            .assert_redirect_to(format!("/organizations/{org}/monitoring"));
+
+        // Simulate lost response: first issue without local activation, then retry same request.
+        let tls = profile_tls(&store, p.id).unwrap();
+        let client = CredentialClient::new(&issuer_origin, (*tls).clone()).unwrap();
+        let first = client.issue_managed(&store, p.id, &req).await.unwrap();
+        assert_eq!(first.chain_hex.len(), 1);
+        assert!(store.tls_expiry(p.id).unwrap().is_none());
+        assert!(ensure_certificate(&store, p.id).await.unwrap());
+        assert_eq!(store.tls_status(p.id).unwrap().unwrap().fingerprint, first.fingerprint);
+        assert!(store.pending_managed(p.id).unwrap().is_none());
+        assert!(store.tls_expiry(p.id).unwrap().unwrap().renewal_due);
+        assert!(create_challenge::execute(&remote.device_id).await.is_err());
+        ids.push(p.id);
+        remote_ids.push(remote.device_id);
+    }
+    let aid = ids[0];
+    let bid = ids[1];
+    let da = &remote_ids[0];
+    let device_b = &remote_ids[1];
+    let tls_a = profile_tls(&store, aid).unwrap();
+    let tls_b = profile_tls(&store, bid).unwrap();
+    let client_a = CredentialClient::new(&issuer_origin, (*tls_a).clone()).unwrap();
+    let client_b = CredentialClient::new(&issuer_origin, (*tls_b).clone()).unwrap();
+    let access_a = client_a.refresh_managed(&store, aid).await.unwrap();
+    let access_b = client_b.refresh_managed(&store, bid).await.unwrap();
+    assert!(client_b.refresh_managed(&store, aid).await.is_err());
+    let mut ws_a = connect(addr, tls_a.clone(), access_a.token.as_str()).await;
+    let wa = welcome(&mut ws_a).await;
+    beat(&mut ws_a, &wa, 1).await;
+    let mut ws_b = connect(addr, tls_b.clone(), access_b.token.as_str()).await;
+    let wb = welcome(&mut ws_b).await;
+    beat(&mut ws_b, &wb, 1).await;
+    let mut wrong = connect(addr, tls_a.clone(), access_b.token.as_str()).await;
+    closed(&mut wrong).await;
+    beat(&mut ws_a, &wa, 2).await;
+    beat(&mut ws_b, &wb, 2).await;
+    // Auto renewal due: real mTLS + signed fresh CSR; no human approval for this renewal.
+    let old = store.tls_status(aid).unwrap().unwrap().fingerprint;
+    let old_b = store.tls_status(bid).unwrap().unwrap().fingerprint;
+    assert!(ensure_certificate(&store, aid).await.unwrap());
+    let new = store.tls_status(aid).unwrap().unwrap().fingerprint;
+    assert_ne!(old, new);
+    assert_eq!(store.tls_status(bid).unwrap().unwrap().fingerprint, old_b);
+    closed(&mut ws_a).await;
+    beat(&mut ws_b, &wb, 3).await;
+    assert!(client_a.refresh_managed(&store, aid).await.is_err());
+    let tls_new = profile_tls(&store, aid).unwrap();
+    let fresh = CredentialClient::new(&issuer_origin, (*tls_new).clone())
+        .unwrap()
+        .refresh_managed(&store, aid)
+        .await
+        .unwrap();
+    let mut ws_new = connect(addr, tls_new.clone(), fresh.token.as_str()).await;
+    let w = welcome(&mut ws_new).await;
+    beat(&mut ws_new, &w, 1).await;
+    assert_eq!(
+        db::query!("SELECT count(*) FROM device_certificate_issuances WHERE device_id=CAST({da} AS uuid)")
+            .scalar::<i64>()
+            .await?,
+        Some(2)
+    );
+    assert_eq!(
+        db::query!("SELECT count(*) FROM device_certificate_issuances WHERE device_id=CAST({device_b} AS uuid)")
+            .scalar::<i64>()
+            .await?,
+        Some(1)
+    );
+    assert_eq!(
+        db::query!("SELECT issuance_reason FROM device_certificate_issuances WHERE fingerprint={new}")
+            .scalar::<String>()
+            .await?,
+        Some("renewal".into())
+    );
+    // Expiration fence even before socket closes. Recovery requires exact owner approval.
+    db::query!("UPDATE device_certificate_pins SET not_after=extract(epoch from clock_timestamp())::bigint-1 WHERE fingerprint={new}").update().await?;
+    closed(&mut ws_new).await;
+    beat(&mut ws_b, &wb, 4).await;
+    let rows = app::domains::monitoring::actions::overview::execute(a.id, &org).await?;
+    assert!(
+        rows.iter()
+            .any(|r| r.device_id == *da && r.certificate_state == "expired" && !r.online)
+    );
+    assert!(
+        rows.iter()
+            .any(|r| r.device_id == *device_b && r.certificate_state == "renewal_due" && r.online)
+    );
+    let request = store.prepare_managed(aid).unwrap();
+    let input: IssueRequest = serde_json::from_value(serde_json::to_value(&request).unwrap()).unwrap();
+    assert!(ensure_certificate(&store, aid).await.is_err());
+    issue_certificate::approve(a.id, &input).await?;
+    assert!(ensure_certificate(&store, aid).await.unwrap());
+    assert_eq!(
+        db::query!("SELECT count(*) FROM device_certificate_issuances WHERE device_id=CAST({da} AS uuid)")
+            .scalar::<i64>()
+            .await?,
+        Some(3)
+    );
+    // The mTLS profile has a bounded failed-proof budget. Invalid signatures are
+    // persisted (rather than rolled back) and the fifth attempt consumes the challenge.
+    let recovered_tls = profile_tls(&store, aid).unwrap();
+    let recovered_client = CredentialClient::new(&issuer_origin, (*recovered_tls).clone()).unwrap();
+    let recovered_access = recovered_client.refresh_managed(&store, aid).await.unwrap();
+    let mut recovered_socket = connect(addr, recovered_tls.clone(), recovered_access.token.as_str()).await;
+    let recovered_welcome = welcome(&mut recovered_socket).await;
+    beat(&mut recovered_socket, &recovered_welcome, 1).await;
+    let active_fp = store.tls_status(aid).unwrap().unwrap().fingerprint;
+    let bad_challenge = managed_credentials::challenge(da, &active_fp).await?;
+    let invalid_signature = "00".repeat(64);
+    for _ in 0..5 {
+        assert!(
+            managed_credentials::exchange(&bad_challenge.challenge_id, &invalid_signature, &active_fp)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(
+        db::query!("SELECT attempts FROM device_auth_challenges WHERE id=CAST({bad_challenge.challenge_id} AS uuid)")
+            .scalar::<i16>()
+            .await?,
+        Some(5)
+    );
+    assert_eq!(db::query!("SELECT consumed_at IS NOT NULL FROM device_auth_challenges WHERE id=CAST({bad_challenge.challenge_id} AS uuid)").scalar::<bool>().await?,Some(true));
+
+    // Revocation consumes every outstanding approval/challenge and credential and
+    // leaves a durable actor-attributed audit record in the same transaction.
+    let pending = store.prepare_managed(aid).unwrap();
+    let pending_input: IssueRequest = serde_json::from_value(serde_json::to_value(&pending).unwrap()).unwrap();
+    issue_certificate::approve(a.id, &pending_input).await?;
+    let outstanding = managed_credentials::challenge(da, &active_fp).await?;
+    certificate_pins::revoke(a.id, &org, da, &active_fp).await?;
+    assert_eq!(db::query!("SELECT consumed_at IS NOT NULL FROM device_certificate_approvals WHERE request_id=CAST({pending.request_id} AS uuid)").scalar::<bool>().await?,Some(true));
+    assert_eq!(db::query!("SELECT consumed_at IS NOT NULL FROM device_auth_challenges WHERE id=CAST({outstanding.challenge_id} AS uuid)").scalar::<bool>().await?,Some(true));
+    assert_eq!(db::query!("SELECT revoked_at IS NOT NULL FROM device_credentials WHERE device_id=CAST({da} AS uuid) ORDER BY created_at DESC LIMIT 1").scalar::<bool>().await?,Some(true));
+    assert_eq!(
+        db::query!(
+            "SELECT count(*) FROM device_certificate_revocations WHERE fingerprint={active_fp} AND revoked_by={a.id}"
+        )
+        .scalar::<i64>()
+        .await?,
+        Some(1)
+    );
+    closed(&mut recovered_socket).await;
+
+    let path = "/api/agent/v1/auth/identity";
+    app.get(path)
+        .header("authorization", format!("Bearer {}", access_b.token.as_str()))
+        .await
+        .assert_status(401);
+    // Actual wall-clock expiration, not a SQL-only timestamp adjustment.
+    let short = Arc::new(NativeIssuer::from_private_directory(&online)?.with_test_validity(5)?);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let short_origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
+    let short_http = laravel::task::spawn(issuer_http::serve(listener, short, server_chain(), server_key()));
+    let c = User::factory().create().await?;
+    let cid = c.id;
+    db::query!(
+        "INSERT INTO organization_memberships(organization_id,user_id,role) VALUES(CAST({org} AS uuid),{cid},'member')"
+    )
+    .insert()
+    .await?;
+    let p = store.create(&gateway_origin, "Expiry fixture").unwrap();
+    store.set_trust_anchor(p.id, &ca).unwrap();
+    let g = begin_profile::execute(BeginProfile {
+        installation_id: install.clone(),
+        display_name: p.label.clone(),
+        public_key: p.public_key.clone(),
+    })
+    .await?;
+    approve_profile::execute(
+        c.id,
+        ApproveEnrollment {
+            organization_id: org.clone(),
+            code: g.code,
+            fingerprint: g.fingerprint,
+        },
+    )
+    .await?;
+    let proof = claim_profile::proof_message(&g.enrollment_id, &install, &g.claim_secret);
+    let remote = claim_profile::execute(ClaimEnrollment {
+        enrollment_id: g.enrollment_id,
+        claim_secret: g.claim_secret,
+        signature: store.sign(p.id, proof.as_bytes()).unwrap(),
+    })
+    .await?;
+    let mut f = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(store.profile_dir(p.id).join("server-binding.json"))
+        .unwrap();
+    f.write_all(&serde_json::to_vec(&remote).unwrap()).unwrap();
+    f.sync_all().unwrap();
+    store.configure_managed_tls(p.id, org_uuid, &short_origin).unwrap();
+    let pending = store.prepare_managed(p.id).unwrap();
+    let req: IssueRequest = serde_json::from_value(serde_json::to_value(&pending).unwrap()).unwrap();
+    issue_certificate::approve(c.id, &req).await?;
+    assert!(ensure_certificate(&store, p.id).await.unwrap());
+    let before = store.tls_expiry(p.id).unwrap().unwrap();
+    assert!(!before.expired);
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    assert!(store.tls_expiry(p.id).unwrap().unwrap().expired);
+    assert!(profile_tls(&store, p.id).is_err());
+    assert!(ensure_certificate(&store, p.id).await.is_err());
+    let pending = store.prepare_managed_recovery(p.id, Some(before.fingerprint)).unwrap();
+    let req: IssueRequest = serde_json::from_value(serde_json::to_value(&pending).unwrap()).unwrap();
+    assert!(ensure_certificate(&store, p.id).await.is_err());
+    issue_certificate::approve(c.id, &req).await?;
+    assert!(ensure_certificate(&store, p.id).await.unwrap());
+    assert!(!store.tls_expiry(p.id).unwrap().unwrap().expired);
+    let tls = profile_tls(&store, p.id).unwrap();
+    let token = CredentialClient::new(&short_origin, (*tls).clone())
+        .unwrap()
+        .refresh_managed(&store, p.id)
+        .await
+        .unwrap();
+    let mut recovered = connect(addr, tls, token.token.as_str()).await;
+    let welcome = welcome(&mut recovered).await;
+    beat(&mut recovered, &welcome, 1).await;
+    beat(&mut ws_b, &wb, 5).await;
+    // Ten successful challenge exchanges per device/minute are allowed; the
+    // eleventh is rate-limited even though prior challenges were consumed.
+    for _ in 0..9 {
+        client_b.refresh_managed(&store, bid).await?;
+    }
+    assert!(client_b.refresh_managed(&store, bid).await.is_err());
+    short_http.abort();
+    http.abort();
+    relay.abort();
+    Ok(())
+}

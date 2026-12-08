@@ -27,7 +27,7 @@ pub struct Store {
     root: PathBuf,
     _lock: File,
 }
-fn check_dir(path: &Path) -> Result<()> {
+pub(super) fn check_dir(path: &Path) -> Result<()> {
     let m = fs::symlink_metadata(path)?;
     if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
         return Err(Error::Invalid);
@@ -41,7 +41,7 @@ fn check_file(f: &File) -> Result<()> {
     }
     Ok(())
 }
-fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
+pub(super) fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -54,7 +54,7 @@ fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
     }
     Ok(bytes)
 }
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = OpenOptions::new()
         .write(true)
         .create_new(true)
