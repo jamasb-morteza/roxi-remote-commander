@@ -5,8 +5,8 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=roxi-web
-Group=roxi-web
+User=roxi_commander_web
+Group=roxi_commander_web
 WorkingDirectory=/usr/local/lib/roxi-web/current
 EnvironmentFile=/etc/roxi-web/production.env
 ExecStart=/usr/local/lib/roxi-web/current/roxi-remote-commander schedule:work

@@ -1,6 +1,6 @@
 # ALPHA-01 — Production Web Deployment (joolio-dev)
 
-The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolated managed transport (18741/18742) remain independent. This deployment uses the existing production database on PostgreSQL 5432, with a new restricted application role and a distinct APP_KEY, not the transport private key or development configuration. Production web/queue/scheduler use native Rust and a dedicated non-login OS identity, immutable versioned releases and private writable storage. Public self-registration is disabled in production; an operator provisions unverified accounts. Organization owners are not global superusers. Remote command execution and public MCP remain disabled.
+The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolated managed transport (18741/18742) remain independent. This deployment uses the existing production database on PostgreSQL 5432, with a new restricted application role (`roxi_commander_web`) and a distinct APP_KEY, not the transport private key or development configuration. Production web/queue/scheduler use native Rust and a dedicated non-login OS identity (`roxi_commander_web`), immutable versioned releases and private writable storage. Public self-registration is disabled in production; an operator provisions unverified accounts. Organization owners are not global superusers. Remote command execution and public MCP remain disabled.
 
 ## Prepare (administrator, root shell only)
 
@@ -11,7 +11,7 @@ The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolat
    ```bash
    deploy/scripts/install-alpha-web.sh prepare
    ```
-   Edit /etc/roxi-web/production.env (root:root 0600). Generate an independent 32-byte key (`openssl rand -base64 32`, prefix base64:). URL-encode the new roxi_web password. Configure a real verified Resend sender and API key; do not paste secrets into chats or commit them. The template requires secure encrypted database sessions, exact HTTPS origin and proxy address, database queue/cache, and disabled managed transport/MCP exposure.
+   Edit /etc/roxi-web/production.env (root:root 0600). Generate an independent 32-byte key (`openssl rand -base64 32`, prefix base64:). URL-encode the new roxi_commander_web password. Configure a real verified Resend sender and API key; do not paste secrets into chats or commit them. The template requires secure encrypted database sessions, exact HTTPS origin and proxy address, database queue/cache, and disabled managed transport/MCP exposure.
 5. Stage and activate (root, use the actual reviewed release identifier):
    ```bash
    deploy/scripts/install-alpha-web.sh stage alpha01-REVIEWED-COMMIT storage/local/alpha-web-build
@@ -19,6 +19,19 @@ The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolat
    ```
    The installer checks hashes, migration status, exact production settings and role/DB target, installs a dedicated nftables table restricting TCP 18743 to loopback and the reviewed proxy, starts only the three new units, and checks local health. Previous release is restored on failed health where available. It does not modify the host's existing nftables tables or existing services. Verify the firewall is still present after any host-wide firewall reload; do not expose the backend until a negative probe from a different machine succeeds. If the Caddy container uses a different source IP, stop and review the peer IP and update all three boundaries (nftables, systemd IP policy, app trust) together; never permit the entire LAN.
 6. In existing CaddyUI, create a managed HTTPS domain for commander.roxivia.ir pointing to http://192.168.50.73:18743. Use the reviewed Caddy fragment in deploy/caddy/alpha-web.caddy.example as guidance, preserve other domains, and confirm actual proxy source IP. Caddy must replace client-supplied forwarded host/proto; its normal reverse_proxy behavior constructs X-Forwarded-For from the trusted connection. Do not configure issuer/agent listeners as HTTP proxy upstreams (ALPHA-03). Confirm public DNS and trusted certificate, HTTP-to-HTTPS redirect, and no direct backend access from another LAN client.
+
+## Rename a previously prepared (inactive) Alpha runtime account
+
+For a fresh deployment the installer creates `roxi_commander_web` directly. If the earlier prepare step already created `roxi-web`, verify that all three Alpha units are inactive, that no process uses the old account and that the old account and group belong to this deployment only (home /var/lib/roxi-web, nologin shell). In an authorized root shell, and only if the new names do not exist, rename rather than delete the old identity to preserve UID/GID and existing storage ownership:
+
+```bash
+usermod -l roxi_commander_web roxi-web
+groupmod -n roxi_commander_web roxi-web
+sed -i 's|^DATABASE_URL=postgres://roxi_web:|DATABASE_URL=postgres://roxi_commander_web:|' /etc/roxi-web/production.env
+deploy/scripts/install-alpha-web.sh prepare
+```
+
+The existing paths under /etc/roxi-web, /var/lib/roxi-web and /usr/local/lib/roxi-web stay unchanged. If a legacy PostgreSQL role already exists, have the DBA review its ownership/grants and active sessions separately; do not automatically drop or rename it. Use the new role script for this deployment and update the password in the protected environment.
 
 ## Bootstrap and acceptance
 

@@ -14,16 +14,19 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 mode=$1
 shift
 prepare() {
-    if ! id roxi-web >/dev/null 2>&1; then
-        useradd --system --user-group --home-dir "$STATE" --no-create-home --shell /usr/sbin/nologin roxi-web
+    if id roxi-web >/dev/null 2>&1 && ! id roxi_commander_web >/dev/null 2>&1 && [[ -d "$STATE" && "$(stat -c '%U' "$STATE")" == roxi-web ]]; then
+        fail "Legacy preparation detected. Follow the documented account rename before prepare."
     fi
-    [[ "$(id -gn roxi-web)" == roxi-web && "$(getent passwd roxi-web | cut -d: -f6,7)" == "$STATE:/usr/sbin/nologin" ]] || fail "Unexpected runtime identity."
+    if ! id roxi_commander_web >/dev/null 2>&1; then
+        useradd --system --user-group --home-dir "$STATE" --no-create-home --shell /usr/sbin/nologin roxi_commander_web
+    fi
+    [[ "$(id -gn roxi_commander_web)" == roxi_commander_web && "$(getent passwd roxi_commander_web | cut -d: -f6,7)" == "$STATE:/usr/sbin/nologin" ]] || fail "Unexpected runtime identity."
     for path in "$BASE" "$BASE/releases" "$CONFIG" "$STATE" "$STATE/storage"; do
         [[ ! -L "$path" ]] || fail "Unsafe symlink: $path"
     done
     install -d -o root -g root -m 0755 "$BASE" "$BASE/releases"
     install -d -o root -g root -m 0700 "$CONFIG"
-    install -d -o roxi-web -g roxi-web -m 0700 "$STATE" "$STATE/storage"
+    install -d -o roxi_commander_web -g roxi_commander_web -m 0700 "$STATE" "$STATE/storage"
     if [[ ! -e "$ENV_FILE" ]]; then
         install -o root -g root -m 0600 "$ROOT/deploy/systemd/alpha-web.env.example" "$ENV_FILE"
     fi
@@ -47,13 +50,13 @@ assert_env() {
     key="$(sed -n 's/^APP_KEY=base64://p' "$ENV_FILE")"
     [[ "$key" =~ ^[A-Za-z0-9+/=]+$ && "$(printf '%s' "$key" | base64 -d | wc -c)" == 32 ]] || fail "Invalid APP_KEY."
     url="$(sed -n 's/^DATABASE_URL=//p' "$ENV_FILE")"
-    [[ "$url" =~ ^postgres://roxi_web:[A-Za-z0-9%._~-]+@127\.0\.0\.1:5432/roxi_remote_commander$ ]] || fail "Use the dedicated production PostgreSQL role and database (verify the DB name first)."
+    [[ "$url" =~ ^postgres://roxi_commander_web:[A-Za-z0-9%._~-]+@127\.0\.0\.1:5432/roxi_remote_commander$ ]] || fail "Use the dedicated production PostgreSQL role and database (verify the DB name first)."
     grep -Eq '^RESEND_API_KEY=re_[A-Za-z0-9_-]+$' "$ENV_FILE" || fail "Configure a real Resend key."
     grep -Eq '^MAIL_FROM_ADDRESS=[^[:space:]@]+@[^[:space:]@]+$' "$ENV_FILE" || fail "Configure verified sender."
 }
 run_console() {
     local path=$1; shift
-    systemd-run --quiet --wait --pipe --collect --property=User=roxi-web --property=Group=roxi-web --property=WorkingDirectory="$path" --property=EnvironmentFile="$ENV_FILE" --property=UMask=0077 "$path/roxi-remote-commander" "$@"
+    systemd-run --quiet --wait --pipe --collect --property=User=roxi_commander_web --property=Group=roxi_commander_web --property=WorkingDirectory="$path" --property=EnvironmentFile="$ENV_FILE" --property=UMask=0077 "$path/roxi-remote-commander" "$@"
 }
 health() {
     local tries=0
@@ -138,7 +141,7 @@ case "$mode" in
         case "$1" in
             roxi:user:create)
                 [[ $# -eq 1 && -t 0 && -t 1 ]] || fail "Interactive terminal required."
-                exec systemd-run --quiet --wait --pty --collect --property=User=roxi-web --property=Group=roxi-web --property=WorkingDirectory="$BASE/current" --property=EnvironmentFile="$ENV_FILE" --property=UMask=0077 "$BASE/current/roxi-remote-commander" "$@"
+                exec systemd-run --quiet --wait --pty --collect --property=User=roxi_commander_web --property=Group=roxi_commander_web --property=WorkingDirectory="$BASE/current" --property=EnvironmentFile="$ENV_FILE" --property=UMask=0077 "$BASE/current/roxi-remote-commander" "$@"
                 ;;
             migrate:status|roxi:queue-probe|queue:failed|schedule:list) run_console "$BASE/current" "$@" ;;
             *) fail "Command is not in the operator allowlist." ;;
