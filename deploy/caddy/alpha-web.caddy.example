@@ -1,0 +1,10 @@
+# Install through the existing CaddyUI managed domain, not an independent Caddy.
+# The ingress host must egress as 192.168.50.47.
+commander.roxivia.ir {
+    reverse_proxy 192.168.50.73:18743 {
+        header_up Host commander.roxivia.ir
+        header_up X-Forwarded-Host commander.roxivia.ir
+        header_up X-Forwarded-Proto https
+    }
+}
+# Do not add the issuer or agent TLS listeners here (ALPHA-03 requires passthrough).

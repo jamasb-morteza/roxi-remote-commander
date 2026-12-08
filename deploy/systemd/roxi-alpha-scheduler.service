@@ -1,0 +1,33 @@
+[Unit]
+Description=Roxi Remote Commander — Production native maintenance scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=roxi-web
+Group=roxi-web
+WorkingDirectory=/usr/local/lib/roxi-web/current
+EnvironmentFile=/etc/roxi-web/production.env
+ExecStart=/usr/local/lib/roxi-web/current/roxi-remote-commander schedule:work
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StateDirectory=roxi-web
+StateDirectoryMode=0700
+ReadWritePaths=/var/lib/roxi-web
+
+[Install]
+WantedBy=multi-user.target

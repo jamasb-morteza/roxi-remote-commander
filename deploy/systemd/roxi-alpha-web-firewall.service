@@ -1,0 +1,12 @@
+[Unit]
+Description=Roxi Alpha web port restriction (dedicated nftables table)
+Before=roxi-alpha-web.service
+After=nftables.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/roxi-web/alpha-web.nft
+
+[Install]
+WantedBy=multi-user.target

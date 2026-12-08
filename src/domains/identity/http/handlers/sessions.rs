@@ -13,10 +13,14 @@ use laravel::{
 
 #[laravel::auth::page(login)]
 pub async fn show_login() -> Page {
-    inertia::render("auth/Login", props! {})
+    inertia::render(
+        "auth/Login",
+        props! { registrationOpen => crate::config::alpha_web::registration_open() },
+    )
 }
-pub async fn show_register() -> Page {
-    inertia::render("auth/Register", props! {})
+pub async fn show_register() -> laravel::Result<Page> {
+    laravel::abort_unless(crate::config::alpha_web::registration_open(), 404)?;
+    Ok(inertia::render("auth/Register", props! {}))
 }
 
 pub async fn login(auth: Auth<User>, Valid(input): Valid<Login>) -> laravel::Result<Redirect> {
@@ -28,6 +32,7 @@ pub async fn login(auth: Auth<User>, Valid(input): Valid<Login>) -> laravel::Res
 }
 
 pub async fn register(auth: Auth<User>, Valid(input): Valid<Registration>) -> laravel::Result<Redirect> {
+    laravel::abort_unless(crate::config::alpha_web::registration_open(), 404)?;
     let user = register_user::execute(input).await?;
     auth.login(&user).await?;
     Ok(Redirect::to("/dashboard"))

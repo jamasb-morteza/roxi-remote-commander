@@ -2,6 +2,74 @@
 
 Primary P0 product gate: concurrent independent developers/AI clients/projects on one shared host with resource governance and scoped observability. See ADR-0004 and ADR-0005.
 
+## Internal Alpha — v0.1.0-alpha.1 (P0 release train)
+
+Goal: an invitation-only Linux-first company pilot for real developer/AI-client workflows on explicitly authorized non-critical workspaces. This release train takes priority over nonessential feature expansion. The original RC roadmap below remains authoritative for implementation detail and historical evidence; ALPHA identifiers are release gates, not replacements or duplicate implementations. No milestone is complete without recorded acceptance evidence.
+
+Baseline (2026-12-08, commit `a0c33bb`): production database and 16 migrations provisioned on joolio-dev (192.168.50.73); private PKI and isolated Managed Transport active on loopback 18741/18742; local TLS 1.3 hostname validation and rejection of missing client certificates passed. Production web panel, external ingress, end-to-end enrollment, operational remote MCP tools and sustained acceptance remain open. Development web remains on 18740. Do not enable remote execution merely to unblock a release gate.
+
+### Phase 1 — Deploy and connect
+
+- [ ] ALPHA-01 (P0): Production Web Deployment (RC-03/04A/11).
+  - [ ] Separate production web, queue and scheduler services, configuration, secrets, runtime identity and writable state; preserve development services and database isolation.
+  - [ ] Build release backend and frontend assets; verify health, migration status, invite-only registration, administrator bootstrap, login and real email verification.
+  - [ ] Configure public HTTPS for `commander.roxivia.ir` through existing CaddyUI; verify session/CSRF, trusted proxy boundaries and restart/rollback.
+  - [x] Implementation/preflight: dedicated service units and runtime identity, restricted PostgreSQL role template, root-only versioned deployment and rollback scripts, production registration gate and CLI account provisioning, exact proxy/host policy, isolated frontend build and deployment runbook. Targeted Rust regression: 10 passed (4 unit, 6 identity/organization); TypeScript and frontend build passed, all 28 manifest-referenced files present.
+  - [ ] Operator activation and live acceptance remain blocked: Remote Desktop Commander rejects administrative elevation; production PostgreSQL web role, protected Resend credentials, root-managed services/firewall, public CaddyUI route, real email/HTTPS/CSRF/restart/rollback not verified. Production URL returned 404 on 2026-12-08; existing development and managed transport services remained active. See docs/deployment/alpha-web-production.md.
+- [ ] ALPHA-02 (P0): Zero-Touch Agent Enrollment (RC-04B/C/E, RC-06A.3).
+  - [ ] Extend existing profile enrollment with short-lived single-use token, direct browser authorization link, verified account/organization selection and explicit confirmation; separate browser code from secret claim proof.
+  - [ ] `roxi-agent connect`: native key/CSR creation, trusted server bootstrap, bounded polling, signed possession proof, automatic certificate issuance and secure profile storage; no manual CSR or certificate operations for users.
+  - [ ] Headless enrollment, independent multi-account/profile selection, background user service setup and clear cancel/expiry/retry behavior.
+  - [ ] Test expired/replayed codes, wrong account, cross-tenant claim, invalid signature, untrusted TLS, concurrent claims and partial enrollment recovery; test actual CLI/browser/issuer/gateway path.
+- [ ] ALPHA-03 (P0): Edge and External Connectivity (RC-04C.2e.2, RC-05.2).
+  - [ ] Review L4/SNI passthrough for `issuer.commander.roxivia.ir` and `agent.commander.roxivia.ir`; preserve end-to-end mTLS, existing Edge services and loopback-only backends. No ordinary TLS-terminating reverse proxy for the current native gateway.
+  - [ ] Verify real external agent connection, certificate renewal/revocation, independent reconnect and server/agent restart; record a sustained multi-profile soak.
+
+### Phase 2 — Useful remote operations (security prerequisites apply)
+
+- [ ] ALPHA-04 (P0): Remote Terminal and Process Management (RC-07/07A/09).
+  - [ ] Scoped start/read-output/interact/kill/list process tools, bounded streaming output, cancellation, timeouts, durable receipts and explicit approval for sensitive operations.
+  - [ ] Enable only after the relevant ALPHA-06/08 isolation and admission controls and ALPHA-10 negative tests pass; deny privileged/destructive operations by default.
+- [ ] ALPHA-05 (P0): Remote Filesystem Management (RC-08/09).
+  - [ ] Authorized read/write/edit/list/create-directory/move and bounded cancellable search; revision-guarded atomic writes, pinned workspace confinement and conflict handling.
+  - [ ] Test traversal, symlink/race escapes, cross-workspace access, concurrent edits, cancellation and audit; defer unrestricted deletion and bulk transfer until separately approved and tested.
+- [ ] ALPHA-06 (P0): Multi-Agent and Multi-Project Execution (RC-04D/E, RC-05A, RC-06A/B, RC-07B).
+  - [ ] Independent account/profile/project routing and concurrent bounded workers; fair admission, workspace leases, scoped journals, restart reconciliation and isolation between siblings.
+  - [ ] Demonstrate real simultaneous workloads from independent accounts/projects, not only diagnostic fixtures.
+- [ ] ALPHA-07 (P0): Real MCP Integration (RC-02B.2, RC-10A).
+  - [ ] Native MCP with real OAuth/identity provider and external eligible client (ChatGPT where supported); explicit device/project selection and per-tool scopes.
+  - [ ] Verify concurrent independent clients, revocation and cross-tenant denial; publish only tools whose operation and security gates have passed.
+  - [ ] Initial 16-tool target: list_devices, get_system_info, start_process, read_process_output, interact_with_process, kill_process, list_processes, read_file, write_file, edit_file, list_directory, create_directory, move_file, start_search, get_search_results, stop_search. Names are target contracts, not a claim of implemented compatibility.
+- [ ] ALPHA-08 (P0): Resource Limits and Worker Isolation (RC-06B/C/D, RC-07B).
+  - [ ] Native Rust workers, per-worker OS-backed CPU/RAM/PID/runtime/output limits, rootless sandbox, controlled network and writable workspace policy, I/O/storage limits, host admission and disk-pressure guardrails.
+  - [ ] Prove actual enforcement and fair concurrency under bounded measured workloads; no uncontrolled stress on shared hosts. This is a prerequisite for enabling remote writes and terminal execution, not a later cleanup task.
+
+### Phase 3 — Observability and acceptance
+
+- [ ] ALPHA-09 (P0): Live Monitoring and Request History (RC-06D, RC-09A, RC-11A).
+  - [ ] Production telemetry with authenticated profile scope, per-worker CPU/RAM/disk/I/O, active process/job views, request/result history, latency/error details, redaction, retention and audit attribution.
+  - [ ] Verify history, reconnect gaps, tenant isolation and monitoring overhead with real workload measurements.
+- [ ] ALPHA-10 (P0): Security and Integration Acceptance (cross-cutting RC gates).
+  - [ ] Test authorization, tenant/project isolation, replay, revocation, path confinement, command policy, resource enforcement, failures/restarts, idempotency and secret redaction.
+  - [ ] Run relevant tests before enabling each feature; final full regression and real end-to-end acceptance before tagging. Critical security failures block release.
+
+### Phase 4 — Package and pilot
+
+- [ ] ALPHA-11 (P0): Installer and Release Packaging (RC-11).
+  - [ ] Linux-first versioned server/agent artifacts, verified checksum/signature, simple installer, uninstall/update/rollback, protected backup/restore and Persian operator/user docs.
+  - [ ] Test fresh installation and upgrade on an isolated host. Create `v0.1.0-alpha.1` only after mandatory pre-release gates pass.
+- [ ] ALPHA-12 (P0): Internal Company Pilot.
+  - [ ] Invitation-only rollout to at least three authorized devices and three independent accounts, multiple concurrent workers and an eligible real MCP client; use non-critical workspaces initially.
+  - [ ] Record feedback, incident owner, stop/rollback procedure and acceptance evidence; no public registration or customer deployment during Alpha.
+
+### Execution policy and release criteria
+
+Start with ALPHA-01, then ALPHA-02 and ALPHA-03. Phase 2 work may proceed in parallel but ALPHA-06/08 and operation-specific ALPHA-10 security gates must precede activation of ALPHA-04/05/07 capabilities. Do not bypass disabled production execution or exposure gates. Each milestone records actual tests, limitations and commit evidence; commit/push scoped changes on main without creating worktrees unless explicitly requested. Release requires working HTTPS panel, browser enrollment, external mTLS, approved remote operations, real MCP, independent accounts/workers, enforced resource limits, durable recovery, audit, and tested installer/rollback. ALPHA-12 records pilot acceptance after controlled release; any failure can stop rollout.
+
+Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing, public signup, HA/multi-region, marketplace, full 33-tool compatibility and advanced autoscaling. Do not defer security or isolation requirements to post-Alpha.
+
+## Original implementation roadmap (RC milestones)
+
 - [x] RC-00: Import requested shadcn Laravel Rust React starter and record upstream revision.
 - [x] RC-01: Analyze authorized Desktop Commander history and public source; sanitize fixtures; define compatibility contracts.
   - [x] RC-01A: Analyze 2,000 calls and inventory 33 tools; typed request contract for six observed tools and synthetic Rust contract tests.
@@ -37,8 +105,10 @@ Primary P0 product gate: concurrent independent developers/AI clients/projects o
           - [x] Managed transport activation preflight enforces 32-byte APP_KEY, dedicated PostgreSQL role, no DB routing overrides, fixed loopback listeners, key ownership/modes and certificate expiry.
           - [x] Documented L4/SNI TLS passthrough with a same-host HAProxy TCP example; explicitly rejects ordinary TLS-terminating HTTP reverse proxy for mTLS.
           - [x] Offline Root generation is encrypted-at-rest; server TLS identity rotation has a staged CSR/key path and explicit offline signing/activation flow.
-          - [ ] Provision offline production Root CA, online Intermediate and server identity; configure a production DB secret and DNS/SNI TLS-passthrough ingress.
-          - [ ] Activate the isolated service in the production environment and complete external client acceptance plus persistent multi-profile daemon soak.
+          - [x] Provision offline production Root CA, online Intermediate/server identity and dedicated production DB secret on joolio-dev; local PKI validation passed.
+          - [ ] Configure and verify external DNS/SNI TLS-passthrough ingress (ALPHA-03).
+          - [x] Activate isolated production transport; local TLS 1.3 hostname verification and missing-client-certificate rejection passed on 2026-12-08.
+          - [ ] Complete external client acceptance plus persistent multi-profile daemon soak (ALPHA-03).
   - [x] RC-04D (P0): Project/workspace domain, explicit project memberships, pending grants and scoped device bindings; 4 PostgreSQL tests, 36 total regression tests; local approval/runtime gates remain later.
   - [x] RC-04E (P0): Account profiles, tenant-scoped installation grouping and independent enrollment identity/revocation; 5 PostgreSQL tests, 41 total regression tests; real credentials, transport and local supervisor remain RC-04C/05/06A.
 - [ ] RC-05: Secure outbound device connection, heartbeat and reconnect.

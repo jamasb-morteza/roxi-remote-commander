@@ -1,0 +1,8 @@
+# An independent table; never flush the host ruleset.
+add table inet roxi_alpha_web
+delete table inet roxi_alpha_web
+add table inet roxi_alpha_web
+add chain inet roxi_alpha_web ingress { type filter hook input priority -10; policy accept; }
+add rule inet roxi_alpha_web ingress iifname "lo" tcp dport 18743 accept
+add rule inet roxi_alpha_web ingress ip saddr 192.168.50.47 ip daddr 192.168.50.73 tcp dport 18743 accept
+add rule inet roxi_alpha_web ingress tcp dport 18743 drop

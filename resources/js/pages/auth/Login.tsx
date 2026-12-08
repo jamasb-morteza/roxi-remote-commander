@@ -5,7 +5,7 @@ import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
 import { ShieldCheck } from 'lucide-react';
 
-export default function Login() {
+export default function Login({ registrationOpen }: { registrationOpen: boolean }) {
     const form = useForm({ email: '', password: '' });
     return (
         <main className="min-h-screen flex items-center justify-center bg-muted/40 p-6">
@@ -52,12 +52,12 @@ export default function Login() {
                             Sign in
                         </Button>
                     </form>
-                    <p className="mt-4 text-sm text-muted-foreground">
+                    {registrationOpen && <p className="mt-4 text-sm text-muted-foreground">
                         New here?{' '}
                         <Link href="/register" className="underline text-foreground">
                             Create account
                         </Link>
-                    </p>
+                    </p>}
                 </CardContent>
             </Card>
         </main>

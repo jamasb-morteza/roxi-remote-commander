@@ -175,3 +175,36 @@ async fn owner_invites_verified_user_and_only_invitee_can_accept(app: Applicatio
         .assert_status(404);
     Ok(())
 }
+
+fn invitation_only_app() -> Application {
+    app::testing::configure()
+        .with_env("ROXI_WEB_INVITE_ONLY", "true")
+        .create()
+}
+
+#[laravel::test(app = invitation_only_app)]
+async fn invitation_only_blocks_public_registration_before_validation(app: Application) -> laravel::Result<()> {
+    app.get("/register").await.assert_status(404);
+    app.post("/register")
+        .form([("email", "invalid")])
+        .await
+        .assert_status(404);
+    app.post("/register")
+        .form([
+            ("name", "Uninvited"),
+            ("email", "uninvited@example.test"),
+            ("password", "A-strong-fixture-password-42!"),
+            ("password_confirmation", "A-strong-fixture-password-42!"),
+        ])
+        .await
+        .assert_status(404);
+    assert!(
+        User::query()
+            .filter(User::email.eq("uninvited@example.test"))
+            .first()
+            .await?
+            .is_none()
+    );
+    app.get("/login").await.assert_ok();
+    Ok(())
+}

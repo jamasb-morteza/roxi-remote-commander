@@ -21,7 +21,14 @@ pub fn configure() -> ApplicationBuilder {
                 .channels(routes::channels::routes)
                 .health("/up");
         })
-        .with_middleware(|middleware, _| {
+        .with_middleware(|middleware, config| {
+            let alpha = config.section::<crate::config::alpha_web::AlphaWeb>();
+            if let Some(proxy) = crate::config::alpha_web::trusted_proxy(alpha.trusted_proxy.as_deref()) {
+                middleware.trust_proxies([proxy]);
+            }
+            if let Some(host) = &alpha.trusted_host {
+                middleware.trust_hosts([host.clone()]);
+            }
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests))
                     .append(example_middleware);

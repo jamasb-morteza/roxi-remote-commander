@@ -9,3 +9,9 @@ pub use handle_inertia_requests::HandleInertiaRequests;
 pub async fn example_middleware(request: Request, next: Next) -> Response {
     next.run(request).await
 }
+
+#[middleware]
+pub async fn allow_public_registration(request: Request, next: Next) -> laravel::Result<Response> {
+    laravel::abort_unless(crate::config::alpha_web::registration_open(), 404)?;
+    Ok(next.run(request).await)
+}

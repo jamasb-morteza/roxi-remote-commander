@@ -14,12 +14,15 @@ pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
     route.middleware(RedirectIfAuthenticated).group(|route| {
         route.get("/login", sessions::show_login);
-        route.get("/register", sessions::show_register);
+        route
+            .get("/register", sessions::show_register)
+            .middleware(crate::http::middleware::allow_public_registration);
         route
             .post("/login", sessions::login)
             .middleware(Throttle::per_minute(5).bucket("login"));
         route
             .post("/register", sessions::register)
+            .middleware(crate::http::middleware::allow_public_registration)
             .middleware(Throttle::per_minute(3).bucket("register"));
     });
     route.middleware(Authenticate).group(|route| {

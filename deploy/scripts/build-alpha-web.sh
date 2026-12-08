@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+umask 077
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
+root="$PWD"
+output="${1:-$root/storage/local/alpha-web-build}"
+[[ "$output" = "$root/storage/local/"* && "$output" != "$root/storage/local/" && "$output" != *'/../'* && "$output" != */.. && ! -L "$output" ]] || { echo "Use a dedicated path under storage/local/." >&2; exit 1; }
+mkdir -p "$output/public" "$output/resources"
+npm run types:check
+npm run build -- --outDir "$output/public/build" --emptyOutDir
+cargo build --release --locked --features mcp-for-laravel-rust -j 2
+install -m 0755 target/release/roxi-remote-commander "$output/roxi-remote-commander"
+install -m 0644 public/favicon.ico "$output/public/favicon.ico"
+cp -R resources/views "$output/resources/"
+test -s "$output/public/build/manifest.json"
+(cd "$output" && { printf '%s\0' roxi-remote-commander; find public resources -type f -print0; } | sort -z | xargs -0 sha256sum > SHA256SUMS && sha256sum --strict -c SHA256SUMS >/dev/null)
+echo "Alpha web artifact: $output"

@@ -7,11 +7,12 @@ import sky from '../../images/sky.webp';
 
 interface Props {
     laravelVersion: string;
+    registrationOpen: boolean;
 }
 
 const docs = 'https://laravel.com/rust/docs';
 
-export default function Welcome({ laravelVersion }: Props) {
+export default function Welcome({ laravelVersion, registrationOpen }: Props) {
     return (
         <>
             <div className="relative flex min-h-screen flex-col items-center justify-center overflow-hidden bg-white text-[#706f6c]">
@@ -27,9 +28,9 @@ export default function Welcome({ laravelVersion }: Props) {
                         <Link className="rounded-md bg-zinc-900 px-4 py-2 text-sm text-white" href="/login">
                             Sign in
                         </Link>
-                        <Link className="rounded-md border px-4 py-2 text-sm text-zinc-900" href="/register">
+                        {registrationOpen && <Link className="rounded-md border px-4 py-2 text-sm text-zinc-900" href="/register">
                             Create account
-                        </Link>
+                        </Link>}
                     </div>
                 </main>
 
