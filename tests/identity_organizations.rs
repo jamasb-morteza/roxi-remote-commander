@@ -263,3 +263,86 @@ async fn local_registration_and_password_login_require_no_google_or_mail(app: Ap
         .assert_redirect_to("/dashboard");
     Ok(())
 }
+
+#[laravel::test]
+async fn operator_provision_is_atomic_and_scoped(_app: Application) -> laravel::Result<()> {
+    use app::domains::identity::actions::provision_admin::{self, Account, Organization};
+    let owner = User::factory().create().await?;
+    let target = User::factory().unverified().create().await?;
+    let org = app::domains::organizations::actions::create_organization::execute(
+        owner.id,
+        app::domains::organizations::dto::organization::CreateOrganization {
+            name: "Existing org".into(),
+        },
+    )
+    .await?;
+    let org_id = uuid::Uuid::parse_str(&org).unwrap();
+    let id = target.id;
+    assert!(
+        provision_admin::execute(Account::Existing { id, password: None }, Organization::Existing(org_id))
+            .await
+            .is_err()
+    );
+    let password = laravel::hash::make("fixture-operator-password-42!").await?;
+    let (actual, role) = provision_admin::execute(
+        Account::Existing {
+            id,
+            password: Some(password),
+        },
+        Organization::Existing(org_id),
+    )
+    .await?;
+    assert_eq!(actual, org);
+    assert_eq!(role, "admin");
+    assert_eq!(
+        db::query!("SELECT email_verified_at IS NOT NULL FROM users WHERE id={id}")
+            .scalar::<bool>()
+            .await?,
+        Some(true)
+    );
+    let (_, role) = provision_admin::execute(
+        Account::Existing {
+            id: owner.id,
+            password: None,
+        },
+        Organization::Existing(org_id),
+    )
+    .await?;
+    assert_eq!(role, "owner");
+    let email = "new-admin-fixture@example.test".to_owned();
+    let password = laravel::hash::make("fixture-operator-password-42!").await?;
+    assert!(
+        provision_admin::execute(
+            Account::New {
+                name: "New account".into(),
+                email: email.clone(),
+                password
+            },
+            Organization::Existing(uuid::Uuid::nil())
+        )
+        .await
+        .is_err()
+    );
+    assert!(User::query().filter(User::email.eq(&email)).first().await?.is_none());
+    let password = laravel::hash::make("fixture-operator-password-42!").await?;
+    let (_, role) = provision_admin::execute(
+        Account::New {
+            name: "New account".into(),
+            email: email.clone(),
+            password,
+        },
+        Organization::New("New workspace".into()),
+    )
+    .await?;
+    assert_eq!(role, "owner");
+    assert!(
+        User::query()
+            .filter(User::email.eq(&email))
+            .first()
+            .await?
+            .unwrap()
+            .email_verified_at
+            .is_some()
+    );
+    Ok(())
+}

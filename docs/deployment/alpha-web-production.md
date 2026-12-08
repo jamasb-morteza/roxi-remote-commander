@@ -98,3 +98,22 @@ For another host, review IP/domain/DB assumptions in the units, env, installer, 
 - Unit file syntax inspection reported the expected missing production executable path before installation; host-wide verification also reports an unrelated unreadable k3s unit. This is not a live systemd acceptance test.
 - All development web/worker/scheduler units and managed transport remained active. The HTTPS domain returned HTTP 404 on the /up request; no public route was enabled.
 - Administrative elevation is blocked by the Remote Desktop Commander device policy. No production DB credentials or mail credentials were read/modified; no root installation, firewall activation, CaddyUI mutation, real email or rollback test was performed. The ALPHA-01 gate remains open.
+
+### Local account administration
+
+Use the production installer console wrapper with either command:
+
+```bash
+./deploy/scripts/install-alpha-web.sh console roxi:user:verify
+./deploy/scripts/install-alpha-web.sh console roxi:user:admin
+```
+
+The operator verifies the account holder independently of email delivery.
+The verify command is idempotent; for a previously unverified account it
+rotates the password and invalidates existing sessions. The admin command
+finds or creates a user by email and asks for an organization UUID or creates
+a new organization. The new membership is admin in an existing organization
+or owner of a newly created organization. Existing owners are preserved.
+Already verified accounts keep their passwords. The account and membership
+updates are transactional. No global administrator bypass, new migration,
+SMTP, or Google connection is required.

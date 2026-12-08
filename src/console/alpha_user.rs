@@ -64,6 +64,16 @@ async fn create_user(console: &mut Console) -> laravel::Result<()> {
 /// Run only by the trusted deployment operator, never through a web route.
 #[command("roxi:user:approve-local")]
 async fn approve_local(console: &mut Console) -> laravel::Result<()> {
+    verify_local_account(console).await
+}
+
+/// Verify a local account without SMTP; rotate its initial password.
+#[command("roxi:user:verify")]
+async fn verify_user(console: &mut Console) -> laravel::Result<()> {
+    verify_local_account(console).await
+}
+
+async fn verify_local_account(console: &mut Console) -> laravel::Result<()> {
     laravel::abort_unless(
         laravel::config().app.env.as_str() == "production" && crate::config::alpha_web::local_auth(),
         403,
@@ -74,7 +84,10 @@ async fn approve_local(console: &mut Console) -> laravel::Result<()> {
         .first()
         .await?
         .ok_or_else(|| laravel::abort(404))?;
-    laravel::abort_if(user.email_verified_at.is_some(), 409)?;
+    if user.email_verified_at.is_some() {
+        console.success("Account is already verified.");
+        return Ok(());
+    }
     if !console.confirm("I independently verified the identity and email ownership of this account holder. Approve and replace the password?")
         .default(false).await? {
         return Ok(());
@@ -90,8 +103,90 @@ async fn approve_local(console: &mut Console) -> laravel::Result<()> {
     // cannot retain access when the intended holder is verified.
     let hash = laravel::hash::make(&password).await?;
     let id = user.id;
-    let changed = laravel::db::query!("UPDATE users SET password={hash},email_verified_at=now(),remember_token=NULL,updated_at=now() WHERE id={id} AND email_verified_at IS NULL").update().await?;
-    laravel::abort_unless(changed == 1, 409)?;
+    laravel::db::transaction(async |tx| {
+        let changed = laravel::db::query!(tx,"UPDATE users SET password={hash},email_verified_at=now(),remember_token=NULL,updated_at=now() WHERE id={id} AND email_verified_at IS NULL").update().await?;
+        laravel::abort_unless(changed == 1, 409)?;
+        laravel::db::query!(tx,"DELETE FROM sessions WHERE user_id={id}").delete().await?;
+        Ok(())
+    }).await?;
     console.success("Account approved. Previous password and sessions are invalidated. Share the new password securely with the verified account holder.");
+    Ok(())
+}
+
+/// Create or promote a verified organization administrator (local authentication).
+#[command("roxi:user:admin")]
+async fn admin(console: &mut Console) -> laravel::Result<()> {
+    use crate::domains::identity::actions::provision_admin::{self, Account, Organization};
+    laravel::abort_unless(
+        laravel::config().app.env.as_str() == "production" && crate::config::alpha_web::local_auth(),
+        403,
+    )?;
+    let email = console.ask("Account email").required(true).await?.trim().to_lowercase();
+    laravel::abort_if(
+        email.len() > 254
+            || email.chars().any(char::is_whitespace)
+            || !email
+                .split_once('@')
+                .is_some_and(|(a, b)| !a.is_empty() && !b.is_empty() && !b.contains('@')),
+        422,
+    )?;
+    let existing = User::query().filter(User::email.eq(&email)).first().await?;
+    let name = if existing.is_none() {
+        let name = console.ask("New account name").required(true).await?;
+        laravel::abort_if(name.trim().is_empty() || name.chars().count() > 120, 422)?;
+        Some(name.trim().to_owned())
+    } else {
+        console.info("Existing account found.");
+        None
+    };
+    #[derive(laravel::db::FromRow)]
+    struct Org {
+        id: String,
+        name: String,
+    }
+    let organizations: Vec<Org> = laravel::db::query!("SELECT id::text AS id,name FROM organizations ORDER BY name,id")
+        .select_as()
+        .await?;
+    if !organizations.is_empty() {
+        console.table(
+            ["Organization ID", "Name"],
+            organizations.iter().map(|org| [&org.id, &org.name]),
+        );
+    }
+    let selected = console
+        .ask("Organization UUID (or 'new' to create an organization)")
+        .default("new")
+        .await?;
+    let organization = if selected.trim() == "new" {
+        Organization::New(console.ask("New organization name").required(true).await?)
+    } else {
+        let id = uuid::Uuid::parse_str(selected.trim()).map_err(|_| laravel::abort(422))?;
+        laravel::abort_unless(organizations.iter().any(|org| org.id == id.to_string()), 404)?;
+        Organization::Existing(id)
+    };
+    if !console.confirm("I verified the account holder's identity and email ownership independently and authorize the selected organization role. Continue?")
+        .default(false).await? { return Ok(()); }
+    let password = if existing.as_ref().is_none_or(|user| user.email_verified_at.is_none()) {
+        let password = console
+            .password("Set password (at least 16 characters)")
+            .required(true)
+            .await?;
+        laravel::abort_if(password.chars().count() < 16 || password.len() > 72, 422)?;
+        let confirmation = console.password("Confirm password").required(true).await?;
+        laravel::abort_unless(password == confirmation, 422)?;
+        Some(laravel::hash::make(&password).await?)
+    } else {
+        None
+    };
+    let account = match existing {
+        Some(user) => Account::Existing { id: user.id, password },
+        None => Account::New {
+            name: name.ok_or_else(|| laravel::abort(422))?,
+            email,
+            password: password.ok_or_else(|| laravel::abort(422))?,
+        },
+    };
+    let (id, role) = provision_admin::execute(account, organization).await?;
+    console.success(format!("Account verified. Organization {id}; role: {role}."));
     Ok(())
 }
