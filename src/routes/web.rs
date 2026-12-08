@@ -15,10 +15,17 @@ pub fn routes(route: &mut Router) {
     route.middleware(RedirectIfAuthenticated).group(|route| {
         route.get("/login", sessions::show_login);
         route
+            .post(
+                "/auth/google/credential",
+                crate::domains::identity::http::handlers::google::login,
+            )
+            .middleware(Throttle::per_minute(10).bucket("google-login"));
+        route
             .get("/register", sessions::show_register)
             .middleware(crate::http::middleware::allow_public_registration);
         route
             .post("/login", sessions::login)
+            .middleware(crate::http::middleware::allow_password_auth)
             .middleware(Throttle::per_minute(5).bucket("login"));
         route
             .post("/register", sessions::register)
@@ -30,9 +37,11 @@ pub fn routes(route: &mut Router) {
         route.get("/verify-email", verification::notice);
         route
             .post("/verify-email", verification::resend)
+            .middleware(crate::http::middleware::allow_password_auth)
             .middleware(Throttle::per_minute(3).bucket("verify-resend"));
         route
             .get("/verify-email/{id}/{hash}", verification::verify)
+            .middleware(crate::http::middleware::allow_password_auth)
             .middleware(Throttle::per_minute(6).bucket("verify-link"));
         route
             .post("/organizations/{id}/pairing/approve", devices::approve)

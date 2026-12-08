@@ -8,6 +8,7 @@ fn schedule(schedule: &mut Schedule) {
     schedule.command("roxi:prune-sessions").every_minute();
     schedule.command("roxi:prune-credentials").hourly();
     schedule.command("roxi:prune-observations").hourly();
+    schedule.command("roxi:prune-google-logins").hourly();
 }
 
 mod queue_probe;

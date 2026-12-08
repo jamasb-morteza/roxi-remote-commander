@@ -23,3 +23,24 @@ async fn prune_observations(console: &mut Console) -> laravel::Result<()> {
     console.line(format!("Pruned expired observations: {count}"));
     Ok(())
 }
+
+/// Remove expired Google browser credential replay receipts.
+#[command("roxi:prune-google-logins")]
+async fn prune_google_logins(console: &mut Console) -> laravel::Result<()> {
+    let count = laravel::db::query!("DELETE FROM google_login_replays WHERE expires_at<=now()")
+        .delete()
+        .await?;
+    console.line(format!("Pruned Google login receipts: {count}"));
+    Ok(())
+}
+
+/// Validate Google-only deployment configuration without exposing credentials.
+#[command("roxi:google-login-ready")]
+async fn google_login_ready(console: &mut Console) -> laravel::Result<()> {
+    laravel::abort_unless(
+        crate::config::alpha_web::google_only() && crate::config::alpha_web::google_client_id().is_some(),
+        422,
+    )?;
+    console.success("Google-only login is configured.");
+    Ok(())
+}

@@ -1,0 +1,15 @@
+{
+  "keys": {
+    "keys": [
+      {
+        "kid": "fixture-key",
+        "kty": "RSA",
+        "alg": "RS256",
+        "use": "sig",
+        "n": "2CU5DnokTtCFTWMpkqDf7ZrGcR448Et3vw7vuTjYgybI_thhy4m-t9sojiZjl8z4_Lk6QZ-pw2gaieHOKS-4EheWEzSJYmJAlToTH0ODyPW_A581kIJubrOu8GNB9vLyvTEG5YDCZ9YmNCFFjXYyJe47z99EYIsi9leJSZMvHpyd7oTglzZHO6KHblf_MTiPGWrZJOwrod2jS98vf5re6dsp-2eGGiidR3QabVXNg90OSk-SU2aS1MuG7rvqOshckwV0Ve0CXEtsZTrDijgxtwlqZ4IlArQdRw6-bfQKoPaH0kQogKSNWV1ApErk5xxOxnHpznoFbKp3wDO1DFn8Kw",
+        "e": "AQAB"
+      }
+    ]
+  },
+  "token": "eyJhbGciOiJSUzI1NiIsImtpZCI6ImZpeHR1cmUta2V5In0.eyJpc3MiOiJodHRwczovL2FjY291bnRzLmdvb2dsZS5jb20iLCJhdWQiOiJjbGllbnQiLCJzdWIiOiJzdWJqZWN0IiwiZW1haWwiOiJwaWxvdEBnbWFpbC5jb20iLCJlbWFpbF92ZXJpZmllZCI6dHJ1ZSwibm9uY2UiOiJub25jZSIsImV4cCI6MTEwMCwiaWF0Ijo5MDB9.fJO96eimb48dCdgTIakbJdvTwpO6RBgBF9l8EYaWGukmXXSwY_M4JXvbpcFuDNGXxyAUiQHm8vxrmPyuX0z75eVm-OshUV249KiJh1r8YXErprv_MS7XejardK-Vu1lHKSOgz2YfS-Rs1aaj7iq3bxL8VsnRnytSwQW1eh3mZLJANUX3-CP6JYGiLjhjl4FCtJNR2XVJLWDfqOqZzmhJFwXND2UKHaRi8IO8udo5q6e3xHL6VKoGuLbdpdj2KqkF_fkwYQmQLb0YOm1rUr86ZonfaMpgcvXfbM3mMr-4eiS1UNQfzC_nGeR5McRdzAX8Tpdo-l7MR0jO6YvDSFA3Zw"
+}

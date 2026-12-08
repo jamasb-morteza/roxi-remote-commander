@@ -5,7 +5,8 @@ pub async fn execute(input: Registration) -> laravel::Result<User> {
     create!(User {
         name: &input.name,
         email: &input.email,
-        password: &input.password
+        password: &input.password,
+        google_invited: false
     })
     .await
 }

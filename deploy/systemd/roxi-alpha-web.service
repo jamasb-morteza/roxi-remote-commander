@@ -30,8 +30,8 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 StateDirectory=roxi-web
 StateDirectoryMode=0700
 ReadWritePaths=/var/lib/roxi-web
-IPAddressDeny=any
-IPAddressAllow=localhost 192.168.50.47/32 192.168.50.73/32
+# Google JWKS requires outbound HTTPS and DNS. Inbound access is enforced by the
+# required independent nftables unit; never expose the backend directly.
 
 [Install]
 WantedBy=multi-user.target

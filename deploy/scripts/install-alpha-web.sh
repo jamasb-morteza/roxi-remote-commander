@@ -41,7 +41,7 @@ valid_release() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$ ]] || fail "Inval
 assert_env() {
     [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" && "$(stat -c '%U:%G:%a' "$ENV_FILE")" == root:root:600 ]] || fail "Unsafe environment file."
     ! grep -Eq 'REPLACE_WITH|URL_ENCODED_PASSWORD|^(DB_WRITE_URL|DB_READ_HOSTS|LARAVEL_CLOUD|SESSION_DOMAIN|SESSION_CONNECTION|DB_QUEUE_CONNECTION|DB_QUEUE_FAILED_CONNECTION|DB_CACHE_CONNECTION|DB_CACHE_LOCK_CONNECTION|APP_BASE_PATH)=' "$ENV_FILE" || fail "Replace placeholders and remove routing overrides."
-    for pair in APP_ENV=production APP_DEBUG=false APP_URL=https://commander.roxivia.ir DB_CONNECTION=postgres SESSION_DRIVER=database SESSION_ENCRYPT=true SESSION_SECURE_COOKIE=true SESSION_SAME_SITE=lax SESSION_COOKIE=roxi_commander_prod_session CACHE_STORE=database QUEUE_CONNECTION=database MAIL_MAILER=resend MCP_HTTP=false MCP_ALLOW_WRITES=false ROXI_MANAGED_TRANSPORT_ENABLED=0 ROXI_WEB_INVITE_ONLY=true ROXI_WEB_TRUSTED_PROXY=192.168.50.47 ROXI_WEB_TRUSTED_HOST=commander.roxivia.ir; do
+    for pair in APP_ENV=production APP_DEBUG=false APP_URL=https://commander.roxivia.ir DB_CONNECTION=postgres SESSION_DRIVER=database SESSION_ENCRYPT=true SESSION_SECURE_COOKIE=true SESSION_SAME_SITE=lax SESSION_COOKIE=roxi_commander_prod_session CACHE_STORE=database QUEUE_CONNECTION=database MCP_HTTP=false MCP_ALLOW_WRITES=false ROXI_MANAGED_TRANSPORT_ENABLED=0 ROXI_WEB_INVITE_ONLY=true ROXI_WEB_TRUSTED_PROXY=192.168.50.47 ROXI_WEB_TRUSTED_HOST=commander.roxivia.ir; do
         grep -Fxq "$pair" "$ENV_FILE" || fail "Required setting missing: ${pair%%=*}"
         [[ "$(grep -c "^${pair%%=*}=" "$ENV_FILE")" == 1 ]] || fail "Duplicate setting: ${pair%%=*}"
     done
@@ -51,8 +51,16 @@ assert_env() {
     [[ "$key" =~ ^[A-Za-z0-9+/=]+$ && "$(printf '%s' "$key" | base64 -d | wc -c)" == 32 ]] || fail "Invalid APP_KEY."
     url="$(sed -n 's/^DATABASE_URL=//p' "$ENV_FILE")"
     [[ "$url" =~ ^postgres://roxi_commander_web:[A-Za-z0-9%._~-]+@127\.0\.0\.1:5432/roxi_remote_commander$ ]] || fail "Use the dedicated production PostgreSQL role and database (verify the DB name first)."
-    grep -Eq '^RESEND_API_KEY=re_[A-Za-z0-9_-]+$' "$ENV_FILE" || fail "Configure a real Resend key."
-    grep -Eq '^MAIL_FROM_ADDRESS=[^[:space:]@]+@[^[:space:]@]+$' "$ENV_FILE" || fail "Configure verified sender."
+    [[ "$(grep -c '^MAIL_MAILER=' "$ENV_FILE")" == 1 ]] || fail "Missing or duplicate MAIL_MAILER."
+    if grep -Fxq 'ROXI_GOOGLE_ONLY=true' "$ENV_FILE"; then
+        [[ "$(grep -c '^ROXI_GOOGLE_ONLY=' "$ENV_FILE")" == 1 && "$(grep -c '^GOOGLE_CLIENT_ID=' "$ENV_FILE")" == 1 ]] || fail "Missing or duplicate Google settings."
+        grep -Fxq 'MAIL_MAILER=log' "$ENV_FILE" || fail "Google-only mode uses no mail verification."
+        grep -Eq '^GOOGLE_CLIENT_ID=[A-Za-z0-9-]+[.]apps[.]googleusercontent[.]com$' "$ENV_FILE" || fail "Configure a valid Google web client ID."
+    else
+        grep -Fxq 'MAIL_MAILER=resend' "$ENV_FILE" || fail "Configure real email or Google-only mode."
+        grep -Eq '^RESEND_API_KEY=re_[A-Za-z0-9_-]+$' "$ENV_FILE" || fail "Configure a real Resend key."
+        grep -Eq '^MAIL_FROM_ADDRESS=[^[:space:]@]+@[^[:space:]@]+$' "$ENV_FILE" || fail "Configure verified sender."
+    fi
 }
 run_console() {
     local path=$1; shift
@@ -113,6 +121,9 @@ case "$mode" in
         [[ ! -e "$BASE/.current-new" && ! -L "$BASE/.current-new" ]] || fail "Stale release switch; inspect manually."
         if [[ -e "$BASE/current" && ! -L "$BASE/current" ]]; then fail "Current must be a symlink."; fi
         old="$(readlink "$BASE/current" || true)"
+        if grep -Fxq 'ROXI_GOOGLE_ONLY=true' "$ENV_FILE"; then
+            run_console "$dest" roxi:google-login-ready || fail "Release does not support Google-only mode."
+        fi
         status="$(run_console "$dest" migrate:status)"
         printf '%s\n' "$status"
         ! grep -Eiq 'pending|not registered|no migrations' <<< "$status" || fail "Migration status is not current. DBA must review."

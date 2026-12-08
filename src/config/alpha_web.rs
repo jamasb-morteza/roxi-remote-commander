@@ -4,15 +4,41 @@ use laravel::config::Section;
 pub struct AlphaWeb {
     #[env("ROXI_WEB_INVITE_ONLY", default = false)]
     pub invite_only: bool,
+    #[env("ROXI_GOOGLE_ONLY", default = false)]
+    pub google_only: bool,
+    #[env("GOOGLE_CLIENT_ID")]
+    pub google_client_id: Option<String>,
     #[env("ROXI_WEB_TRUSTED_PROXY")]
     pub trusted_proxy: Option<String>,
     #[env("ROXI_WEB_TRUSTED_HOST")]
     pub trusted_host: Option<String>,
 }
 
+pub fn google_only() -> bool {
+    laravel::config().section::<AlphaWeb>().google_only
+}
+
+pub fn google_client_id() -> Option<String> {
+    let config = laravel::config();
+    let alpha = config.section::<AlphaWeb>();
+    alpha
+        .google_client_id
+        .as_ref()
+        .filter(|id| valid_google_client_id(id))
+        .cloned()
+}
+
+pub fn valid_google_client_id(id: &str) -> bool {
+    id.strip_suffix(".apps.googleusercontent.com").is_some_and(|prefix| {
+        !prefix.is_empty() && prefix.len() <= 200 && prefix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
 pub fn registration_open() -> bool {
     let config = laravel::config();
-    registration_allowed(config.app.env.as_str()) && !config.section::<AlphaWeb>().invite_only
+    registration_allowed(config.app.env.as_str())
+        && !config.section::<AlphaWeb>().invite_only
+        && !config.section::<AlphaWeb>().google_only
 }
 
 fn registration_allowed(environment: &str) -> bool {

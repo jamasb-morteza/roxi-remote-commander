@@ -10,7 +10,11 @@ pub async fn notice(user: Authenticated<User>) -> Response {
     if user.has_verified_email() {
         return Redirect::to("/dashboard").into_response();
     }
-    inertia::render("auth/VerifyEmail", props! { email => &user.email }).into_response()
+    inertia::render(
+        "auth/VerifyEmail",
+        props! { email => &user.email, googleOnly => crate::config::alpha_web::google_only() },
+    )
+    .into_response()
 }
 
 pub async fn resend(user: Authenticated<User>, verification: EmailVerification<User>) -> laravel::Result<Redirect> {

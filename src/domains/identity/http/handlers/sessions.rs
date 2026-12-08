@@ -12,11 +12,22 @@ use laravel::{
 };
 
 #[laravel::auth::page(login)]
-pub async fn show_login() -> Page {
-    inertia::render(
+pub async fn show_login(session: Session) -> laravel::Result<Page> {
+    let google_client_id = crate::config::alpha_web::google_client_id();
+    let google_nonce = if google_client_id.is_some() {
+        let nonce = crate::domains::identity::services::google_token::random_nonce()?;
+        session.put(
+            "roxi.google_nonce",
+            (&nonce, time::OffsetDateTime::now_utc().unix_timestamp()),
+        );
+        Some(nonce)
+    } else {
+        None
+    };
+    Ok(inertia::render(
         "auth/Login",
-        props! { registrationOpen => crate::config::alpha_web::registration_open() },
-    )
+        props! { registrationOpen => crate::config::alpha_web::registration_open(), googleOnly => crate::config::alpha_web::google_only(), googleClientId => google_client_id, googleNonce => google_nonce },
+    ))
 }
 pub async fn show_register() -> laravel::Result<Page> {
     laravel::abort_unless(crate::config::alpha_web::registration_open(), 404)?;
@@ -24,6 +35,7 @@ pub async fn show_register() -> laravel::Result<Page> {
 }
 
 pub async fn login(auth: Auth<User>, Valid(input): Valid<Login>) -> laravel::Result<Redirect> {
+    laravel::abort_if(crate::config::alpha_web::google_only(), 404)?;
     authenticate_user::execute(&auth, &input).await?;
     Ok(Redirect::intended(
         crate::domains::organizations::http::handlers::organizations::index,

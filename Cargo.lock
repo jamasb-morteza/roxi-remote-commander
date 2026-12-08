@@ -3533,6 +3533,7 @@ dependencies = [
 name = "roxi-remote-commander"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "futures-util",
  "hex",
  "http-body-util",

@@ -12,6 +12,22 @@ async fn create_user(console: &mut Console) -> laravel::Result<()> {
         name.trim().is_empty() || name.chars().count() > 120 || email.len() > 254 || !email.contains('@'),
         422,
     )?;
+    if crate::config::alpha_web::google_only() {
+        laravel::abort_unless(crate::config::alpha_web::google_client_id().is_some(), 422)?;
+        if !console.confirm("Invite this Google account?").default(false).await? {
+            return Ok(());
+        }
+        let password = crate::domains::identity::services::google_token::random_nonce()?;
+        create!(User {
+            name: name.trim(),
+            email: &email,
+            password: &password,
+            google_invited: true
+        })
+        .await?;
+        console.success("Google account invited. Sign in with the same verified Google email.");
+        return Ok(());
+    }
     let password = console
         .password("Choose a password (at least 16 characters)")
         .required(true)
@@ -29,7 +45,8 @@ async fn create_user(console: &mut Console) -> laravel::Result<()> {
     create!(User {
         name: name.trim(),
         email: &email,
-        password: &password
+        password: &password,
+        google_invited: false
     })
     .await?;
     console

@@ -1,6 +1,6 @@
 # ALPHA-01 — Production Web Deployment (joolio-dev)
 
-The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolated managed transport (18741/18742) remain independent. This deployment uses the existing production database on PostgreSQL 5432, with a new restricted application role (`roxi_commander_web`) and a distinct APP_KEY, not the transport private key or development configuration. Production web/queue/scheduler use native Rust and a dedicated non-login OS identity (`roxi_commander_web`), immutable versioned releases and private writable storage. Public self-registration is disabled in production; an operator provisions unverified accounts. Organization owners are not global superusers. Remote command execution and public MCP remain disabled.
+The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolated managed transport (18741/18742) remain independent. This deployment uses the existing production database on PostgreSQL 5432, with a new restricted application role (`roxi_commander_web`) and a distinct APP_KEY, not the transport private key or development configuration. Production web/queue/scheduler use native Rust and a dedicated non-login OS identity (`roxi_commander_web`), immutable versioned releases and private writable storage. Public self-registration is disabled in production; an operator provisions Google-invited accounts in the default Google-only mode. Resend remains optional for password/email mode. Organization owners are not global superusers. Remote command execution and public MCP remain disabled.
 
 ## Prepare (administrator, root shell only)
 
@@ -11,14 +11,36 @@ The existing development web (127.0.0.1:18740; PostgreSQL port 16432) and isolat
    ```bash
    deploy/scripts/install-alpha-web.sh prepare
    ```
-   Edit /etc/roxi-web/production.env (root:root 0600). Generate an independent 32-byte key (`openssl rand -base64 32`, prefix base64:). URL-encode the new roxi_commander_web password. Configure a real verified Resend sender and API key; do not paste secrets into chats or commit them. The template requires secure encrypted database sessions, exact HTTPS origin and proxy address, database queue/cache, and disabled managed transport/MCP exposure.
+   Edit /etc/roxi-web/production.env (root:root 0600). Generate an independent 32-byte key (`openssl rand -base64 32`, prefix base64:). URL-encode the new roxi_commander_web password. Configure Google Identity Services as described below (default Google-only mode), or configure real Resend if deliberately enabling password/email mode. Do not paste secrets into chats or commit them. The template requires secure encrypted database sessions, exact HTTPS origin and proxy address, database queue/cache, and disabled managed transport/MCP exposure.
 5. Stage and activate (root, use the actual reviewed release identifier):
    ```bash
    deploy/scripts/install-alpha-web.sh stage alpha01-REVIEWED-COMMIT storage/local/alpha-web-build
    deploy/scripts/install-alpha-web.sh activate alpha01-REVIEWED-COMMIT
    ```
-   The installer checks hashes, migration status, exact production settings and role/DB target, installs a dedicated nftables table restricting TCP 18743 to loopback and the reviewed proxy, starts only the three new units, and checks local health. Previous release is restored on failed health where available. It does not modify the host's existing nftables tables or existing services. Verify the firewall is still present after any host-wide firewall reload; do not expose the backend until a negative probe from a different machine succeeds. If the Caddy container uses a different source IP, stop and review the peer IP and update all three boundaries (nftables, systemd IP policy, app trust) together; never permit the entire LAN.
+   The installer checks hashes, migration status, exact production settings and role/DB target, installs a dedicated nftables table restricting TCP 18743 to loopback and the reviewed proxy, starts only the three new units, and checks local health. Previous release is restored on failed health where available. It does not modify the host's existing nftables tables or existing services. Verify the firewall is still present after any host-wide firewall reload; do not expose the backend until a negative probe from a different machine succeeds. If the Caddy container uses a different source IP, stop and review the peer IP and update both boundaries (nftables and app trust) together; never permit the entire LAN.
 6. In existing CaddyUI, create a managed HTTPS domain for commander.roxivia.ir pointing to http://192.168.50.73:18743. Use the reviewed Caddy fragment in deploy/caddy/alpha-web.caddy.example as guidance, preserve other domains, and confirm actual proxy source IP. Caddy must replace client-supplied forwarded host/proto; its normal reverse_proxy behavior constructs X-Forwarded-For from the trusted connection. Do not configure issuer/agent listeners as HTTP proxy upstreams (ALPHA-03). Confirm public DNS and trusted certificate, HTTP-to-HTTPS redirect, and no direct backend access from another LAN client.
+
+## Google Identity Services (Alpha default)
+
+Create a dedicated Google Auth Platform OAuth client of type Web application. Add the exact authorized JavaScript origin `https://commander.roxivia.ir`, configure the consent screen and add the pilot accounts to Test users when required. The GIS official button and One Tap use the same signed browser ID token callback, not the OAuth redirect/code flow; no redirect URI or Google client secret is used by this implementation. One Tap depends on browser policy and the Google session; the normal button remains available.
+
+Replace the old mail configuration lines with:
+```dotenv
+MAIL_MAILER=log
+ROXI_GOOGLE_ONLY=true
+GOOGLE_CLIENT_ID=YOUR_ACTUAL_CLIENT_ID.apps.googleusercontent.com
+```
+Remove unused MAIL_FROM_ADDRESS / RESEND_API_KEY placeholders. Password login, public registration and email verification sending are disabled in this mode. Only explicitly provisioned Google invitations are accepted. Gmail or authoritative Google Workspace email is required at first sign-in, and the exact Google subject is pinned; email/subject changes are refused. No Google access/refresh token is stored. The normal password/Resend mode remains available only when explicitly configured.
+
+The browser credential is verified against Google's fixed HTTPS JWKS endpoint with ring RS256, issuer, audience, optional authorized party, verified authoritative email, expiration, issued-at and a short-lived session nonce. The database atomically consumes the nonce, pins the subject and marks the account verified; no login auto-creates an account. The scheduler removes expired replay receipts. Do not use an untrusted third-party email claim to link accounts.
+
+The web unit needs outbound HTTPS/DNS to reach the dynamic Google signing keys. The previous systemd IPAddressDeny=any policy is replaced with required dedicated nftables ingress filtering for the backend port. Verify direct backend access remains denied from non-proxy hosts. Existing managed transport and development units are unchanged.
+
+Before activating the new release, the DBA must apply the new forward-only migration with the existing production schema owner using the staged binary from its own working directory (not the development .env), and grant the web role access to the new replay table:
+```bash
+psql -p 5432 -v ON_ERROR_STOP=1 -v dbname=roxi_remote_commander -f deploy/sql/alpha-web-google-grants.sql
+```
+Do not give migration privileges to the application role. Take a protected backup first. A new release is required; the installer refuses a Google-only activation if the release lacks the Google readiness command.
 
 ## Rename a previously prepared (inactive) Alpha runtime account
 
@@ -43,9 +65,9 @@ deploy/scripts/install-alpha-web.sh console roxi:queue-probe
 deploy/scripts/install-alpha-web.sh console queue:failed
 deploy/scripts/install-alpha-web.sh console schedule:list
 ```
-Password prompt is hidden; account starts unverified. Sign in through HTTPS, request verification email and open the received signed link as that account. Then create the initial company organization in the dashboard, which grants that account the owner role. For additional pilot users, provision accounts using the same operator CLI, verify their mail, then use the existing organization invitation flow. No password, signed verification URL or session cookie should be included in acceptance evidence.
+In Google-only mode, the operator enters name and exact Google email (no password prompt). Account starts unverified; sign in through HTTPS using the official Google button or One Tap, and successful server verification marks the invited account verified. Then create the initial company organization in the dashboard, which grants that account the owner role. For additional pilot users, provision accounts using the same CLI and use the existing organization invitation flow. In optional password/Resend mode the password prompt is hidden and a signed verification email must be received and opened. No password, signed verification URL or session cookie should be included in acceptance evidence.
 
-Acceptance must record actual HTTPS status, assets, valid/invalid CSRF, secure/HttpOnly session cookie, rejection of forged host and untrusted forwarding, public GET/POST /register rejection, verified account login, queue probe completion, real email receipt, scheduler, service restart, negative direct backend probe, and rollback. Do not consider deployment successful until all are verified. Do not advance ALPHA-02 or expose native transport through HTTP reverse proxy solely to satisfy this milestone.
+Acceptance must record actual HTTPS status, assets, valid/invalid CSRF, secure/HttpOnly session cookie, rejection of forged host and untrusted forwarding, public GET/POST /register rejection, verified account login, queue probe completion, real Google button/One Tap authentication and uninvited denial (or real email receipt for Resend mode), scheduler, service restart, negative direct backend probe, and rollback. Do not consider deployment successful until all are verified. Do not advance ALPHA-02 or expose native transport through HTTP reverse proxy solely to satisfy this milestone.
 
 Rollback: remove/disable the CaddyUI route if necessary, then `deploy/scripts/install-alpha-web.sh activate PREVIOUS_RELEASE` (compatible schema required). If first deployment fails, stop/disable the three new alpha units. Preserve DB and backups; no destructive down migrations. Do not touch the existing transport/development services. After rollback validate the public route and prior release health.
 

@@ -11,6 +11,10 @@ pub struct User {
     pub email: String,
     pub email_verified_at: Option<Timestamp>,
     #[serde(skip)]
+    pub google_invited: bool,
+    #[serde(skip)]
+    pub google_subject: Option<String>,
+    #[serde(skip)]
     pub password: PasswordHash,
     #[serde(skip)]
     pub remember_token: Option<RememberToken>,
@@ -28,6 +32,7 @@ impl UserFactory {
             email: fake.unique().email(),
             email_verified_at: laravel::now(),
             password: "password",
+            google_invited: false,
         })
     }
 
