@@ -10,7 +10,7 @@ ENV_FILE="$CONFIG/production.env"
 UNITS=(roxi-alpha-web.service roxi-alpha-worker.service roxi-alpha-scheduler.service)
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $EUID -eq 0 ]] || fail "Run as root."
-[[ $# -ge 1 ]] || fail "Usage: $0 prepare | stage RELEASE ARTIFACT_DIR | activate RELEASE | console COMMAND ..."
+[[ $# -ge 1 ]] || fail "Usage: $0 prepare | stage RELEASE ARTIFACT_DIR | migrate RELEASE | activate RELEASE | console COMMAND ..."
 mode=$1
 shift
 prepare() {
@@ -120,6 +120,34 @@ case "$mode" in
         mv "$tmp" "$dest"
         trap - EXIT
         echo "Staged $1 without switching the active release."
+        ;;
+    migrate)
+        [[ $# -eq 1 ]] || fail "migrate RELEASE"
+        valid_release "$1"
+        assert_env
+        dest="$BASE/releases/$1"
+        [[ -x "$dest/roxi-remote-commander" && ! -L "$dest" ]] || fail "Release not staged."
+        (cd "$dest" && sha256sum --strict -c SHA256SUMS >/dev/null)
+        [[ "$(readlink "$dest/storage")" == "$STATE/storage" ]] || fail "Invalid state path."
+        # Use the separate schema owner through the reviewed local PostgreSQL socket.
+        # The application runtime role never receives DDL privileges.
+        backup_dir="$CONFIG/backups"
+        [[ ! -L "$backup_dir" ]] || fail "Unsafe backup directory."
+        install -d -o root -g root -m 0700 "$backup_dir"
+        backup="$(mktemp "$backup_dir/before-$1.XXXXXX.dump")"
+        if ! runuser -u postgres -- pg_dump -h /var/run/postgresql -p 5432 -Fc roxi_remote_commander > "$backup"; then
+            fail "Backup failed; no migration executed. Inspect $backup."
+        fi
+        pg_restore -l "$backup" >/dev/null || fail "Backup archive could not be read; no migration executed."
+        echo "Database backup: $backup"
+        systemd-run --quiet --wait --pipe --collect \
+            -p User=postgres -p "WorkingDirectory=$dest" -p "EnvironmentFile=$ENV_FILE" -p UMask=0077 \
+            /usr/bin/env 'DATABASE_URL=postgres://postgres@localhost:5432/roxi_remote_commander?host=%2Fvar%2Frun%2Fpostgresql' \
+            "$dest/roxi-remote-commander" migrate --force
+        status="$(run_console "$dest" migrate:status)"
+        printf '%s\n' "$status"
+        ! grep -Eiq 'pending|not registered|no migrations' <<< "$status" || fail "Migration status is not current."
+        echo "Migration complete; active release unchanged."
         ;;
     activate)
         [[ $# -eq 1 ]] || fail "activate RELEASE (also used for rollback)"

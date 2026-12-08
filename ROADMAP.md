@@ -26,7 +26,8 @@ Baseline (2026-12-08, commit `a0c33bb`): production database and 16 migrations p
   - [ ] Headless enrollment, independent multi-account/profile selection, background user service setup and clear cancel/expiry/retry behavior.
   - [ ] Test expired/replayed codes, wrong account, cross-tenant claim, invalid signature, untrusted TLS, concurrent claims and partial enrollment recovery; test actual CLI/browser/issuer/gateway path.
 - [ ] ALPHA-03 (P0): Edge and External Connectivity (RC-04C.2e.2, RC-05.2).
-  - [ ] Review L4/SNI passthrough for `issuer.commander.roxivia.ir` and `agent.commander.roxivia.ir`; preserve end-to-end mTLS, existing Edge services and loopback-only backends. No ordinary TLS-terminating reverse proxy for the current native gateway.
+  - [x] ALPHA-03A implementation/preflight: confirmed existing public/internal DNS, native server certificate SANs and CaddyUI shared HTTPS SNI support on live hosts; validated live-derived Caddy candidate without applying it. Added dedicated LAN-only socket-activated relays, exact proxy-source nft/UFW restriction, TLS identity/negative-auth preflight, root-only bootstrap configuration, staged migration/backup command and deployment runbook. Built and verified d33d1c9 web artifact.
+  - [ ] ALPHA-03B operator deployment: install relay sockets, persist the two exact SNI passthrough routes in CaddyUI, stage/migrate/activate web release, compare independently recorded Root fingerprint and enable enrollment. Root and CaddyUI operator actions pending; production unchanged.
   - [ ] Verify real external agent connection, certificate renewal/revocation, independent reconnect and server/agent restart; record a sustained multi-profile soak.
 
 ### Phase 2 — Useful remote operations (security prerequisites apply)

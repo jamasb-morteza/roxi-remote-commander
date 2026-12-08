@@ -1,0 +1,22 @@
+[Unit]
+Description=Roxi Alpha gateway TCP byte relay
+Requires=roxi-alpha-gateway.socket
+After=roxi-alpha-gateway.socket
+
+[Service]
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=32 127.0.0.1:18742
+DynamicUser=yes
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+IPAddressDeny=any
+IPAddressAllow=localhost 192.168.50.47/32
+MemoryMax=64M
+TasksMax=16

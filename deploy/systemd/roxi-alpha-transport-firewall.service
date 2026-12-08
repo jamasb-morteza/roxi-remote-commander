@@ -1,0 +1,12 @@
+[Unit]
+Description=Roxi transport ingress restriction
+After=nftables.service
+Before=roxi-alpha-issuer.socket roxi-alpha-gateway.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/roxi/alpha-transport-ingress.nft
+
+[Install]
+WantedBy=multi-user.target

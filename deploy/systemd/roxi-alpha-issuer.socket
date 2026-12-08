@@ -1,0 +1,14 @@
+[Unit]
+Description=Roxi Alpha issuer TLS passthrough socket
+Requires=roxi-alpha-transport-firewall.service roxi-managed-transport.service
+After=roxi-alpha-transport-firewall.service roxi-managed-transport.service network-online.target
+Wants=network-online.target
+
+[Socket]
+ListenStream=192.168.50.73:18744
+NoDelay=true
+Backlog=32
+Service=roxi-alpha-issuer.service
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,7 @@
+# Dedicated table only; no host ruleset flush.
+add table inet roxi_alpha_transport
+delete table inet roxi_alpha_transport
+add table inet roxi_alpha_transport
+add chain inet roxi_alpha_transport ingress { type filter hook input priority -10; policy accept; }
+add rule inet roxi_alpha_transport ingress ip saddr 192.168.50.47 ip daddr 192.168.50.73 tcp dport { 18744, 18745 } accept
+add rule inet roxi_alpha_transport ingress tcp dport { 18744, 18745 } drop
