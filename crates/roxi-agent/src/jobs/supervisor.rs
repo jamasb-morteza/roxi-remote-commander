@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU8, Ordering},
     },
     time::{Duration, Instant},
@@ -26,19 +26,48 @@ struct Grant {
     device: Uuid,
 }
 #[derive(Default)]
-struct RunSignal(AtomicU8);
+struct RunSignal {
+    state: AtomicU8,
+    authority: Mutex<Option<Instant>>,
+}
+const MANAGED_AUTHORITY_TTL: Duration = Duration::from_secs(2);
 impl RunSignal {
     fn cancel(&self) -> Result<()> {
-        match self.0.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+        match self.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
             Ok(_) | Err(1) => Ok(()),
             Err(_) => Err(Error::Conflict),
         }
     }
+    fn refresh(&self, at: Instant) -> Result<()> {
+        if at > Instant::now() || at.elapsed() >= MANAGED_AUTHORITY_TTL || self.state.load(Ordering::Acquire) != 0 {
+            return Err(Error::Conflict);
+        }
+        let mut authority = self.authority.lock().map_err(|_| Error::Conflict)?;
+        if authority.is_some_and(|old| old.elapsed() >= MANAGED_AUTHORITY_TTL) {
+            let _ = self.cancel();
+            return Err(Error::Conflict);
+        }
+        if authority.is_some_and(|old| at < old) {
+            return Err(Error::Conflict);
+        }
+        *authority = Some(at);
+        Ok(())
+    }
     fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire) == 1
+        if !self
+            .authority
+            .lock()
+            .is_ok_and(|a| a.is_none_or(|at| at.elapsed() < MANAGED_AUTHORITY_TTL))
+        {
+            let _ = self.cancel();
+        }
+        self.state.load(Ordering::Acquire) == 1
     }
     fn finalize(&self) -> bool {
-        self.0
+        if self.cancelled() {
+            return false;
+        }
+        self.state
             .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
@@ -211,7 +240,7 @@ impl ReadSupervisor {
         self.grants.insert(key, grant);
         Ok(())
     }
-    async fn recover_profile(&mut self, profile: Uuid) -> Result<Arc<Journal>> {
+    pub(crate) async fn recover_profile(&mut self, profile: Uuid) -> Result<Arc<Journal>> {
         if self.fenced.contains(&profile) {
             return Err(Error::Authentication);
         }
@@ -285,6 +314,36 @@ impl ReadSupervisor {
             },
         );
         Ok(())
+    }
+    pub(crate) async fn submit_managed(
+        &mut self,
+        profile: Uuid,
+        principal: &Principal,
+        offer: Offer,
+        lease: Lease,
+        started: Instant,
+        checked: Instant,
+        current: bool,
+    ) -> Result<()> {
+        let id = offer.id;
+        let scope = Scope {
+            profile,
+            project: offer.project_id,
+        };
+        self.submit(profile, principal, offer, lease, started).await?;
+        if !current || self.refresh_authority(scope, id, checked).is_err() {
+            self.cancel(scope, id)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn refresh_authority(&self, scope: Scope, id: Uuid, checked: Instant) -> Result<()> {
+        if let Some(q) = self.queued.get(&id).filter(|q| q.request.scope == scope) {
+            q.cancel.refresh(checked)
+        } else if let Some(r) = self.running.get(&id).filter(|r| r.request.scope == scope) {
+            r.cancel.refresh(checked)
+        } else {
+            Err(Error::Invalid)
+        }
     }
     pub fn cancel(&self, scope: Scope, id: Uuid) -> Result<()> {
         if let Some(q) = self.queued.get(&id).filter(|q| q.request.scope == scope) {
@@ -584,24 +643,7 @@ impl ReadSupervisor {
             for item in page {
                 let id = item.identity.id;
                 cursor = Some(id);
-                let result = async {
-                    let offer = session.offer(id).await?;
-                    let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
-                    if !matches!(offer.state.as_str(), "claimed" | "succeeded" | "failed" | "cancelled")
-                        || offer.identity() != item.identity
-                        || offer.supervised_digest(dispatch) != item.digest
-                    {
-                        return Err(Error::Authentication);
-                    }
-                    if item.receipt.state == TerminalState::Cancelled {
-                        session.cancel_ack(id, dispatch).await?;
-                    } else {
-                        let receipt = wire(&item.receipt)?;
-                        session.complete(id, dispatch, &receipt).await?;
-                    }
-                    Ok::<(), Error>(())
-                }
-                .await;
+                let result = session.replay_receipt(&item).await;
                 if result.is_ok() {
                     j.mark_reconciled(id).await?;
                     report.reconciled += 1;

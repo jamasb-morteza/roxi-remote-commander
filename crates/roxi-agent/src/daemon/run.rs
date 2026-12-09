@@ -18,10 +18,22 @@ use tokio::{
 };
 use uuid::Uuid;
 pub async fn run(root: &Path) -> Result<()> {
+    run_inner(root, false, std::future::pending()).await
+}
+/// Explicit development pilot. Normal daemon never enables this lane.
+pub async fn run_read_pilot(root: &Path) -> Result<()> {
+    run_read_pilot_until(root, std::future::pending()).await
+}
+pub async fn run_read_pilot_until(root: &Path, shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+    run_inner(root, true, shutdown).await
+}
+async fn run_inner(root: &Path, pilot_enabled: bool, shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+    tokio::pin!(shutdown);
     let store = Arc::new(Store::open(root)?);
     let monitor = HostMonitor::open(store.root()).await?;
     let control = super::control::Control::bind(&store)?;
     let mut supervisor = Supervisor::default();
+    let mut pilot = super::read_pilot::Pilot::default();
     let mut enrollments = super::enrollment::Tasks::default();
     let mut execution = crate::jobs::supervisor::ReadSupervisor::daemon_owner(store.clone())?;
     for id in execution.recover_existing().await? {
@@ -46,8 +58,11 @@ pub async fn run(root: &Path) -> Result<()> {
     let mut tick = interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut monitor_degraded = false;
+    let mut pilot_tick = interval(Duration::from_millis(100));
+    pilot_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
+            _=&mut shutdown=>break,
             _=term.recv()=>break,
             _=interrupt.recv()=>break,
             accepted=control.listener.accept()=>{
@@ -56,13 +71,27 @@ pub async fn run(root: &Path) -> Result<()> {
                     Ok(request)=>request,
                     Err(_)=>continue,
                 };
-                let outcome=apply_control(&store,&mut supervisor,&mut enrollments,&mut execution,request).await;
+                let outcome=match request {
+                    super::control::Request::ReadPilot{request} if pilot_enabled && supervisor.state(request.profile()).is_none() && !enrollments.busy(request.profile())=>{
+                        pilot.control(&store,&mut execution,request).await.map(Some)
+                    },
+                    super::control::Request::ReadPilot{..}=>Err(Error::Authentication),
+                    request=>apply_control(&store,&mut supervisor,&mut enrollments,&mut execution,&pilot,request).await,
+                };
                 let profiles=super::control::snapshot(&store,&supervisor).unwrap_or_default();
                 let reply=match outcome {
                     Ok(data)=>super::control::Reply{ok:true,profiles,error:None,data},
                     Err(e)=>super::control::Reply{ok:false,profiles,error:Some(e.to_string()),data:None}
                 };
                 let _=super::control::respond(&mut stream,&reply).await;
+            },
+            _=pilot_tick.tick(), if pilot_enabled=>{
+                if pilot.tick(&mut execution).await.is_err(){
+                    eprintln!("{}",serde_json::json!({"event":"read_pilot_fenced"}));
+                    pilot.stop(&mut execution).await;
+                    execution.shutdown().await?;
+                    break;
+                }
             },
             _=tick.tick()=>{
                 for id in store.profile_ids()? {
@@ -84,6 +113,7 @@ pub async fn run(root: &Path) -> Result<()> {
             }
         }
     }
+    pilot.stop(&mut execution).await;
     enrollments.stop().await;
     execution.shutdown().await?;
     for id in store.profile_ids()? {
@@ -148,24 +178,26 @@ async fn apply_control(
     sup: &mut Supervisor,
     enrollments: &mut super::enrollment::Tasks,
     execution: &mut crate::jobs::supervisor::ReadSupervisor,
+    pilot: &super::read_pilot::Pilot,
     request: super::control::Request,
 ) -> Result<Option<serde_json::Value>> {
     use super::control::Request;
     match request {
         Request::Status => Ok(None),
+        Request::ReadPilot { .. } => Err(Error::Authentication),
         Request::EnrollmentCreate { origin, label } => {
             let p = store.create(&origin, &label)?;
             Ok(Some(serde_json::json!({"profile_id":p.id})))
         }
         Request::EnrollmentStep { profile_id, cancel } => {
-            if sup.state(profile_id).is_some() || store.enabled(profile_id)? {
+            if pilot.owns(profile_id) || sup.state(profile_id).is_some() || store.enabled(profile_id)? {
                 return Err(Error::Conflict);
             }
             let step = enrollments.step(store, profile_id, cancel).await?;
             Ok(Some(serde_json::to_value(step).map_err(|_| Error::Invalid)?))
         }
         Request::Connect { profile_id: id } => {
-            if sup.state(id).is_some() || enrollments.busy(id) {
+            if pilot.owns(id) || sup.state(id).is_some() || enrollments.busy(id) {
                 return Err(Error::Conflict);
             }
             store.set_enabled(id, true)?;
@@ -176,6 +208,9 @@ async fn apply_control(
             Ok(None)
         }
         Request::Disconnect { profile_id: id } => {
+            if pilot.owns(id) {
+                return Err(Error::Conflict);
+            }
             store.set_enabled(id, false)?;
             execution.cancel_profile(id);
             if sup.state(id).is_some() {
@@ -184,6 +219,9 @@ async fn apply_control(
             Ok(None)
         }
         Request::Retry { profile_id: id } => {
+            if pilot.owns(id) {
+                return Err(Error::Conflict);
+            }
             if !store.enabled(id)? {
                 return Err(Error::Invalid);
             }
@@ -194,7 +232,7 @@ async fn apply_control(
             Ok(None)
         }
         Request::Certificate { request } => {
-            if enrollments.busy(request.profile_id()) {
+            if pilot.owns(request.profile_id()) || enrollments.busy(request.profile_id()) {
                 return Err(Error::Conflict);
             }
             // Validate and durably activate first. Failure must not stop a working connection.

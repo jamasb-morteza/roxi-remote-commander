@@ -139,6 +139,7 @@ async fn run() -> Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
             s.set_enabled(id, cmd == "enable")?;
         }
+        [cmd, dir] if cmd == "daemon-read-pilot" => roxi_agent::daemon::run_read_pilot(Path::new(dir)).await?,
         [cmd, dir] if cmd == "daemon" => roxi_agent::daemon::run(Path::new(dir)).await?,
         [cmd, dir] if cmd == "monitor-history" => {
             let entries = roxi_agent::daemon::history(Path::new(dir), 0, 1000).await?;
@@ -166,6 +167,78 @@ async fn run() -> Result<()> {
                 "{}",
                 serde_json::to_string_pretty(&ws.search(files, query)?).map_err(|_| Error::Invalid)?
             );
+        }
+        [cmd, dir, id]
+            if matches!(
+                cmd.as_str(),
+                "read-pilot-open" | "read-pilot-status" | "read-pilot-close" | "read-pilot-reconcile"
+            ) =>
+        {
+            use roxi_agent::daemon::read_pilot::Request;
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let request = match cmd.as_str() {
+                "read-pilot-open" => Request::Open { profile_id },
+                "read-pilot-close" => Request::Close { profile_id },
+                "read-pilot-reconcile" => Request::Reconcile { profile_id },
+                _ => Request::Status { profile_id },
+            };
+            read_pilot_request(Path::new(dir), request).await?;
+        }
+        [cmd, dir, id, job] if cmd == "read-pilot-inspect" => {
+            read_pilot_request(
+                Path::new(dir),
+                roxi_agent::daemon::read_pilot::Request::Inspect {
+                    profile_id: Uuid::parse_str(id).map_err(|_| Error::Invalid)?,
+                    job_id: Uuid::parse_str(job).map_err(|_| Error::Invalid)?,
+                },
+            )
+            .await?;
+        }
+        [cmd, dir, id, consent, root] if cmd == "read-pilot-approve" => {
+            use roxi_agent::daemon::{control, read_pilot::Request};
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let consent_id = Uuid::parse_str(consent).map_err(|_| Error::Invalid)?;
+            let reply = control::request(
+                Path::new(dir),
+                &control::Request::ReadPilot {
+                    request: Request::Status { profile_id },
+                },
+            )
+            .await?;
+            let data = reply.data.filter(|_| reply.ok).ok_or(Error::Authentication)?;
+            let offer = data
+                .get("consent")
+                .filter(|c| c["id"].as_str() == Some(consent))
+                .ok_or(Error::Authentication)?;
+            println!(
+                "{}\nLocal workspace: {root}\nApprove this exact read/search operation? Type YES.",
+                serde_json::to_string_pretty(&offer["offer"]).map_err(|_| Error::Invalid)?
+            );
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "YES" {
+                return Err(Error::Authentication);
+            }
+            read_pilot_request(
+                Path::new(dir),
+                Request::Approve {
+                    profile_id,
+                    consent_id,
+                    root: root.clone(),
+                },
+            )
+            .await?;
+        }
+        [cmd, dir, id, project, job] if cmd == "read-pilot-cancel" => {
+            read_pilot_request(
+                Path::new(dir),
+                roxi_agent::daemon::read_pilot::Request::Cancel {
+                    profile_id: Uuid::parse_str(id).map_err(|_| Error::Invalid)?,
+                    project_id: Uuid::parse_str(project).map_err(|_| Error::Invalid)?,
+                    job_id: Uuid::parse_str(job).map_err(|_| Error::Invalid)?,
+                },
+            )
+            .await?;
         }
         [cmd, dir] if cmd == "profile-status" => {
             let r = roxi_agent::daemon::control::request(Path::new(dir), &roxi_agent::daemon::control::Request::Status)
@@ -459,7 +532,7 @@ async fn run() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-read-intent DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | reconcile-read-receipts DIR PROFILE_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
+                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | daemon-read-pilot DIR (loopback testing only) | read-pilot-open/status/close/reconcile DIR PROFILE_ID | read-pilot-inspect DIR PROFILE_ID JOB_ID | read-pilot-approve DIR PROFILE_ID CONSENT_ID ROOT | read-pilot-cancel DIR PROFILE_ID PROJECT_ID JOB_ID | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-read-intent DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | reconcile-read-receipts DIR PROFILE_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
             );
             return Err(Error::Invalid);
         }
@@ -527,4 +600,14 @@ async fn browser_enrollment(root: &Path, id: Uuid, cancel: bool) -> Result<()> {
         );
     }
     result
+}
+
+async fn read_pilot_request(root: &Path, request: roxi_agent::daemon::read_pilot::Request) -> Result<()> {
+    use roxi_agent::daemon::control;
+    let reply = control::request(root, &control::Request::ReadPilot { request }).await?;
+    println!("{}", serde_json::to_string_pretty(&reply).map_err(|_| Error::Invalid)?);
+    if !reply.ok {
+        return Err(Error::Authentication);
+    }
+    Ok(())
 }

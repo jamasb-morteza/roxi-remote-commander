@@ -226,3 +226,55 @@ async fn enrollment_network_step_does_not_block_daemon_control() {
     let s = Store::open(&root).unwrap();
     assert!(s.load(id).is_ok() && s.load(other.id).is_ok());
 }
+
+#[tokio::test]
+async fn read_pilot_requires_explicit_mode_and_loopback_managed_profile() {
+    use roxi_agent::daemon::{
+        control::{self, Request},
+        read_pilot,
+    };
+    use tokio::{
+        io::{AsyncBufReadExt, BufReader},
+        process::Command,
+        time::{Duration, timeout},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("state");
+    let s = Store::open(&root).unwrap();
+    let p = s.create("https://server.example.test", "Unpaired").unwrap();
+    drop(s);
+    for mode in ["daemon", "daemon-read-pilot"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+            .arg(mode)
+            .arg(&root)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        timeout(Duration::from_secs(8), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply = control::request(
+            &root,
+            &Request::ReadPilot {
+                request: read_pilot::Request::Open { profile_id: p.id },
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!reply.ok);
+        assert!(control::request(&root, &Request::Status).await.unwrap().ok);
+        assert_eq!(unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) }, 0);
+        assert!(
+            timeout(Duration::from_secs(8), child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+}

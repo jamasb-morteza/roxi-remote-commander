@@ -524,3 +524,79 @@ async fn dropping_owner_cannot_unlock_store_while_blocking_worker_is_alive() {
     assert_eq!(r.state, TerminalState::Cancelled);
     assert!(r.stdout.is_empty());
 }
+
+#[test]
+fn managed_authority_cannot_be_reactivated_after_expiry_or_cancellation() {
+    let signal = RunSignal::default();
+    signal.refresh(Instant::now() - Duration::from_millis(1950)).unwrap();
+    std::thread::sleep(Duration::from_millis(70));
+    assert!(signal.refresh(Instant::now()).is_err());
+    assert!(signal.cancelled());
+    assert!(!signal.finalize());
+    let signal = RunSignal::default();
+    let at = Instant::now();
+    signal.refresh(at).unwrap();
+    assert!(signal.refresh(at - Duration::from_millis(1)).is_err());
+    assert!(!signal.cancelled());
+    signal.cancel().unwrap();
+    assert!(signal.refresh(Instant::now()).is_err());
+}
+
+#[tokio::test]
+async fn stale_managed_authority_prevents_worker_start_and_does_not_cancel_sibling() {
+    let (_tmp, store, a, b) = setup();
+    let mut s = ReadSupervisor::local_read(store).unwrap();
+    register(&mut s, &a);
+    register(&mut s, &b);
+    let la = lease();
+    let lb = lease();
+    let old = Instant::now() - Duration::from_secs(3);
+    s.submit_managed(a.profile, &a.principal, a.offer.clone(), la.clone(), old, old, true)
+        .await
+        .unwrap();
+    s.submit_managed(
+        b.profile,
+        &b.principal,
+        b.offer.clone(),
+        lb.clone(),
+        Instant::now(),
+        Instant::now(),
+        true,
+    )
+    .await
+    .unwrap();
+    drain(&mut s).await;
+    let ra = s
+        .receipt(
+            scope(&a),
+            a.offer.identity(),
+            &a.offer.supervised_digest(la.dispatch_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let rb = s
+        .receipt(
+            scope(&b),
+            b.offer.identity(),
+            &b.offer.supervised_digest(lb.dispatch_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ra.state, TerminalState::Cancelled);
+    assert!(ra.stdout.is_empty());
+    assert_eq!(rb.state, TerminalState::Succeeded);
+    assert_eq!(
+        s.journals
+            .get(&a.profile)
+            .unwrap()
+            .audit(a.offer.identity())
+            .await
+            .unwrap()
+            .iter()
+            .map(|(_, e, _)| e.as_str())
+            .collect::<Vec<_>>(),
+        ["accepted", "cancelled"]
+    );
+}

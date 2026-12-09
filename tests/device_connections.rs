@@ -2155,6 +2155,28 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     drop(pilot);
     let store = Store::open(&dir.0.join("state")).unwrap();
 
+    let store = Box::pin(managed_daemon_read_fixture(
+        store,
+        &dir.0.join("state"),
+        aid,
+        bid,
+        &access_a,
+        tls_a.clone(),
+        &a,
+        &b,
+        &org,
+        &pa,
+        &pb,
+        &root_a,
+        &root_b,
+        &bind_a,
+        &bind_b,
+    ))
+    .await?;
+    // The daemon refreshed the credentials; use a fresh pair for existing heartbeat/renewal tests.
+    let access_a = client_a.refresh_managed(&store, aid).await.unwrap();
+    let access_b = client_b.refresh_managed(&store, bid).await.unwrap();
+
     let mut ws_a = connect(addr, tls_a.clone(), access_a.token.as_str()).await;
     let wa = welcome(&mut ws_a).await;
     beat(&mut ws_a, &wa, 1).await;
@@ -2350,12 +2372,300 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     beat(&mut ws_b, &wb, 5).await;
     // Ten successful challenge exchanges per device/minute are allowed; the
     // eleventh is rate-limited even though prior challenges were consumed.
-    for _ in 0..9 {
+    let recent=db::query!("SELECT count(*) FROM device_auth_challenges WHERE device_id=CAST({device_b} AS uuid) AND created_at>clock_timestamp()-interval '1 minute'").scalar::<i64>().await?.unwrap_or(0);
+    assert!((1..=10).contains(&recent));
+    for _ in recent..10 {
         client_b.refresh_managed(&store, bid).await?;
     }
-    assert!(client_b.refresh_managed(&store, bid).await.is_err());
+    assert!(matches!(
+        client_b.refresh_managed(&store, bid).await,
+        Err(roxi_agent::Error::Capacity)
+    ));
     short_http.abort();
     http.abort();
     relay.abort();
     Ok(())
+}
+
+async fn managed_daemon_read_fixture(
+    store: roxi_agent::profiles::Store,
+    state_root: &std::path::Path,
+    aid: Uuid,
+    bid: Uuid,
+    access_a: &roxi_agent::connections::credentials::Access,
+    tls_a: Arc<rustls::ClientConfig>,
+    a: &User,
+    b: &User,
+    org: &str,
+    pa: &str,
+    pb: &str,
+    root_a: &std::path::Path,
+    root_b: &std::path::Path,
+    bind_a: &str,
+    bind_b: &str,
+) -> laravel::Result<roxi_agent::profiles::Store> {
+    use app::domains::jobs::{
+        actions::{create_intent, show_receipt},
+        dto::intent::{CreateIntent, Operation},
+    };
+    use roxi_agent::{
+        connections::managed_read::ManagedReadSession,
+        jobs::supervisor::ReadSupervisor,
+        profiles::Store,
+        scheduler::{Admission, Scope},
+    };
+    use std::fs;
+    let read_input = |binding: &str| CreateIntent {
+        binding_id: binding.into(),
+        request_id: Uuid::new_v4().to_string(),
+        operation: Operation::ReadFile {
+            path: "read.txt".into(),
+        },
+    };
+    let admission = Admission {
+        disk_free: Some(1_000_000_000),
+        isolation_verified: true,
+        memory_available: Some(1_000_000_000),
+        min_memory_available: 1,
+    };
+    // A real local daemon control socket, using the same daemon loop as the CLI.
+    use roxi_agent::daemon::{
+        control::{self, Request as LocalRequest},
+        read_pilot::Request as PilotRequest,
+    };
+    let replay_job = create_intent::execute(a.id, &org, &pa, read_input(&bind_a)).await?;
+    let replay_id = Uuid::parse_str(&replay_job.id).unwrap();
+    let mut old_session = ManagedReadSession::connect(&store, aid, &access_a, tls_a.clone())
+        .await
+        .unwrap();
+    let replay_offer = old_session.offer(replay_id).await.unwrap();
+    let mut execution = ReadSupervisor::local_read(store).unwrap();
+    execution
+        .register(aid, old_session.principal(), &replay_offer, &root_a)
+        .unwrap();
+    let (lease, started) = old_session.claim(execution.store(), &replay_offer).await.unwrap();
+    assert!(old_session.check(replay_id, lease.dispatch_id).await.unwrap());
+    let dispatch = lease.dispatch_id;
+    let identity = replay_offer.identity();
+    let digest = replay_offer.supervised_digest(dispatch);
+    let scope = Scope {
+        profile: aid,
+        project: replay_offer.project_id,
+    };
+    execution
+        .submit(aid, old_session.principal(), replay_offer, lease, started)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(8), async {
+        loop {
+            execution.pump(admission).await.unwrap();
+            if execution.counts() == (0, 0) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let receipt = execution.receipt(scope, identity, &digest).await.unwrap().unwrap();
+    let wire = roxi_agent::jobs::read::wire(&receipt).unwrap();
+    assert!(
+        !old_session
+            .complete(replay_id, dispatch, &wire)
+            .await
+            .unwrap()
+            .duplicate
+    );
+    // Server committed; deliberately omit the durable local acknowledgement.
+    // Reopening must replay the receipt, not read the file again.
+    drop(old_session);
+    drop(execution);
+    let store = Store::open(state_root).unwrap();
+    let mut original = ManagedReadSession::connect(&store, aid, access_a, tls_a.clone())
+        .await
+        .unwrap();
+    let stale = create_intent::execute(a.id, org, pa, read_input(bind_a)).await?;
+    let stale_id = Uuid::parse_str(&stale.id).unwrap();
+    let offer = original.offer(stale_id).await.unwrap();
+    let (lease, _) = original.claim(&store, &offer).await.unwrap();
+    assert!(original.check(stale_id, lease.dispatch_id).await.unwrap());
+    let mut replacement = ManagedReadSession::connect(&store, aid, access_a, tls_a.clone())
+        .await
+        .unwrap();
+    assert!(replacement.check(stale_id, lease.dispatch_id).await.is_err());
+    assert!(original.check(stale_id, lease.dispatch_id).await.is_err());
+    assert!(replacement.claim(&store, &offer).await.is_err());
+    let revoked = create_intent::execute(a.id, org, pa, read_input(bind_a)).await?;
+    let revoked_id = Uuid::parse_str(&revoked.id).unwrap();
+    let offer = replacement.offer(revoked_id).await.unwrap();
+    let (revoked_lease, _) = replacement.claim(&store, &offer).await.unwrap();
+    assert!(replacement.check(revoked_id, revoked_lease.dispatch_id).await.unwrap());
+    app::domains::projects::actions::manage_grant::remove(a.id, org, pa, bind_a, &a.id.to_string()).await?;
+    assert!(replacement.check(revoked_id, revoked_lease.dispatch_id).await.is_err());
+    app::domains::projects::actions::manage_grant::set(a.id, org, pa, bind_a, &a.id.to_string(), "read").await?;
+    // Advance only these isolated fixture leases into expiry; never redispatch.
+    let stale_job = &stale.id;
+    let revoked_job = &revoked.id;
+    db::query!("UPDATE remote_job_intents SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id IN (CAST({stale_job} AS uuid),CAST({revoked_job} AS uuid))").update().await?;
+    assert_eq!(app::domains::jobs::actions::read_lease::expire().await?, 2);
+    assert!(replacement.offer(stale_id).await.is_err());
+    assert!(replacement.offer(revoked_id).await.is_err());
+    drop(replacement);
+    drop(original);
+    drop(store);
+
+    fs::write(root_a.join("read.txt"), "changed after receipt").unwrap();
+    let root = state_root.to_path_buf();
+    let daemon_root = root.clone();
+    let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = laravel::task::spawn(async move {
+        roxi_agent::daemon::run_read_pilot_until(&daemon_root, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    timeout(Duration::from_secs(8), async {
+        while !root.join("control.sock").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    async fn local(root: &std::path::Path, request: PilotRequest) -> control::Reply {
+        control::request(root, &LocalRequest::ReadPilot { request })
+            .await
+            .unwrap()
+    }
+    async fn wait_state(root: &std::path::Path, profile_id: Uuid, state: &str) -> serde_json::Value {
+        timeout(Duration::from_secs(12), async {
+            loop {
+                let r = local(root, PilotRequest::Status { profile_id }).await;
+                if let Some(d) = r.data {
+                    if d["state"] == state && d["busy"] == false {
+                        return d;
+                    }
+                    assert_ne!(d["state"], "reconnect_required");
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+    assert!(local(&root, PilotRequest::Open { profile_id: aid }).await.ok);
+    assert!(local(&root, PilotRequest::Open { profile_id: bid }).await.ok);
+    wait_state(&root, aid, "ready").await;
+    wait_state(&root, bid, "ready").await;
+    assert_eq!(
+        show_receipt::execute(a.id, &org, &pa, &replay_job.id).await?.stdout,
+        wire.stdout
+    );
+    assert_eq!(db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({replay_job.id} AS uuid) AND event='succeeded'").scalar::<i64>().await?,Some(1));
+    let new_a = create_intent::execute(a.id, &org, &pa, read_input(&bind_a)).await?;
+    let new_b = create_intent::execute(b.id, &org, &pb, read_input(&bind_b)).await?;
+    let new_a_id = Uuid::parse_str(&new_a.id).unwrap();
+    let new_b_id = Uuid::parse_str(&new_b.id).unwrap();
+    for (profile_id, job_id) in [(aid, new_a_id), (bid, new_b_id)] {
+        assert!(local(&root, PilotRequest::Inspect { profile_id, job_id }).await.ok);
+    }
+    let aa = wait_state(&root, aid, "awaiting_consent").await;
+    let bb = wait_state(&root, bid, "awaiting_consent").await;
+    let consent_a = Uuid::parse_str(aa["consent"]["id"].as_str().unwrap()).unwrap();
+    let consent_b = Uuid::parse_str(bb["consent"]["id"].as_str().unwrap()).unwrap();
+    // A local nonce cannot be used without the explicit profile, exact root, and offer.
+    assert!(
+        !local(
+            &root,
+            PilotRequest::Approve {
+                profile_id: aid,
+                consent_id: consent_b,
+                root: root_a.to_str().unwrap().into()
+            }
+        )
+        .await
+        .ok
+    );
+    assert!(
+        local(
+            &root,
+            PilotRequest::Inspect {
+                profile_id: aid,
+                job_id: new_a_id
+            }
+        )
+        .await
+        .ok
+    );
+    let aa = wait_state(&root, aid, "awaiting_consent").await;
+    let consent_a2 = Uuid::parse_str(aa["consent"]["id"].as_str().unwrap()).unwrap();
+    assert_ne!(consent_a, consent_a2);
+    assert!(
+        local(
+            &root,
+            PilotRequest::Approve {
+                profile_id: aid,
+                consent_id: consent_a2,
+                root: root_a.to_str().unwrap().into()
+            }
+        )
+        .await
+        .ok
+    );
+    assert!(
+        local(
+            &root,
+            PilotRequest::Approve {
+                profile_id: bid,
+                consent_id: consent_b,
+                root: root_b.to_str().unwrap().into()
+            }
+        )
+        .await
+        .ok
+    );
+    wait_state(&root, aid, "ready").await;
+    wait_state(&root, bid, "ready").await;
+    assert!(
+        show_receipt::execute(a.id, &org, &pa, &new_a.id)
+            .await?
+            .stdout
+            .contains("changed after receipt")
+    );
+    assert!(
+        show_receipt::execute(b.id, &org, &pb, &new_b.id)
+            .await?
+            .stdout
+            .contains("beta scoped result")
+    );
+    assert!(
+        !local(
+            &root,
+            PilotRequest::Approve {
+                profile_id: aid,
+                consent_id: consent_a2,
+                root: root_a.to_str().unwrap().into()
+            }
+        )
+        .await
+        .ok
+    );
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(8), daemon).await.unwrap().unwrap().unwrap();
+    let store = Store::open(&root).unwrap();
+    let journal = roxi_agent::journal::Journal::open(&store.profile_dir(aid), aid)
+        .await
+        .unwrap();
+    assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
+    assert_eq!(
+        journal
+            .audit(identity)
+            .await
+            .unwrap()
+            .iter()
+            .filter(|(_, e, _)| e == "running")
+            .count(),
+        1
+    );
+    journal.close().await;
+    Ok(store)
 }

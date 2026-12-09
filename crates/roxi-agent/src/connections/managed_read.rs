@@ -118,6 +118,9 @@ impl ManagedReadSession {
         session.beat().await?;
         Ok(session)
     }
+    pub(crate) fn is_usable(&self) -> bool {
+        self.usable
+    }
     pub fn profile(&self) -> Uuid {
         self.profile
     }
@@ -265,6 +268,25 @@ impl ManagedReadSession {
                 Err(Error::Authentication)
             }
         }
+    }
+    pub(crate) async fn replay_receipt(&mut self, item: &crate::journal::UnreconciledReceipt) -> Result<()> {
+        let offer = self.offer(item.identity.id).await?;
+        let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
+        if !matches!(offer.state.as_str(), "claimed" | "succeeded" | "failed" | "cancelled")
+            || offer.identity() != item.identity
+            || offer.supervised_digest(dispatch) != item.digest
+        {
+            return Err(Error::Authentication);
+        }
+        if item.receipt.state == crate::journal::TerminalState::Cancelled {
+            self.cancel_ack(item.identity.id, dispatch).await?;
+        } else {
+            // On the current claim the server checks grant/lease/cancellation at commit.
+            // For a reconnect, terminal replay does not require the old session.
+            let receipt = crate::jobs::read::wire(&item.receipt)?;
+            self.complete(item.identity.id, dispatch, &receipt).await?;
+        }
+        Ok(())
     }
     pub async fn complete(&mut self, job_id: Uuid, dispatch_id: Uuid, receipt: &WireReceipt) -> Result<Completion> {
         match self

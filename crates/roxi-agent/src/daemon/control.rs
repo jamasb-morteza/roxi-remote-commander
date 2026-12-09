@@ -23,6 +23,9 @@ const LIMIT: usize = 73728;
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Status,
+    ReadPilot {
+        request: super::read_pilot::Request,
+    },
     EnrollmentCreate {
         origin: String,
         label: String,

@@ -8,3 +8,5 @@ pub mod control;
 pub mod certificates;
 
 pub mod enrollment;
+
+pub mod read_pilot;
