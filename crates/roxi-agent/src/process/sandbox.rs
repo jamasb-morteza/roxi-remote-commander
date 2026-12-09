@@ -1,20 +1,36 @@
-//! Local operator pilot, not a remote execution authorization boundary.
-//! Rootless Podman with a pinned local image, no network, read-only workspace,
-//! bounded tmpfs/output and resource limits. Host container configuration is trusted.
-use crate::{Error, Result, resources};
+//! Explicit local operator pilot only. The host's Podman configuration and
+//! pinned image are trusted; no remote shell or writable project mounts.
+use crate::{Error, Result};
 use serde::Serialize;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt},
     process::Command,
+    sync::watch,
+    task::JoinHandle,
     time::timeout,
 };
 use uuid::Uuid;
+mod admission;
+pub use admission::{SandboxCapabilities, SlotStatus, capabilities as sandbox_capabilities, slots as sandbox_slots};
 const CAP: usize = 32768;
+const OUTPUT_BUDGET: usize = 1024 * 1024;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Termination {
+    Exited,
+    Cancelled,
+    Deadline,
+    OutputLimit,
+    OomKilled,
+    RuntimeStopped,
+}
 #[derive(Debug, Serialize)]
 pub struct SandboxReceipt {
     pub run_id: Uuid,
@@ -25,6 +41,11 @@ pub struct SandboxReceipt {
     pub elapsed_ms: u64,
     pub outer_timeout: bool,
     pub io_limit_verified: bool,
+    pub persistent_storage_quota_verified: bool,
+    pub termination: Termination,
+    pub cleanup_verified: bool,
+    pub output_limit_bytes: usize,
+    pub scratch_limit_bytes: u64,
 }
 fn pinned_image(value: &str) -> bool {
     value
@@ -37,27 +58,36 @@ fn valid_entry(value: &str) -> bool {
         && !value.chars().any(char::is_control)
         && value[1..].split('/').all(|c| !c.is_empty() && c != "." && c != "..")
 }
-async fn capture(mut stream: impl AsyncRead + Unpin) -> Result<(Vec<u8>, bool)> {
+struct Captured {
+    bytes: Vec<u8>,
+    cut: bool,
+}
+async fn capture(mut stream: impl AsyncRead + Unpin, cap: usize, budget: usize) -> Result<Captured> {
     let mut buf = [0; 4096];
     let mut bytes = Vec::new();
     let mut cut = false;
+    let mut total = 0usize;
     loop {
         let n = stream.read(&mut buf).await?;
         if n == 0 {
             break;
         }
-        let keep = n.min(CAP.saturating_sub(bytes.len()));
+        total = total.checked_add(n).ok_or(Error::Capacity)?;
+        if total > budget {
+            return Err(Error::Capacity);
+        }
+        let keep = n.min(cap.saturating_sub(bytes.len()));
         bytes.extend_from_slice(&buf[..keep]);
         cut |= keep < n;
     }
-    Ok((bytes, cut))
+    Ok(Captured { bytes, cut })
 }
 fn text(bytes: Vec<u8>) -> (String, bool) {
     let invalid = std::str::from_utf8(&bytes).is_err();
     let mut text = String::from_utf8_lossy(&bytes).into_owned();
     let mut end = text.len().min(CAP);
     while !text.is_char_boundary(end) {
-        end -= 1
+        end -= 1;
     }
     let cut = end < text.len();
     text.truncate(end);
@@ -68,128 +98,300 @@ fn podman() -> Command {
     cmd.arg("--remote=false").stdin(Stdio::null()).kill_on_drop(true);
     cmd
 }
+async fn bounded_command(cmd: &mut Command, limit: usize) -> Result<Vec<u8>> {
+    let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+    let stdout = child.stdout.take().ok_or(Error::Transport)?;
+    let result = timeout(COMMAND_TIMEOUT, async {
+        tokio::try_join!(async { Ok(child.wait().await?) }, capture(stdout, limit, limit))
+    })
+    .await;
+    match result {
+        Ok(Ok((status, out))) if status.success() && !out.cut => Ok(out.bytes),
+        _ => {
+            let _ = child.kill().await;
+            Err(Error::Isolation)
+        }
+    }
+}
 async fn remove(name: &str) -> Result<()> {
+    bounded_command(podman().args(["rm", "-f", "--ignore", name]), 4096).await?;
     let status = timeout(
-        Duration::from_secs(8),
+        COMMAND_TIMEOUT,
         podman()
-            .args(["rm", "-f", "--ignore", name])
+            .args(["container", "exists", name])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status(),
     )
     .await
     .map_err(|_| Error::Transport)??;
-    if !status.success() {
-        return Err(Error::Transport);
+    if status.code() != Some(1) {
+        return Err(Error::Isolation);
     }
     Ok(())
 }
-/// Only for an explicit local operator. Never connect this function to the MCP gateway
-/// until independent identities, device approval and actual I/O/storage enforcement exist.
+struct Plan {
+    root: PathBuf,
+    image: String,
+    entry: String,
+    args: Vec<String>,
+    seconds: u64,
+}
+impl Plan {
+    fn new(root: &Path, image: &str, entry: &str, args: &[String], seconds: u64) -> Result<Self> {
+        if unsafe { libc::geteuid() } == 0
+            || !pinned_image(image)
+            || !valid_entry(entry)
+            || !(1..=30).contains(&seconds)
+            || args.len() > 64
+            || args.iter().any(|a| a.len() > 4096 || a.contains('\0'))
+            || args.iter().map(|a| a.len()).sum::<usize>() > 16384
+            || !root.is_absolute()
+        {
+            return Err(Error::Invalid);
+        }
+        let root = std::fs::canonicalize(root)?;
+        let path = root.to_str().ok_or(Error::Invalid)?;
+        if !root.is_dir()
+            || root == Path::new("/")
+            || path.contains(':')
+            || path.contains(',')
+            || path.chars().any(char::is_control)
+        {
+            return Err(Error::Invalid);
+        }
+        Ok(Self {
+            root,
+            image: image.into(),
+            entry: entry.into(),
+            args: args.to_vec(),
+            seconds,
+        })
+    }
+    fn create(&self, name: &str) -> Command {
+        let mut cmd = podman();
+        cmd.args([
+            "create",
+            "--pull=never",
+            "--network=none",
+            "--read-only",
+            "--read-only-tmpfs=false",
+            "--cap-drop=all",
+            "--security-opt=no-new-privileges",
+            "--pids-limit=16",
+            "--memory=128m",
+            "--memory-swap=128m",
+            "--cpus=0.25",
+            "--ipc=private",
+            "--pid=private",
+            "--uts=private",
+            "--cgroupns=private",
+            "--cgroups=enabled",
+            "--http-proxy=false",
+            "--image-volume=ignore",
+            "--no-healthcheck",
+            "--systemd=false",
+            "--log-driver=none",
+            "--shm-size=8m",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,nodev,size=16m",
+            "--workdir=/workspace",
+            "--stop-timeout=1",
+        ])
+        .arg(format!("--name={name}"))
+        .arg(format!("--timeout={}", self.seconds))
+        .arg("--mount")
+        .arg(format!(
+            "type=bind,source={},target=/workspace,ro,bind-propagation=private,bind-nonrecursive",
+            self.root.display()
+        ))
+        .arg("--entrypoint")
+        .arg(&self.entry)
+        .arg(&self.image)
+        .args(&self.args);
+        cmd
+    }
+}
+/// Dropping the local handle requests cancellation, but the runtime owner
+/// remains alive until cleanup. A process crash leaves the admission marker.
+pub struct SandboxJob {
+    cancel: watch::Sender<bool>,
+    task: Option<JoinHandle<Result<SandboxReceipt>>>,
+}
+impl SandboxJob {
+    pub fn cancel(&self) {
+        self.cancel.send_replace(true);
+    }
+    pub async fn wait(mut self) -> Result<SandboxReceipt> {
+        self.task
+            .as_mut()
+            .ok_or(Error::Conflict)?
+            .await
+            .map_err(|_| Error::Isolation)?
+    }
+}
+impl Drop for SandboxJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+pub fn start_local(root: &Path, image: &str, entry: &str, args: &[String], seconds: u64) -> Result<SandboxJob> {
+    let plan = Plan::new(root, image, entry, args, seconds)?;
+    let (cancel, rx) = watch::channel(false);
+    let task = tokio::spawn(run(plan, rx));
+    Ok(SandboxJob {
+        cancel,
+        task: Some(task),
+    })
+}
 pub async fn run_local(root: &Path, image: &str, entry: &str, args: &[String], seconds: u64) -> Result<SandboxReceipt> {
-    if unsafe { libc::geteuid() } == 0
-        || !pinned_image(image)
-        || !valid_entry(entry)
-        || !(1..=30).contains(&seconds)
-        || args.len() > 64
-        || args.iter().any(|a| a.len() > 4096 || a.contains('\0'))
-        || args.iter().map(|a| a.len()).sum::<usize>() > 16384
-    {
-        return Err(Error::Invalid);
-    }
-    if !root.is_absolute() {
-        return Err(Error::Invalid);
-    }
-    let root = std::fs::canonicalize(root)?;
-    let path = root.to_str().ok_or(Error::Invalid)?;
-    if !root.is_dir()
-        || root == Path::new("/")
-        || path.contains(':')
-        || path.contains(',')
-        || path.chars().any(char::is_control)
-    {
-        return Err(Error::Invalid);
-    }
-    // Check local resource headroom. This does not claim per-project filesystem quotas.
-    let sample = resources::sample_own(&root)?;
-    if sample.disk_available_bytes.is_none_or(|v| v < 2 * 1024 * 1024 * 1024)
-        || sample.host_memory_available_bytes.is_none_or(|v| v < 512 * 1024 * 1024)
-    {
-        return Err(Error::Capacity);
-    }
+    start_local(root, image, entry, args, seconds)?.wait().await
+}
+async fn run(plan: Plan, mut cancel: watch::Receiver<bool>) -> Result<SandboxReceipt> {
     let run_id = Uuid::new_v4();
     let name = format!("roxi-local-pilot-{run_id}");
-    let started = Instant::now();
-    let mut cmd = podman();
-    cmd.args([
-        "run",
-        "--rm",
-        "--pull=never",
-        "--network=none",
-        "--read-only",
-        "--read-only-tmpfs=false",
-        "--cap-drop=all",
-        "--security-opt=no-new-privileges",
-        "--pids-limit=16",
-        "--memory=128m",
-        "--memory-swap=128m",
-        "--cpus=0.25",
-        "--ipc=private",
-        "--pid=private",
-        "--uts=private",
-        "--cgroupns=private",
-        "--http-proxy=false",
-        "--image-volume=ignore",
-        "--no-healthcheck",
-        "--systemd=false",
-        "--log-driver=none",
-        "--shm-size=8m",
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,nodev,size=16m",
-        "--workdir=/workspace",
-    ])
-    .arg(format!("--name={name}"))
-    .arg(format!("--timeout={seconds}"))
-    .arg("--volume")
-    .arg(format!("{path}:/workspace:ro"))
-    .arg("--entrypoint")
-    .arg(entry)
-    .arg(image)
-    .args(args)
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let stdout = child.stdout.take().ok_or(Error::Transport)?;
-    let stderr = child.stderr.take().ok_or(Error::Transport)?;
-    let result = timeout(Duration::from_secs(seconds + 10), async {
-        tokio::try_join!(async { Ok(child.wait().await?) }, capture(stdout), capture(stderr))
-    })
+    let slot = admission::Slot::acquire(run_id)?;
+    // Failure before creating a container is safe to release.
+    let admitted = async { admission::capabilities().await?.admit(&plan.root) }.await;
+    if let Err(e) = admitted {
+        slot.release()?;
+        return Err(e);
+    }
+    if *cancel.borrow() {
+        slot.release()?;
+        return Err(Error::Conflict);
+    }
+    // Validate the selected local image before reserving any runtime object.
+    let actual = bounded_command(
+        podman().args(["image", "inspect", "--format", "{{.Id}}", &plan.image]),
+        4096,
+    )
     .await;
-    let (exit, out, err, cut, outer_timeout) = match result {
-        Ok(Ok((status, (out, cut_out), (err, cut_err)))) => (status.code(), out, err, cut_out || cut_err, false),
-        Ok(Err(e)) => {
-            let _ = child.kill().await;
-            remove(&name).await?;
-            return Err(e);
-        }
-        Err(_) => {
-            let _ = child.kill().await;
-            (None, Vec::new(), Vec::new(), true, true)
-        }
-    };
-    remove(&name).await?;
-    let (stdout, a) = text(out);
-    let (stderr, b) = text(err);
+    if !actual.as_ref().is_ok_and(|b| {
+        std::str::from_utf8(b).is_ok_and(|id| {
+            let id = id.trim();
+            id.strip_prefix("sha256:").unwrap_or(id) == plan.image.strip_prefix("sha256:").unwrap_or("")
+        })
+    }) {
+        slot.release()?;
+        return Err(Error::Isolation);
+    }
+    let work_dir = admission::work_dir(run_id)?;
+    let started = Instant::now();
+    // Do not retry an ambiguous create. A marker survives if cleanup is uncertain.
+    let create = bounded_command(plan.create(&name).current_dir(&work_dir), 4096).await;
+    if create.is_err() {
+        // A failed or timed-out create is ambiguous. Attempt exact-name cleanup
+        // but retain the fence for operator review, even if it appears absent.
+        let _ = remove(&name).await;
+        return Err(Error::Isolation);
+    }
+    let id = String::from_utf8(create.unwrap()).map_err(|_| Error::Isolation)?;
+    let id = id.trim();
+    if id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let _ = remove(&name).await;
+        return Err(Error::Isolation);
+    }
+    let identity = bounded_command(
+        podman().args(["container", "inspect", "--format", "{{.Name}}", id]),
+        4096,
+    )
+    .await?;
+    if std::str::from_utf8(&identity).map_err(|_| Error::Isolation)?.trim() != name {
+        return Err(Error::Isolation);
+    }
+    // Once created, use the immutable container ID, not a caller-selected name.
+    let result = execute(id, &mut cancel, plan.seconds, &work_dir).await;
+    remove(id).await?;
+    // Only this runner's private UUID-named directory, after confirmed cleanup.
+    std::fs::remove_dir_all(&work_dir)?;
+    slot.release()?;
+    let (exit, stdout, stderr, truncated, termination) = result?;
     Ok(SandboxReceipt {
         run_id,
         exit_code: exit,
         stdout,
         stderr,
-        truncated: cut || a || b,
+        truncated,
         elapsed_ms: started.elapsed().as_millis() as u64,
-        outer_timeout,
+        outer_timeout: termination == Termination::Deadline,
         io_limit_verified: false,
+        persistent_storage_quota_verified: false,
+        termination,
+        cleanup_verified: true,
+        output_limit_bytes: OUTPUT_BUDGET * 2,
+        scratch_limit_bytes: 16 * 1024 * 1024,
     })
+}
+type Outcome = (Option<i32>, String, String, bool, Termination);
+async fn execute(id: &str, cancel: &mut watch::Receiver<bool>, seconds: u64, work_dir: &Path) -> Result<Outcome> {
+    if *cancel.borrow() {
+        return Ok((None, String::new(), String::new(), false, Termination::Cancelled));
+    }
+    let mut child = podman()
+        .args(["start", "--attach", id])
+        .current_dir(work_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take().ok_or(Error::Transport)?;
+    let stderr = child.stderr.take().ok_or(Error::Transport)?;
+    let result = tokio::select! {
+        biased;
+        _=cancel.changed()=>Err(Termination::Cancelled),
+        r=timeout(Duration::from_secs(seconds+8),async{
+            tokio::try_join!(async{Ok(child.wait().await?)},capture(stdout,CAP,OUTPUT_BUDGET),capture(stderr,CAP,OUTPUT_BUDGET))
+        })=>match r{
+            Ok(Ok(v))=>Ok(v),Ok(Err(Error::Capacity))=>Err(Termination::OutputLimit),
+            Ok(Err(_))=>return Err(Error::Transport),Err(_)=>Err(Termination::Deadline),
+        },
+    };
+    match result {
+        Err(reason) => {
+            let _ = child.kill().await;
+            Ok((
+                None,
+                String::new(),
+                String::new(),
+                reason == Termination::OutputLimit,
+                reason,
+            ))
+        }
+        Ok((_status, out, err)) => {
+            // Podman start's exit status is not always the workload exit code.
+            // Read the retained container's terminal state before removing it.
+            let bytes=bounded_command(podman().args(["container","inspect","--format",r#"{"running":{{json .State.Running}},"exit":{{json .State.ExitCode}},"oom":{{json .State.OOMKilled}},"status":{{json .State.Status}}}"#,id]),4096).await?;
+            #[derive(serde::Deserialize)]
+            struct State {
+                running: bool,
+                exit: i32,
+                oom: bool,
+                status: String,
+            }
+            let state: State = serde_json::from_slice(&bytes).map_err(|_| Error::Isolation)?;
+            if state.running || state.status != "exited" {
+                return Err(Error::Isolation);
+            }
+            let (stdout, a) = text(out.bytes);
+            let (stderr, b) = text(err.bytes);
+            // Native timeout may be indistinguishable from a SIGKILL by exit
+            // code alone. Label only the outer deadline as Deadline.
+
+            Ok((
+                (state.exit >= 0).then_some(state.exit),
+                stdout,
+                stderr,
+                out.cut || err.cut || a || b,
+                if state.oom {
+                    Termination::OomKilled
+                } else if state.exit < 0 {
+                    Termination::RuntimeStopped
+                } else {
+                    Termination::Exited
+                },
+            ))
+        }
+    }
 }
 #[cfg(test)]
 mod tests {
@@ -204,5 +406,17 @@ mod tests {
         assert!(!valid_entry("/../bin/sh"));
         assert!(!valid_entry("/"));
         assert!(!valid_entry("/bin/\nsh"));
+    }
+    #[tokio::test]
+    async fn bounded_capture_stops_excessive_stream() {
+        let data = vec![b'x'; OUTPUT_BUDGET + 1];
+        assert!(matches!(
+            capture(&data[..], CAP, OUTPUT_BUDGET).await,
+            Err(Error::Capacity)
+        ));
+        let data = vec![b'x'; CAP + 1];
+        let out = capture(&data[..], CAP, OUTPUT_BUDGET).await.unwrap();
+        assert!(out.cut);
+        assert_eq!(out.bytes.len(), CAP);
     }
 }

@@ -554,17 +554,8 @@ async fn stale_managed_authority_prevents_worker_start_and_does_not_cancel_sibli
     s.submit_managed(a.profile, &a.principal, a.offer.clone(), la.clone(), old, old, true)
         .await
         .unwrap();
-    s.submit_managed(
-        b.profile,
-        &b.principal,
-        b.offer.clone(),
-        lb.clone(),
-        Instant::now(),
-        Instant::now(),
-        true,
-    )
-    .await
-    .unwrap();
+    submit(&mut s, &b, &lb).await;
+
     drain(&mut s).await;
     let ra = s
         .receipt(
