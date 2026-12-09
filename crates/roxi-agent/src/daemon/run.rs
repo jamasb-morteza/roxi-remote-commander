@@ -18,16 +18,28 @@ use tokio::{
 };
 use uuid::Uuid;
 pub async fn run(root: &Path) -> Result<()> {
-    run_inner(root, false, std::future::pending()).await
+    run_inner(root, false, None, std::future::pending()).await
 }
 /// Explicit development pilot. Normal daemon never enables this lane.
 pub async fn run_read_pilot(root: &Path) -> Result<()> {
     run_read_pilot_until(root, std::future::pending()).await
 }
 pub async fn run_read_pilot_until(root: &Path, shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
-    run_inner(root, true, shutdown).await
+    run_inner(root, true, None, shutdown).await
 }
-async fn run_inner(root: &Path, pilot_enabled: bool, shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
+pub async fn run_isolated_read_pilot(
+    root: &Path,
+    binary: &Path,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    run_inner(root, true, Some(binary), shutdown).await
+}
+async fn run_inner(
+    root: &Path,
+    pilot_enabled: bool,
+    native_binary: Option<&Path>,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
     tokio::pin!(shutdown);
     let store = Arc::new(Store::open(root)?);
     let monitor = HostMonitor::open(store.root()).await?;
@@ -36,6 +48,9 @@ async fn run_inner(root: &Path, pilot_enabled: bool, shutdown: impl std::future:
     let mut pilot = super::read_pilot::Pilot::default();
     let mut enrollments = super::enrollment::Tasks::default();
     let mut execution = crate::jobs::supervisor::ReadSupervisor::daemon_owner(store.clone())?;
+    if let Some(binary) = native_binary {
+        execution.enable_native(binary)?;
+    }
     for id in execution.recover_existing().await? {
         eprintln!(
             "{}",

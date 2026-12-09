@@ -52,7 +52,7 @@ pub struct Receipt {
     pub truncated: bool,
 }
 impl Receipt {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         if self.stdout.len() + self.stderr.len() > 65536 {
             return Err(Error::Capacity);
         }

@@ -105,6 +105,16 @@ impl Workspace {
             .find_map(|line| line.strip_prefix("mnt_id:").and_then(|v| v.trim().parse().ok()))
             .ok_or(Error::Isolation)
     }
+    pub(crate) fn pinned_fd(&self) -> std::os::fd::RawFd {
+        self.root.as_raw_fd()
+    }
+    pub(crate) fn from_pinned_fd(fd: std::os::fd::OwnedFd) -> Result<Self> {
+        let root = File::from(fd);
+        if !root.metadata()?.is_dir() {
+            return Err(Error::Isolation);
+        }
+        Ok(Self { root })
+    }
     pub(crate) fn clone_pinned(&self) -> Result<Self> {
         Ok(Self {
             root: self.root.try_clone()?,

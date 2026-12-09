@@ -186,33 +186,37 @@ impl PreparedRead {
             local_profile,
         }
     }
+    pub(crate) fn into_worker_parts(self) -> (Operation, Workspace) {
+        (self.offer.operation, self.workspace)
+    }
     pub(crate) fn run_local(self) -> Receipt {
-        let result = match &self.offer.operation {
-            Operation::ReadFile { path } => self
-                .workspace
-                .read(path)
-                .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
-            Operation::SearchFiles { paths, query } => self
-                .workspace
-                .search(paths, query)
-                .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
-        };
-        match result {
-            Ok(stdout) if stdout.len() <= 65536 => Receipt {
-                state: TerminalState::Succeeded,
-                exit_code: Some(0),
-                stdout,
-                stderr: String::new(),
-                truncated: false,
-            },
-            _ => Receipt {
-                state: TerminalState::Failed,
-                exit_code: Some(1),
-                stdout: String::new(),
-                stderr: "Read failed or result exceeded the bounded receipt limit".into(),
-                truncated: false,
-            },
-        }
+        execute_operation(&self.offer.operation, &self.workspace)
+    }
+}
+pub(crate) fn execute_operation(operation: &Operation, workspace: &Workspace) -> Receipt {
+    let result = match operation {
+        Operation::ReadFile { path } => workspace
+            .read(path)
+            .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
+        Operation::SearchFiles { paths, query } => workspace
+            .search(paths, query)
+            .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
+    };
+    match result {
+        Ok(stdout) if stdout.len() <= 65536 => Receipt {
+            state: TerminalState::Succeeded,
+            exit_code: Some(0),
+            stdout,
+            stderr: String::new(),
+            truncated: false,
+        },
+        _ => Receipt {
+            state: TerminalState::Failed,
+            exit_code: Some(1),
+            stdout: String::new(),
+            stderr: "Read failed or result exceeded the bounded receipt limit".into(),
+            truncated: false,
+        },
     }
 }
 pub fn wire(r: &Receipt) -> Result<WireReceipt> {

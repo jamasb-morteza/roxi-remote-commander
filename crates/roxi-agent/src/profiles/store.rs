@@ -336,6 +336,11 @@ impl Store {
             Err(e) => Err(e),
         }
     }
+    /// Same open file description: the native child keeps the flock until
+    /// process exit even if its owning supervisor process dies.
+    pub(crate) fn worker_lock_fd(&self) -> std::os::fd::RawFd {
+        self._lock.as_raw_fd()
+    }
     pub fn root(&self) -> &Path {
         &self.root
     }

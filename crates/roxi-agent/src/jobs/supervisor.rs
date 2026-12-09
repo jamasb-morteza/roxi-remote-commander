@@ -91,6 +91,7 @@ pub struct ReadSupervisor {
     // The exclusive store lock is retained even by an outstanding blocking worker
     // if the supervisor future is dropped. A replacement owner cannot recover early.
     store: Arc<Store>,
+    native: Option<crate::process::read_worker::NativeReadBackend>,
     scheduler: Scheduler,
     grants: BTreeMap<(Scope, Uuid), Grant>,
     journals: BTreeMap<Uuid, Arc<Journal>>,
@@ -117,6 +118,7 @@ impl ReadSupervisor {
     fn with_store(store: Arc<Store>, limits: Limits, queues: QueueLimits) -> Result<Self> {
         Ok(Self {
             store,
+            native: None,
             scheduler: Scheduler::new_scoped(limits, queues)?,
             grants: BTreeMap::new(),
             journals: BTreeMap::new(),
@@ -149,6 +151,19 @@ impl ReadSupervisor {
             },
         )
     }
+    /// Explicit isolated development backend. No fallback to in-process reads.
+    pub fn isolated_local(store: Store, binary: &Path) -> Result<Self> {
+        let mut owner = Self::local_read(store)?;
+        owner.enable_native(binary)?;
+        Ok(owner)
+    }
+    pub(crate) fn enable_native(&mut self, binary: &Path) -> Result<()> {
+        if self.counts() != (0, 0) {
+            return Err(Error::Conflict);
+        }
+        self.native = Some(crate::process::read_worker::NativeReadBackend::new(binary)?);
+        Ok(())
+    }
     /// Startup only. Never recover an active profile on reconnect.
     pub(crate) async fn recover_existing(&mut self) -> Result<Vec<Uuid>> {
         let mut failed = Vec::new();
@@ -169,18 +184,34 @@ impl ReadSupervisor {
     }
     /// Read-only openat2 confinement, not OS isolation for arbitrary commands.
     pub fn local_admission(&self) -> Result<Admission> {
+        if self.native.as_ref().is_some_and(|n| n.is_fenced()) {
+            return Err(Error::Isolation);
+        }
         let sample = crate::resources::sample_own(self.store.root())?;
         Ok(Admission {
             disk_free: sample.disk_available_bytes,
-            isolation_verified: sample.disk_available_bytes.is_some_and(|v| v >= 256 * 1024 * 1024),
+            isolation_verified: sample.disk_available_bytes.is_some_and(|v| {
+                v >= if self.native.is_some() {
+                    2 * 1024 * 1024 * 1024
+                } else {
+                    256 * 1024 * 1024
+                }
+            }),
             memory_available: sample.host_memory_available_bytes,
-            min_memory_available: 256 * 1024 * 1024,
+            min_memory_available: if self.native.is_some() {
+                768 * 1024 * 1024
+            } else {
+                256 * 1024 * 1024
+            },
         })
     }
     pub fn store(&self) -> &Store {
         &self.store
     }
     fn check(&self, profile: Uuid, principal: &Principal, offer: &Offer) -> Result<()> {
+        if self.native.as_ref().is_some_and(|n| n.is_fenced()) {
+            return Err(Error::Isolation);
+        }
         let binding = self.store.binding(profile)?.ok_or(Error::Authentication)?;
         offer.validate(&binding)?;
         if principal.organization_id != offer.organization_id
@@ -473,6 +504,7 @@ impl ReadSupervisor {
             let journal = q.journal.clone();
             let cancel = q.cancel.clone();
             let owner = self.store.clone();
+            let native = self.native.clone();
             #[cfg(test)]
             let gate = if self.gate.as_ref().is_some_and(|(id, _)| *id == req.id) {
                 self.gate.take().map(|(_, gate)| gate)
@@ -487,21 +519,28 @@ impl ReadSupervisor {
                 let flag = cancel.clone();
                 let worker_journal = journal.clone();
                 let worker_owner = owner.clone();
-                let mut receipt = tokio::task::spawn_blocking(move || {
+                let mut receipt = tokio::task::spawn_blocking(move || -> Result<Receipt> {
                     let (_owner, _journal) = (worker_owner, worker_journal);
                     #[cfg(test)]
                     if let Some(gate) = gate {
                         if gate.recv_timeout(Duration::from_secs(5)).is_err() {
-                            return cancelled();
+                            return Ok(cancelled());
                         }
                     }
                     if flag.cancelled() || q.deadline <= Instant::now() {
-                        return cancelled();
+                        return Ok(cancelled());
                     }
-                    prepared.expect("validated workspace").run_local()
+                    let prepared=prepared.expect("validated workspace");
+                    if let Some(native)=native {
+                        let result=native.run(prepared,&_owner,q.deadline,||flag.cancelled())?;
+                        if let Some(evidence)=result.evidence {
+                            eprintln!("{}",serde_json::json!({"event":"native_read_worker_verified","profile_id":req.scope.profile,"project_id":req.scope.project,"job_id":req.id,"evidence":evidence}));
+                        }
+                        Ok(result.receipt)
+                    }else{Ok(prepared.run_local())}
                 })
                 .await
-                .map_err(|_| Error::Transport)?;
+                .map_err(|_| Error::Transport)??;
                 if q.deadline <= Instant::now() {
                     let _ = cancel.cancel();
                 }

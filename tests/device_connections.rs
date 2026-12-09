@@ -2518,11 +2518,17 @@ async fn managed_daemon_read_fixture(
     let root = state_root.to_path_buf();
     let daemon_root = root.clone();
     let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+    // Opt-in test run uses the same real isolated backend as the CLI; the
+    // normal suite remains runnable without user systemd/Landlock.
+    let native_binary = std::env::var_os("ROXI_NATIVE_QA_BINARY").map(std::path::PathBuf::from);
     let daemon = laravel::task::spawn(async move {
-        roxi_agent::daemon::run_read_pilot_until(&daemon_root, async {
+        let shutdown = async {
             let _ = rx.await;
-        })
-        .await
+        };
+        match native_binary {
+            Some(binary) => roxi_agent::daemon::run_isolated_read_pilot(&daemon_root, &binary, shutdown).await,
+            None => roxi_agent::daemon::run_read_pilot_until(&daemon_root, shutdown).await,
+        }
     });
     timeout(Duration::from_secs(8), async {
         while !root.join("control.sock").exists() {
