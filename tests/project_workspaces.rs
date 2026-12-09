@@ -156,13 +156,12 @@ async fn project_http_routes_enforce_verified_owner(app: Application) -> laravel
     let owner = User::factory().create().await?;
     let user = User::factory().unverified().create().await?;
     let o = org(&owner, "O").await?;
-    let unverified_org = org(&user, "U").await?;
     let route = format!("/organizations/{o}/projects");
     app.post(&route)
         .form([("name", "Guest")])
         .await
         .assert_redirect_to("/login");
-    app.post(format!("/organizations/{unverified_org}/projects"))
+    app.post(&route)
         .acting_as(&user)
         .form([("name", "Denied")])
         .await

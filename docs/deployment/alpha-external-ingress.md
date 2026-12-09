@@ -62,3 +62,30 @@ Current implementation validation: systemd-analyze verify returned 0 (unrelated 
 ## 2026-12-09 edge deployment evidence
 
 Authenticated CaddyUI create succeeded for both node-local shared HTTPS TCP proxies, exact TLS SNI matches, no TLS termination. Initial attempt rolled back due to a false-positive comparison of reordered automatic_https.skip_certificates. Confirmed the same 46 distinct domains; normalize only that list, never route order. Regression checks reject changed membership and reordered routes. Final comparison with original pre-change backup confirms no other configuration change. Both native TLS leaf pins and unauthenticated issuer / missing-client-certificate gateway rejection verified through 192.168.50.47:443. Five HTTPS probe results unchanged: commander /up 200, joolio.app / 404, api.joolix.io / 403, gitlab.joolix.io / 302, roxivia.ir / 404. These are baseline comparisons, not exhaustive application or WebSocket tests. Protected backup retained on proxy-manager at /root/roxi-caddy-before-1796826375819516540.json. Local token copy deleted; existing Infra Manager token not revoked because it may be shared. No container restart or DNS modification.
+
+## ALPHA-03C — guarded production enrollment activation
+
+The original offline CA directory on the workstation contains the public root.der used for the offline ceremony. Its DER SHA-256 is:
+
+    c541153338ba8e3faad07ff20b77c31785e5525c14c94d324836e7b49e06d435
+
+The public certificate self-verifies and has critical CA key usage. The private Root key was not opened, copied or transferred. The offline Root DER was independently compared with the live native server certificate chain using the verifier on loopback, LAN edge and public-IP hairpin. The issuer returned the expected 401 without credentials; the gateway rejected an application request without a client certificate. The workstation used for that check is on the same 192.168.50.0/24 LAN, so this is not the genuinely off-LAN acceptance test.
+
+The release alpha01-d33d1c9 is staged under /usr/local/lib/roxi-web/releases and its manifest is valid. It contains migrations 2026_12_08_040000_add_enrollment_certificate_commitment and 2026_12_08_050000_add_enrollment_claim_receipts. The active release remains alpha01-e55b5c7; the public bootstrap endpoint currently returns 404.
+
+After reviewing the staged release and the Root digest above, run this single root-only orchestration command on joolio-dev:
+
+    cd /opt/roxi-remote-commander
+    sudo ./deploy/scripts/activate-alpha03c.sh c541153338ba8e3faad07ff20b77c31785e5525c14c94d324836e7b49e06d435
+
+The script:
+1. Verifies the installed Root DER against the offline digest, native server leaf, local listeners and both unauthenticated denial paths before touching the database.
+2. Requires the existing Alpha web/worker/scheduler, transport firewall and both relay sockets to be active.
+3. Uses the existing installer to create and validate a protected PostgreSQL custom-format backup, apply the two forward-only migrations as the schema owner, and verify migration status.
+4. Atomically configures only the four reviewed enrollment bootstrap settings, preserving the current environment in a root-only backup.
+5. Activates alpha01-d33d1c9, checks web health and validates the public bootstrap JSON against the offline Root digest and exact issuer/gateway origins.
+6. Repeats the TLS identity and negative-authentication checks. If activation or post-activation validation fails, it restores the previous environment and release. Database migrations are intentionally not rolled back.
+
+It leaves MCP_HTTP=false, MCP_ALLOW_WRITES=false and ROXI_MANAGED_TRANSPORT_ENABLED=0. It does not restart Caddy or modify other sites. The Root private key is never used on joolio-dev.
+
+After successful activation, the remaining acceptance is a real Agent enrollment and browser approval, certificate issuance, explicit profile enablement, authenticated mTLS connection/heartbeat/reconnect and a test from a genuinely off-LAN client (e.g. mobile tethering). Remote execution and public MCP remain disabled.

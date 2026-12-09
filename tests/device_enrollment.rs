@@ -92,12 +92,14 @@ async fn enrollment_requires_approval_key_proof_and_single_consumption(_app: App
 async fn expired_and_unverified_approvals_fail(_app: Application) -> laravel::Result<()> {
     let user = User::factory().unverified().create().await?;
     let owner = User::factory().create().await?;
-    let unverified_org = org(&user, "Unverified").await?;
+    // Organizations can only be created by verified users. Keep the fixture
+    // organization valid, then test that an unverified account cannot approve
+    // an enrollment into it.
     let owner_org = org(&owner, "Verified").await?;
     let key = keypair();
     let g = begin(&key).await?;
     assert!(
-        approve_enrollment::execute(user.id, approve(&unverified_org, &g))
+        approve_enrollment::execute(user.id, approve(&owner_org, &g))
             .await
             .is_err()
     );
