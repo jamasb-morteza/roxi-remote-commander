@@ -105,6 +105,11 @@ impl Workspace {
             .find_map(|line| line.strip_prefix("mnt_id:").and_then(|v| v.trim().parse().ok()))
             .ok_or(Error::Isolation)
     }
+    pub(crate) fn clone_pinned(&self) -> Result<Self> {
+        Ok(Self {
+            root: self.root.try_clone()?,
+        })
+    }
     fn open_file(&self, path: &str) -> Result<File> {
         if path.is_empty()
             || path.len() > 4096

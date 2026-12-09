@@ -173,6 +173,13 @@ impl Journal {
         Ok(n)
     }
     pub async fn accept(&self, job: JobIdentity, digest: &str) -> Result<String> {
+        self.accept_inner(job, digest, false).await
+    }
+    /// Unlike the legacy idempotent accept, never authorize execution of an existing ID.
+    pub async fn accept_new(&self, job: JobIdentity, digest: &str) -> Result<()> {
+        self.accept_inner(job, digest, true).await.map(|_| ())
+    }
+    async fn accept_inner(&self, job: JobIdentity, digest: &str, fresh: bool) -> Result<String> {
         let actor = job.validate()?;
         if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(Error::Invalid);
@@ -188,7 +195,7 @@ impl Journal {
                 .fetch_optional(&mut *tx)
                 .await?;
         if let Some((p, w, a, old, state)) = existing {
-            if p != project || w != workspace || a != actor || old != digest {
+            if fresh || p != project || w != workspace || a != actor || old != digest {
                 return Err(Error::Conflict);
             }
             tx.commit().await?;
@@ -256,7 +263,7 @@ impl Journal {
             tx.commit().await?;
             return Ok(());
         }
-        if state != "running" {
+        if state != "running" && !(state == "accepted" && receipt.state == TerminalState::Cancelled) {
             return Err(Error::Conflict);
         }
         sqlx::query("INSERT INTO job_receipts(job_id,body) VALUES(?,?)")
@@ -274,6 +281,22 @@ impl Journal {
             .bind(receipt.state.as_str())
             .execute(&mut *tx)
             .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    /// Fence one ambiguous operation, without disturbing another worker in this journal.
+    pub async fn mark_unknown(&self, job: JobIdentity) -> Result<()> {
+        let actor = job.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let n = sqlx::query("UPDATE jobs SET state='unknown' WHERE id=? AND project_id=? AND workspace_id=? AND actor_id=? AND state IN ('accepted','running')")
+            .bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor)
+            .execute(&mut *tx).await?.rows_affected();
+        if n == 1 {
+            sqlx::query("INSERT INTO job_audit(job_id,event) VALUES(?,'unknown')")
+                .bind(job.id.to_string())
+                .execute(&mut *tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }
@@ -301,11 +324,19 @@ impl Journal {
         Ok(sqlx::query_as("SELECT id,digest,state FROM jobs WHERE project_id=? AND actor_id=? AND state IN ('accepted','running','unknown') ORDER BY id LIMIT ?").bind(project.to_string()).bind(actor).bind(limit).fetch_all(&self.pool).await?)
     }
     pub async fn unreconciled_receipts(&self) -> Result<Vec<UnreconciledReceipt>> {
+        self.receipt_page(None, 1000).await
+    }
+    pub async fn unreconciled_page(&self, after: Option<Uuid>, limit: u32) -> Result<Vec<UnreconciledReceipt>> {
+        if !(1..=32).contains(&limit) {
+            return Err(Error::Invalid);
+        }
+        self.receipt_page(after, limit).await
+    }
+    async fn receipt_page(&self, after: Option<Uuid>, limit: u32) -> Result<Vec<UnreconciledReceipt>> {
+        let cursor = after.map(|id| id.to_string()).unwrap_or_default();
         let rows: Vec<(String, String, String, i64, String, String)> = sqlx::query_as(
-            "SELECT j.id,j.project_id,j.workspace_id,j.actor_id,j.digest,r.body FROM jobs j JOIN job_receipts r ON r.job_id=j.id WHERE j.reconciled=0 AND j.state IN ('succeeded','failed','cancelled') ORDER BY j.id LIMIT 1000",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+            "SELECT j.id,j.project_id,j.workspace_id,j.actor_id,j.digest,r.body FROM jobs j JOIN job_receipts r ON r.job_id=j.id WHERE j.reconciled=0 AND j.state IN ('succeeded','failed','cancelled') AND j.id>? ORDER BY j.id LIMIT ?",
+        ).bind(cursor).bind(limit).fetch_all(&self.pool).await?;
         rows.into_iter()
             .map(|(id, project_id, workspace_id, actor_id, digest, body)| {
                 Ok(UnreconciledReceipt {

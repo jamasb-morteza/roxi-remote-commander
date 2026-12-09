@@ -102,6 +102,17 @@ impl Scheduler {
             .ok_or(Error::Isolation)?
             .register(scope, id, root)
     }
+    pub(crate) fn approved_workspace(
+        &self,
+        scope: Scope,
+        id: Uuid,
+        path: &Path,
+    ) -> Result<crate::filesystem::Workspace> {
+        self.workspaces
+            .as_ref()
+            .ok_or(Error::Isolation)?
+            .approved(scope, id, path)
+    }
     pub fn unregister_workspace(&mut self, scope: Scope, id: Uuid) -> Result<()> {
         if self
             .running

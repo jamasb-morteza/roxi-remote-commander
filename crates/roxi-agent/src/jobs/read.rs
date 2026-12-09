@@ -118,6 +118,11 @@ impl Offer {
     pub fn local_digest(&self, dispatch_id: Uuid) -> String {
         digest(format!("{}\n{}", self.operation_digest, dispatch_id).as_bytes())
     }
+    /// Full authorization envelope for newly supervised executions. Keep the
+    /// legacy digest for receipts created before the supervisor was introduced.
+    pub fn supervised_digest(&self, dispatch_id: Uuid) -> String {
+        digest(format!("roxi-read-lease-v2\n{}\n{dispatch_id}", self.proof_message()).as_bytes())
+    }
     pub fn identity(&self) -> JobIdentity {
         JobIdentity {
             id: self.id,
@@ -168,10 +173,20 @@ impl PreparedRead {
         // Operation digest also binds the one-use lease in the local journal; a new lease cannot
         // silently reuse a previously accepted ID.
         let local_digest = self.offer.local_digest(lease.dispatch_id);
-        if journal.accept(id, &local_digest).await? != "accepted" {
-            return Err(Error::Conflict);
-        }
+        journal.accept_new(id, &local_digest).await?;
         journal.mark_running(id).await?;
+        let receipt = self.run_local();
+        journal.complete(id, &receipt).await?;
+        wire(&receipt)
+    }
+    pub(crate) fn from_registered(local_profile: Uuid, offer: Offer, workspace: Workspace) -> Self {
+        Self {
+            offer,
+            workspace,
+            local_profile,
+        }
+    }
+    pub(crate) fn run_local(self) -> Receipt {
         let result = match &self.offer.operation {
             Operation::ReadFile { path } => self
                 .workspace
@@ -182,7 +197,7 @@ impl PreparedRead {
                 .search(paths, query)
                 .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
         };
-        let receipt = match result {
+        match result {
             Ok(stdout) if stdout.len() <= 65536 => Receipt {
                 state: TerminalState::Succeeded,
                 exit_code: Some(0),
@@ -197,9 +212,7 @@ impl PreparedRead {
                 stderr: "Read failed or result exceeded the bounded receipt limit".into(),
                 truncated: false,
             },
-        };
-        journal.complete(id, &receipt).await?;
-        wire(&receipt)
+        }
     }
 }
 pub fn wire(r: &Receipt) -> Result<WireReceipt> {

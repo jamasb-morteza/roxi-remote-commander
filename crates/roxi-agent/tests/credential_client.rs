@@ -69,6 +69,38 @@ async fn real_https_pairing_and_signed_refresh_with_fixture() {
     let device = Uuid::new_v4();
     let install = Uuid::new_v4();
     let org = Uuid::new_v4();
+    use roxi_agent::{
+        jobs::{
+            read::{Offer, Operation, wire},
+            supervisor::ReadSupervisor,
+        },
+        scheduler::{Admission, Scope},
+    };
+    let root = tmp.path().join("workspace");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("read.txt"), "verified HTTPS read").unwrap();
+    let operation = Operation::ReadFile {
+        path: "read.txt".into(),
+    };
+    let expected_offer = Offer {
+        id: Uuid::new_v4(),
+        organization_id: org,
+        project_id: Uuid::new_v4(),
+        workspace_id: Uuid::new_v4(),
+        binding_id: Uuid::new_v4(),
+        device_id: device,
+        actor_id: 42,
+        requested_root: root.to_str().unwrap().into(),
+        operation_digest: hex::encode(ring::digest::digest(
+            &ring::digest::SHA256,
+            &serde_json::to_vec(&operation).unwrap(),
+        )),
+        operation,
+        state: "pending_approval".into(),
+        dispatch_id: None,
+    };
+    let dispatch = Uuid::new_v4();
+    let server_offer = expected_offer.clone();
     let server = tokio::spawn(async move {
         let key = UnparsedPublicKey::new(&ED25519, public.clone());
         let secret = "ef".repeat(32);
@@ -76,7 +108,7 @@ async fn real_https_pairing_and_signed_refresh_with_fixture() {
         let mut challenge = Uuid::nil();
         let mut nonce = String::new();
         let mut generation = 0i64;
-        for i in 0..10 {
+        for i in 0..16 {
             let (tcp, _) = listener.accept().await.unwrap();
             let mut s = acceptor.accept(tcp).await.unwrap();
             let (line, headers, data) = request(&mut s).await;
@@ -142,6 +174,45 @@ async fn real_https_pairing_and_signed_refresh_with_fixture() {
                     assert!(samples[0]["io_write_bytes"].is_null());
                     json!({"inserted":1,"duplicates":0})
                 }
+                9 => {
+                    assert!(line.starts_with(&format!("GET /api/agent/v1/jobs/{} ", server_offer.id)));
+                    assert!(headers.contains(token.as_str()));
+                    serde_json::to_value(&server_offer).unwrap()
+                }
+                10 => {
+                    assert!(line.starts_with(&format!("POST /api/agent/v1/jobs/{}/claim ", server_offer.id)));
+                    assert!(headers.contains(token.as_str()));
+                    key.verify(
+                        server_offer.proof_message().as_bytes(),
+                        &hex::decode(data["signature"].as_str().unwrap()).unwrap(),
+                    )
+                    .unwrap();
+                    json!({"dispatch_id":dispatch,"expires_in":120})
+                }
+                11 | 14 => {
+                    assert!(line.starts_with(&format!("POST /api/agent/v1/jobs/{}/complete ", server_offer.id)));
+                    assert!(headers.contains(token.as_str()));
+                    assert_eq!(data["dispatch_id"], dispatch.to_string());
+                    assert_eq!(data["receipt"]["state"], "succeeded");
+                    assert!(
+                        data["receipt"]["stdout"]
+                            .as_str()
+                            .unwrap()
+                            .contains("verified HTTPS read")
+                    );
+                    if i == 11 {
+                        reply(&mut s, "503 Service Unavailable", &json!({})).await;
+                        continue;
+                    }
+                    json!({"state":"succeeded","duplicate":true})
+                }
+                12 | 13 => {
+                    assert!(line.starts_with(&format!("GET /api/agent/v1/jobs/{} ", server_offer.id)));
+                    let mut o = server_offer.clone();
+                    o.state = "succeeded".into();
+                    o.dispatch_id = Some(if i == 12 { Uuid::new_v4() } else { dispatch });
+                    serde_json::to_value(o).unwrap()
+                }
                 _ => {
                     reply(&mut s, "403 Forbidden", &json!({})).await;
                     break;
@@ -170,10 +241,107 @@ async fn real_https_pairing_and_signed_refresh_with_fixture() {
     let observation = roxi_agent::connections::credentials::Observation::from_sample(Uuid::new_v4(), &sample).unwrap();
     let ack = c.submit_observations(&store, p.id, &b, &[observation]).await.unwrap();
     assert_eq!(ack.inserted, 1);
-    assert!(matches!(c.refresh(&store, p.id).await, Err(Error::Authentication)));
+    let mut supervisor = ReadSupervisor::local_read(store).unwrap();
+    let offer = c
+        .read_offer(supervisor.store(), p.id, &b, expected_offer.id)
+        .await
+        .unwrap();
+    supervisor.register(p.id, &b.principal, &offer, &root).unwrap();
+    let started = std::time::Instant::now();
+    let lease = c.claim_read(supervisor.store(), p.id, &b, &offer).await.unwrap();
+    let scope = Scope {
+        profile: p.id,
+        project: offer.project_id,
+    };
+    let identity = offer.identity();
+    let digest = offer.supervised_digest(dispatch);
+    supervisor
+        .submit(p.id, &b.principal, offer, lease, started)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(8), async {
+        while supervisor.counts() != (0, 0) {
+            supervisor
+                .pump(Admission {
+                    disk_free: Some(1_000_000_000),
+                    isolation_verified: true,
+                    memory_available: Some(1_000_000_000),
+                    min_memory_available: 1,
+                })
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let receipt = wire(&supervisor.receipt(scope, identity, &digest).await.unwrap().unwrap()).unwrap();
+    assert!(matches!(
+        c.complete_read(supervisor.store(), p.id, &b, identity.id, dispatch, &receipt)
+            .await,
+        Err(Error::Transport)
+    ));
+    // A changed lease must not disclose a stored receipt or trigger a new claim.
+    assert_eq!(supervisor.reconcile_http(p.id, &c, &b).await.unwrap().deferred, 1);
+    // Exact receipt can be replayed after the execution owner closes and reopens.
+    drop(supervisor);
+    let mut supervisor = ReadSupervisor::local_read(Store::open(&tmp.path().join("agent")).unwrap()).unwrap();
+    let report = supervisor.reconcile_http(p.id, &c, &b).await.unwrap();
+    assert_eq!(report.reconciled, 1);
+    assert_eq!(report.deferred, 0);
+    assert_eq!(supervisor.reconcile_http(p.id, &c, &b).await.unwrap().reconciled, 0);
+    assert!(matches!(
+        c.refresh(supervisor.store(), p.id).await,
+        Err(Error::Authentication)
+    ));
     timeout(Duration::from_secs(8), server).await.unwrap().unwrap();
-    let binding = std::fs::read_to_string(store.profile_dir(p.id).join("server-binding.json")).unwrap();
+    let binding = std::fs::read_to_string(supervisor.store().profile_dir(p.id).join("server-binding.json")).unwrap();
     assert!(!binding.contains(a.token.as_str()) && !binding.contains(b.token.as_str()));
+    drop(supervisor);
+    // Actual daemon process startup fences a previously running job exactly once.
+    let store = Store::open(&tmp.path().join("agent")).unwrap();
+    let journal = roxi_agent::journal::Journal::open(&store.profile_dir(p.id), p.id)
+        .await
+        .unwrap();
+    let inflight = roxi_agent::journal::JobIdentity {
+        id: Uuid::new_v4(),
+        ..identity
+    };
+    journal.accept_new(inflight, &"ab".repeat(32)).await.unwrap();
+    journal.mark_running(inflight).await.unwrap();
+    journal.close().await;
+    drop(store);
+    let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+        .arg("daemon")
+        .arg(tmp.path().join("agent"))
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+    let line = timeout(Duration::from_secs(8), lines.next_line())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["event"], "monitor_sample");
+    assert_eq!(unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) }, 0);
+    assert!(
+        timeout(Duration::from_secs(8), child.wait())
+            .await
+            .unwrap()
+            .unwrap()
+            .success()
+    );
+    let store = Store::open(&tmp.path().join("agent")).unwrap();
+    let journal = roxi_agent::journal::Journal::open(&store.profile_dir(p.id), p.id)
+        .await
+        .unwrap();
+    assert_eq!(journal.unknown_jobs().await.unwrap(), vec![inflight]);
+    assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
+    assert_eq!(journal.recover_after_process_restart().await.unwrap(), 0);
 }
 
 #[tokio::test]

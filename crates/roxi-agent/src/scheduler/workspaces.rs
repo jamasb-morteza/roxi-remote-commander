@@ -103,6 +103,13 @@ impl Workspaces {
     pub fn current(&self, scope: Scope, id: Uuid) -> bool {
         self.roots.get(&(scope, id)).is_some_and(Root::current)
     }
+    pub fn approved(&self, scope: Scope, id: Uuid, path: &Path) -> Result<Workspace> {
+        let root = self.roots.get(&(scope, id)).ok_or(Error::Authentication)?;
+        if root.path != path || !root.current() {
+            return Err(Error::Authentication);
+        }
+        root.pinned.clone_pinned()
+    }
     pub fn conflicts(&self, a: super::Request, b: super::Request) -> bool {
         match (
             self.roots.get(&(a.scope, a.workspace)),

@@ -23,6 +23,13 @@ pub async fn run(root: &Path) -> Result<()> {
     let control = super::control::Control::bind(&store)?;
     let mut supervisor = Supervisor::default();
     let mut enrollments = super::enrollment::Tasks::default();
+    let mut execution = crate::jobs::supervisor::ReadSupervisor::daemon_owner(store.clone())?;
+    for id in execution.recover_existing().await? {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"execution_journal_rejected","profile_id":id})
+        );
+    }
 
     for id in store.profile_ids()? {
         match start_profile(&store, &mut supervisor, id) {
@@ -49,7 +56,7 @@ pub async fn run(root: &Path) -> Result<()> {
                     Ok(request)=>request,
                     Err(_)=>continue,
                 };
-                let outcome=apply_control(&store,&mut supervisor,&mut enrollments,request).await;
+                let outcome=apply_control(&store,&mut supervisor,&mut enrollments,&mut execution,request).await;
                 let profiles=super::control::snapshot(&store,&supervisor).unwrap_or_default();
                 let reply=match outcome {
                     Ok(data)=>super::control::Reply{ok:true,profiles,error:None,data},
@@ -58,6 +65,11 @@ pub async fn run(root: &Path) -> Result<()> {
                 let _=super::control::respond(&mut stream,&reply).await;
             },
             _=tick.tick()=>{
+                for id in store.profile_ids()? {
+                    if supervisor.state(id) == Some(State::AuthenticationRejected) { execution.revoke(id); }
+                }
+                // The live gateway has no job delivery lane yet. Never dispatch
+                // unsolicited remote work. Recover and own journals in this process.
                 let result=async {let sample=resources::sample_own(store.root())?;monitor.record(sample,2*1024*1024*1024,256*1024*1024).await}.await;
                 match result{
                     Ok(seq)=>{
@@ -73,6 +85,7 @@ pub async fn run(root: &Path) -> Result<()> {
         }
     }
     enrollments.stop().await;
+    execution.shutdown().await?;
     for id in store.profile_ids()? {
         if supervisor.state(id).is_some() {
             supervisor.stop(id).await?;
@@ -134,6 +147,7 @@ async fn apply_control(
     store: &Arc<Store>,
     sup: &mut Supervisor,
     enrollments: &mut super::enrollment::Tasks,
+    execution: &mut crate::jobs::supervisor::ReadSupervisor,
     request: super::control::Request,
 ) -> Result<Option<serde_json::Value>> {
     use super::control::Request;
@@ -163,6 +177,7 @@ async fn apply_control(
         }
         Request::Disconnect { profile_id: id } => {
             store.set_enabled(id, false)?;
+            execution.cancel_profile(id);
             if sup.state(id).is_some() {
                 sup.stop(id).await?;
             }

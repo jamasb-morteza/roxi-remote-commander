@@ -220,34 +220,71 @@ async fn run() -> Result<()> {
             }
         }
         [cmd, dir, id, job, root] if cmd == "run-read-intent" => {
-            use roxi_agent::jobs::read::PreparedRead;
-            let s = Store::open(Path::new(dir))?;
+            use roxi_agent::{
+                jobs::{read::wire, supervisor::ReadSupervisor},
+                scheduler::Scope,
+            };
+            let mut supervisor = ReadSupervisor::local_read(Store::open(Path::new(dir))?)?;
             let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
             let job = Uuid::parse_str(job).map_err(|_| Error::Invalid)?;
-            let p = s.load(id)?;
-            let b = s.binding(id)?.ok_or(Error::Authentication)?;
-            let tls = roxi_agent::connections::tls::profile_tls(&s, id)?;
+            let p = supervisor.store().load(id)?;
+            let tls = roxi_agent::connections::tls::profile_tls(supervisor.store(), id)?;
             let c = roxi_agent::connections::credentials::CredentialClient::new(&p.origin, (*tls).clone())?;
-            let access = c.refresh(&s, id).await?;
-            let offer = c.read_offer(&s, id, &access, job).await?;
-            let prepared = PreparedRead::prepare(id, &b, Path::new(root), offer)?;
+            let access = c.refresh(supervisor.store(), id).await?;
+            let offer = c.read_offer(supervisor.store(), id, &access, job).await?;
+            supervisor.register(id, &access.principal, &offer, Path::new(root))?;
             println!(
                 "{}\nApprove this exact read/search request? Type YES.",
-                serde_json::to_string_pretty(prepared.offer()).map_err(|_| Error::Invalid)?
+                serde_json::to_string_pretty(&offer).map_err(|_| Error::Invalid)?
             );
             let mut answer = String::new();
             std::io::stdin().read_line(&mut answer)?;
             if answer.trim() != "YES" {
                 return Err(Error::Authentication);
             }
-            let journal = Journal::open(&s.profile_dir(id), id).await?;
-            journal.recover_after_process_restart().await?;
-            let lease = c.claim_read(&s, id, &access, prepared.offer()).await?;
-            let receipt = prepared.execute(&journal, &lease).await?;
+            let started = std::time::Instant::now();
+            let lease = c.claim_read(supervisor.store(), id, &access, &offer).await?;
+            let scope = Scope {
+                profile: id,
+                project: offer.project_id,
+            };
+            let identity = offer.identity();
+            let digest = offer.supervised_digest(lease.dispatch_id);
+            let dispatch = lease.dispatch_id;
+            supervisor.submit(id, &access.principal, offer, lease, started).await?;
+            loop {
+                let admission = supervisor.local_admission()?;
+                supervisor.pump(admission).await?;
+                if supervisor.counts() == (0, 0) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            let receipt = wire(
+                &supervisor
+                    .receipt(scope, identity, &digest)
+                    .await?
+                    .ok_or(Error::Conflict)?,
+            )?;
             let ack = c
-                .complete_read(&s, id, &access, job, lease.dispatch_id, &receipt)
+                .complete_read(supervisor.store(), id, &access, job, dispatch, &receipt)
                 .await?;
+            supervisor.acknowledge(scope, identity, &digest).await?;
             println!("{}", serde_json::to_string_pretty(&ack).map_err(|_| Error::Invalid)?);
+        }
+        [cmd, dir, id] if cmd == "reconcile-read-receipts" => {
+            let mut supervisor =
+                roxi_agent::jobs::supervisor::ReadSupervisor::local_read(Store::open(Path::new(dir))?)?;
+            let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let p = supervisor.store().load(id)?;
+            let tls = roxi_agent::connections::tls::profile_tls(supervisor.store(), id)?;
+            let c = roxi_agent::connections::credentials::CredentialClient::new(&p.origin, (*tls).clone())?;
+            let access = c.refresh(supervisor.store(), id).await?;
+            let report = supervisor.reconcile_http(id, &c, &access).await?;
+            println!(
+                "{}",
+                serde_json::json!({"reconciled":report.reconciled,"deferred":report.deferred,"unknown_jobs":report.unknown_jobs.len()})
+            );
         }
         [cmd, dir, id, job] if cmd == "retry-read-receipt" => {
             let s = Store::open(Path::new(dir))?;
@@ -263,12 +300,19 @@ async fn run() -> Result<()> {
             }
             let lease = offer.dispatch_id.ok_or(Error::Conflict)?;
             let journal = Journal::open(&s.profile_dir(id), id).await?;
-            let receipt = journal
-                .receipt_bound(offer.identity(), &offer.local_digest(lease))
+            let receipt = match journal
+                .receipt_bound(offer.identity(), &offer.supervised_digest(lease))
                 .await?
-                .ok_or(Error::Conflict)?;
+            {
+                Some(r) => r,
+                None => journal
+                    .receipt_bound(offer.identity(), &offer.local_digest(lease))
+                    .await?
+                    .ok_or(Error::Conflict)?,
+            };
             let receipt = roxi_agent::jobs::read::wire(&receipt)?;
             let ack = c.complete_read(&s, id, &access, job, lease, &receipt).await?;
+            journal.mark_reconciled(job).await?;
             println!("{}", serde_json::to_string_pretty(&ack).map_err(|_| Error::Invalid)?);
         }
         [cmd, dir, id] if cmd == "tls-csr" || cmd == "tls-status" => {
@@ -415,7 +459,7 @@ async fn run() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-read-intent DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
+                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-read-intent DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | reconcile-read-receipts DIR PROFILE_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
             );
             return Err(Error::Invalid);
         }
