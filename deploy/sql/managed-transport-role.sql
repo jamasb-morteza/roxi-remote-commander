@@ -25,3 +25,6 @@ GRANT UPDATE ON TABLE devices,device_certificate_pins,device_certificate_approva
 
 -- Intentionally absent: DELETE, DDL, migrations, jobs/queues, revocation audit,
 -- remote execution and filesystem access.
+
+-- PostgreSQL 18: grant row-lock capability without authority-column writes.
+\ir managed-transport-row-lock-grants.sql
