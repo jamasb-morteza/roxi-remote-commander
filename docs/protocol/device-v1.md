@@ -31,3 +31,7 @@ Pure Rust heartbeat DTO, action and session fence service implemented. Six focus
 
 ## RC-05.1 implementation evidence
 See `docs/security/rc-05-device-connections.md`. Isolated TLS 1.3 heartbeat-only relay and persistent per-device sessions now exist, with live socket revocation and reconnection fencing tested against PostgreSQL. No production listener, mTLS deployment or automatic client reconnect loop yet. Independent backoff policy is implemented and tested; full supervisor and reconciliation follow RC-06A. No execution enabled.
+
+## ALPHA-06B.2a — gated managed read lane
+
+A testing-only managed mTLS listener may negotiate `roxi.device.read.v1` instead of `roxi.device.v1`. It retains the existing welcome and heartbeat envelopes; remote_execution_enabled remains false (no general execution). Following the first acknowledged heartbeat, read requests carry session_id, generation, exact next read sequence, unique request_id and a typed command: offer, claim, check, complete or cancel_ack. Replies echo those correlation fields and carry offer, lease, current, cancel_requested, completion or rejected. The read sequence is independent of the heartbeat sequence. A claim signs the exact existing read-intent proof and binds a durable lease to its issuing session. A local trusted operator must explicitly authorize each request and root. No server pushes job payloads. See docs/acceptance/alpha-06b-managed-read-pilot.md for tested scope and remaining gates; this protocol is not enabled on the production listener.

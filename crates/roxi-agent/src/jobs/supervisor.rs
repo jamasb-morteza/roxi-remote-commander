@@ -332,6 +332,10 @@ impl ReadSupervisor {
             let _ = r.cancel.cancel();
         }
     }
+    pub(crate) fn is_active(&self, scope: Scope, id: Uuid) -> bool {
+        self.queued.get(&id).is_some_and(|q| q.request.scope == scope)
+            || self.running.get(&id).is_some_and(|r| r.request.scope == scope)
+    }
     pub fn counts(&self) -> (usize, usize) {
         (self.scheduler.queued(), self.scheduler.running())
     }
@@ -470,6 +474,19 @@ impl ReadSupervisor {
             .await
     }
     /// Call only after a validated server completion ACK for this exact lease.
+    pub(crate) async fn acknowledge_managed(
+        &mut self,
+        scope: Scope,
+        identity: JobIdentity,
+        digest: &str,
+    ) -> Result<()> {
+        if scope.project != identity.project_id || self.is_active(scope, identity.id) {
+            return Err(Error::Conflict);
+        }
+        let journal = self.recover_profile(scope.profile).await?;
+        journal.receipt_bound(identity, digest).await?.ok_or(Error::Conflict)?;
+        journal.mark_reconciled(identity.id).await
+    }
     pub async fn acknowledge(&mut self, scope: Scope, identity: JobIdentity, digest: &str) -> Result<()> {
         if scope.project != identity.project_id || self.fenced.contains(&scope.profile) {
             return Err(Error::Authentication);
@@ -544,6 +561,56 @@ impl ReadSupervisor {
             }
         })
         .await
+    }
+    /// Receipt-only reconnect path over the mTLS read lane.
+    pub async fn reconcile_managed(
+        &mut self,
+        session: &mut crate::connections::managed_read::ManagedReadSession,
+    ) -> Result<ReconciliationReport> {
+        let profile = session.profile();
+        let j = self.recover_profile(profile).await?;
+        let mut report = ReconciliationReport {
+            reconciled: 0,
+            permanently_rejected: 0,
+            deferred: 0,
+            unknown_jobs: j.unknown_jobs().await?,
+        };
+        let mut cursor = None;
+        loop {
+            let page = j.unreconciled_page(cursor, 32).await?;
+            if page.is_empty() {
+                break;
+            }
+            for item in page {
+                let id = item.identity.id;
+                cursor = Some(id);
+                let result = async {
+                    let offer = session.offer(id).await?;
+                    let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
+                    if !matches!(offer.state.as_str(), "claimed" | "succeeded" | "failed" | "cancelled")
+                        || offer.identity() != item.identity
+                        || offer.supervised_digest(dispatch) != item.digest
+                    {
+                        return Err(Error::Authentication);
+                    }
+                    if item.receipt.state == TerminalState::Cancelled {
+                        session.cancel_ack(id, dispatch).await?;
+                    } else {
+                        let receipt = wire(&item.receipt)?;
+                        session.complete(id, dispatch, &receipt).await?;
+                    }
+                    Ok::<(), Error>(())
+                }
+                .await;
+                if result.is_ok() {
+                    j.mark_reconciled(id).await?;
+                    report.reconciled += 1;
+                } else {
+                    report.deferred += 1;
+                }
+            }
+        }
+        Ok(report)
     }
     /// Graceful shutdown drains actual workers; timeout is not proof of termination.
     pub async fn shutdown(&mut self) -> Result<()> {

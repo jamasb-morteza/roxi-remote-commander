@@ -1844,7 +1844,12 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         server_chain(),
         server_key(),
     ));
-    let relay = laravel::task::spawn(gateway::serve_mtls(wss, signer.roots(), server_chain(), server_key()));
+    let relay = laravel::task::spawn(gateway::serve_mtls_read_pilot(
+        wss,
+        signer.roots(),
+        server_chain(),
+        server_key(),
+    ));
     let store = Store::open(&dir.0.join("state")).unwrap();
     let a = User::factory().create().await?;
     let b = User::factory().create().await?;
@@ -2017,6 +2022,139 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     let access_a = client_a.refresh_managed(&store, aid).await.unwrap();
     let access_b = client_b.refresh_managed(&store, bid).await.unwrap();
     assert!(client_b.refresh_managed(&store, aid).await.is_err());
+    // Real mTLS read pilot, with actual PostgreSQL intents and scoped local file reads.
+    use app::domains::{
+        jobs::{
+            actions::{cancel_intent, create_intent, show_receipt},
+            dto::intent::{CreateIntent, Operation},
+        },
+        projects::actions::{create_project, create_workspace, manage_binding, manage_grant, manage_member},
+    };
+    use roxi_agent::{
+        connections::managed_read::ManagedReadSession,
+        jobs::{managed_pilot::ManagedReadPilot, supervisor::ReadSupervisor},
+        scheduler::{Admission, Scope},
+    };
+    let root_a = dir.0.join("workspace-a");
+    let root_b = dir.0.join("workspace-b");
+    fs::create_dir(&root_a).unwrap();
+    fs::create_dir(&root_b).unwrap();
+    fs::write(root_a.join("read.txt"), "alpha scoped result").unwrap();
+    fs::write(root_b.join("read.txt"), "beta scoped result").unwrap();
+    let pa = create_project::execute(a.id, &org, "Read A").await?;
+    let pb = create_project::execute(a.id, &org, "Read B").await?;
+    manage_member::set(a.id, &org, &pb, &b.id.to_string(), "developer").await?;
+    let work_a = create_workspace::execute(a.id, &org, &pa, "A").await?;
+    let work_b = create_workspace::execute(a.id, &org, &pb, "B").await?;
+    let bind_a = manage_binding::create(a.id, &org, &pa, &work_a, da, root_a.to_str().unwrap()).await?;
+    let bind_b = manage_binding::create(a.id, &org, &pb, &work_b, device_b, root_b.to_str().unwrap()).await?;
+    manage_grant::set(a.id, &org, &pa, &bind_a, &a.id.to_string(), "read").await?;
+    manage_grant::set(a.id, &org, &pb, &bind_b, &b.id.to_string(), "read").await?;
+    let read_input = |binding: &str| CreateIntent {
+        binding_id: binding.into(),
+        request_id: Uuid::new_v4().to_string(),
+        operation: Operation::ReadFile {
+            path: "read.txt".into(),
+        },
+    };
+    let ja = create_intent::execute(a.id, &org, &pa, read_input(&bind_a)).await?;
+    let jb = create_intent::execute(b.id, &org, &pb, read_input(&bind_b)).await?;
+    let jid_a = Uuid::parse_str(&ja.id).unwrap();
+    let jid_b = Uuid::parse_str(&jb.id).unwrap();
+    let sa = ManagedReadSession::connect(&store, aid, &access_a, tls_a.clone())
+        .await
+        .unwrap();
+    let sb = ManagedReadSession::connect(&store, bid, &access_b, tls_b.clone())
+        .await
+        .unwrap();
+    let mut pilot = ManagedReadPilot::new(ReadSupervisor::local_read(store).unwrap());
+    assert_eq!(pilot.attach(sa).await.unwrap().reconciled, 0);
+    assert_eq!(pilot.attach(sb).await.unwrap().reconciled, 0);
+    assert!(pilot.offer(aid, jid_b).await.is_err());
+    assert!(pilot.offer(bid, jid_a).await.is_err());
+    let oa = pilot.offer(aid, jid_a).await.unwrap();
+    let ob = pilot.offer(bid, jid_b).await.unwrap();
+    assert!(pilot.approve(aid, oa.clone(), &root_b).await.is_err());
+    pilot.approve(aid, oa, &root_a).await.unwrap();
+    pilot.approve(bid, ob, &root_b).await.unwrap();
+    let admission = Admission {
+        disk_free: Some(1_000_000_000),
+        isolation_verified: true,
+        memory_available: Some(1_000_000_000),
+        min_memory_available: 1,
+    };
+    pilot.tick(admission).await.unwrap();
+    assert_eq!(pilot.counts(), (0, 2));
+    timeout(Duration::from_secs(12), async {
+        while pilot.has_pending() {
+            pilot.tick(admission).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let ra = show_receipt::execute(a.id, &org, &pa, &ja.id).await?;
+    let rb = show_receipt::execute(b.id, &org, &pb, &jb.id).await?;
+    assert!(ra.stdout.contains("alpha scoped result"));
+    assert!(rb.stdout.contains("beta scoped result"));
+    assert!(!ra.stdout.contains("beta scoped result"));
+    assert!(show_receipt::execute(b.id, &org, &pa, &ja.id).await.is_err());
+
+    // Cancellation is nonterminal until the exact agent acknowledges a local terminal receipt.
+    let ca_job = create_intent::execute(a.id, &org, &pa, read_input(&bind_a)).await?;
+    let cb_job = create_intent::execute(b.id, &org, &pb, read_input(&bind_b)).await?;
+    let ca_id = Uuid::parse_str(&ca_job.id).unwrap();
+    let cb_id = Uuid::parse_str(&cb_job.id).unwrap();
+    let ca_offer = pilot.offer(aid, ca_id).await.unwrap();
+    let cb_offer = pilot.offer(bid, cb_id).await.unwrap();
+    pilot.approve(aid, ca_offer.clone(), &root_a).await.unwrap();
+    pilot.approve(bid, cb_offer, &root_b).await.unwrap();
+    assert!(
+        pilot
+            .cancel(
+                Scope {
+                    profile: bid,
+                    project: ca_offer.project_id
+                },
+                ca_id
+            )
+            .is_err()
+    );
+    assert!(cancel_intent::execute(b.id, &org, &pa, &ca_job.id).await.is_err());
+    cancel_intent::execute(a.id, &org, &pa, &ca_job.id).await?;
+    assert_eq!(
+        db::query!("SELECT state FROM remote_job_intents WHERE id=CAST({ca_job.id} AS uuid)")
+            .scalar::<String>()
+            .await?,
+        Some("claimed".into())
+    );
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    timeout(Duration::from_secs(12), async {
+        while pilot.has_pending() {
+            pilot.tick(admission).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db::query!("SELECT state FROM remote_job_intents WHERE id=CAST({ca_job.id} AS uuid)")
+            .scalar::<String>()
+            .await?,
+        Some("cancelled".into())
+    );
+    assert!(show_receipt::execute(a.id, &org, &pa, &ca_job.id).await.is_err());
+    assert!(
+        show_receipt::execute(b.id, &org, &pb, &cb_job.id)
+            .await?
+            .stdout
+            .contains("beta scoped result")
+    );
+    assert_eq!(db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({ca_job.id} AS uuid) AND event IN ('cancel_requested','cancelled')").scalar::<i64>().await?,Some(2));
+    pilot.shutdown().await.unwrap();
+    drop(pilot);
+    let store = Store::open(&dir.0.join("state")).unwrap();
+
     let mut ws_a = connect(addr, tls_a.clone(), access_a.token.as_str()).await;
     let wa = welcome(&mut ws_a).await;
     beat(&mut ws_a, &wa, 1).await;

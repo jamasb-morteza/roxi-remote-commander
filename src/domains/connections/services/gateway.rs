@@ -54,7 +54,7 @@ fn refusal(status: StatusCode) -> ErrorResponse {
 
 /// Only an ephemeral loopback Testing listener may serve this transport prototype.
 pub async fn serve(listener: TcpListener, tls: TlsAcceptor) -> io::Result<()> {
-    serve_inner(listener, tls, false).await
+    serve_inner(listener, tls, false, false).await
 }
 
 /// Mutual TLS is mandatory here. Construct the verifier ourselves, so a caller cannot
@@ -65,6 +65,29 @@ pub async fn serve_mtls(
     roots: rustls::RootCertStore,
     server_chain: Vec<CertificateDer<'static>>,
     server_key: PrivateKeyDer<'static>,
+) -> io::Result<()> {
+    serve_mtls_inner(listener, roots, server_chain, server_key, false).await
+}
+
+/// Explicit test-only listener. Production does not advertise the read lane.
+pub async fn serve_mtls_read_pilot(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+) -> io::Result<()> {
+    if laravel::config().app.env.as_str() != "testing" {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read pilot disabled"));
+    }
+    serve_mtls_inner(listener, roots, server_chain, server_key, true).await
+}
+#[allow(deprecated)]
+async fn serve_mtls_inner(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+    read_pilot: bool,
 ) -> io::Result<()> {
     let invalid = |_| io::Error::new(io::ErrorKind::InvalidInput, "invalid mTLS configuration");
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -79,10 +102,15 @@ pub async fn serve_mtls(
         .map_err(invalid)?;
     config.send_tls13_tickets = 0;
     config.max_early_data_size = 0;
-    serve_inner(listener, TlsAcceptor::from(Arc::new(config)), true).await
+    serve_inner(listener, TlsAcceptor::from(Arc::new(config)), true, read_pilot).await
 }
 
-async fn serve_inner(listener: TcpListener, tls: TlsAcceptor, require_certificate: bool) -> io::Result<()> {
+async fn serve_inner(
+    listener: TcpListener,
+    tls: TlsAcceptor,
+    require_certificate: bool,
+    read_pilot: bool,
+) -> io::Result<()> {
     if !(laravel::config().app.env.as_str() == "testing"
         || (require_certificate && crate::config::managed_transport::production_enabled()))
         || !listener.local_addr()?.ip().is_loopback()
@@ -97,13 +125,13 @@ async fn serve_inner(listener: TcpListener, tls: TlsAcceptor, require_certificat
         tokio::select! {
          accepted=listener.accept(), if connections.len()<MAX_CONNECTIONS=>{
           let (stream,peer)=accepted?;
-          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone(),require_certificate));}
+          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone(),require_certificate,read_pilot));}
          },
          _=connections.next(), if !connections.is_empty()=>{},
         }
     }
 }
-async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certificate: bool) {
+async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certificate: bool, read_pilot: bool) {
     let Ok(Ok(stream)) = timeout(IO_TIMEOUT, tls.accept(stream)).await else {
         return;
     };
@@ -121,6 +149,7 @@ async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certific
         _ => return,
     };
     let mut token = None;
+    let mut negotiated_read = false;
     let config = WebSocketConfig::default()
         .read_buffer_size(4096)
         .write_buffer_size(4096)
@@ -135,12 +164,12 @@ async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certific
             {
                 return Err(refusal(StatusCode::FORBIDDEN));
             }
-            if req
+            let protocol = req
                 .headers()
                 .get("sec-websocket-protocol")
-                .and_then(|v| v.to_str().ok())
-                != Some(SUBPROTOCOL)
-            {
+                .and_then(|v| v.to_str().ok());
+            negotiated_read = read_pilot && fingerprint.is_some() && protocol == Some("roxi.device.read.v1");
+            if protocol != Some(SUBPROTOCOL) && !negotiated_read {
                 return Err(refusal(StatusCode::BAD_REQUEST));
             }
             let Some(value) = req
@@ -158,8 +187,14 @@ async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certific
                 return Err(refusal(StatusCode::UNAUTHORIZED));
             }
             token = Some(value.to_owned());
-            resp.headers_mut()
-                .insert("sec-websocket-protocol", HeaderValue::from_static(SUBPROTOCOL));
+            resp.headers_mut().insert(
+                "sec-websocket-protocol",
+                HeaderValue::from_static(if negotiated_read {
+                    "roxi.device.read.v1"
+                } else {
+                    SUBPROTOCOL
+                }),
+            );
             Ok(resp)
         },
         Some(config),
@@ -181,12 +216,17 @@ async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certific
     };
     drop(token);
     tracing::info!(target:"roxi::connection",device_id=%session.device_id,session_id=%session.session_id,generation=session.generation,"device_session_opened");
-    let reason = run_session(&mut socket, &session).await;
+    let reason = run_session(
+        &mut socket,
+        &session,
+        if negotiated_read { fingerprint.as_deref() } else { None },
+    )
+    .await;
     let _ = timeout(IO_TIMEOUT, session_liveness::close(&session, reason)).await;
     let _ = timeout(IO_TIMEOUT, socket.close(None)).await;
     tracing::info!(target:"roxi::connection",device_id=%session.device_id,session_id=%session.session_id,reason,"device_session_closed");
 }
-async fn run_session(socket: &mut Socket, s: &SessionIdentity) -> &'static str {
+async fn run_session(socket: &mut Socket, s: &SessionIdentity, read_peer: Option<&str>) -> &'static str {
     let Ok(session_id) = Uuid::parse_str(&s.session_id) else {
         return "protocol_error";
     };
@@ -217,6 +257,7 @@ async fn run_session(socket: &mut Socket, s: &SessionIdentity) -> &'static str {
     check.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut window = Instant::now();
     let mut messages = 0u32;
+    let mut read_sequence = 0u64;
     loop {
         tokio::select! {
          biased;
@@ -230,6 +271,25 @@ async fn run_session(socket: &mut Socket, s: &SessionIdentity) -> &'static str {
           match incoming {
            Some(Ok(Message::Text(text)))=>{
             if !fence.is_online(Instant::now()){return "timeout";}
+            if let Some(peer)=read_peer {
+                use crate::domains::jobs::dto::managed_read::{Request,Reply,Outcome};
+                if let Ok(req)=serde_json::from_str::<Request>(&text) {
+                    if req.session_id!=session_id || req.generation!=generation || req.request_id.is_nil()
+                        || read_sequence.checked_add(1)!=Some(req.sequence) || fence.last_sequence()==0 {
+                        return "protocol_error";
+                    }
+                    read_sequence=req.sequence;
+                    let result=match timeout(IO_TIMEOUT,crate::domains::jobs::actions::managed_read::execute(s,peer,req.command)).await {
+                        Ok(Ok(outcome))=>outcome,
+                        Ok(Err(_))=>Outcome::Rejected,
+                        Err(_)=>return "transport_error",
+                    };
+                    let reply=Reply{session_id,generation,sequence:read_sequence,request_id:req.request_id,result};
+                    let Ok(reply)=serde_json::to_string(&reply) else{return "protocol_error"};
+                    if reply.len()>MAX_FRAME_BYTES || !matches!(timeout(IO_TIMEOUT,socket.send(Message::Text(reply.into()))).await,Ok(Ok(()))){return "transport_error";}
+                    continue;
+                }
+            }
             let Ok(mut frame)=serde_json::from_str::<Heartbeat>(&text) else{return "protocol_error"};
             if fence.accept(frame,generation,Instant::now()).is_err(){return "protocol_error";}
             let Ok(sequence)=i64::try_from(frame.sequence) else{return "protocol_error"};

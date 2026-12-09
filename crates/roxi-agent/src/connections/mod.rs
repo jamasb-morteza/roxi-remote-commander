@@ -8,3 +8,5 @@ pub mod tls;
 pub mod managed_tls;
 
 pub mod bootstrap;
+
+pub mod managed_read;

@@ -1,0 +1,5 @@
+use laravel::db::{self,AnyTransaction};
+pub async fn migrate(tx:&mut AnyTransaction<'_>)->laravel::Result<()> {
+    db::query!(tx,"ALTER TABLE remote_job_intents ADD COLUMN managed_session_id uuid, ADD COLUMN cancel_requested_at timestamptz, DROP CONSTRAINT remote_job_intents_lease_check, ADD CONSTRAINT remote_job_intents_lease_check CHECK(((state IN ('claimed','succeeded','failed','unknown')) OR (state='cancelled' AND managed_session_id IS NOT NULL))=(dispatch_id IS NOT NULL AND claimed_at IS NOT NULL AND lease_expires_at IS NOT NULL)), ADD CONSTRAINT remote_job_intents_managed_session_check CHECK(managed_session_id IS NULL OR dispatch_id IS NOT NULL), ADD CONSTRAINT remote_job_intents_cancel_request_check CHECK(cancel_requested_at IS NULL OR managed_session_id IS NOT NULL); ALTER TABLE remote_job_intent_events DROP CONSTRAINT remote_job_intent_events_event_check, ADD CONSTRAINT remote_job_intent_events_event_check CHECK(event IN ('created','cancelled','claimed','succeeded','failed','unknown','cancel_requested'));").unprepared().await?;
+    Ok(())
+}
