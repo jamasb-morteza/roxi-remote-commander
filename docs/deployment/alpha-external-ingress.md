@@ -88,4 +88,6 @@ The script:
 
 It leaves MCP_HTTP=false, MCP_ALLOW_WRITES=false and ROXI_MANAGED_TRANSPORT_ENABLED=0. It does not restart Caddy or modify other sites. The Root private key is never used on joolio-dev.
 
+The first client host, morteza-omarchi, is prepared: its clean project clone was fast-forwarded to 9203cac and the Agent was rebuilt with deploy/scripts/install-agent-user.sh --build. The installed binary reports 0.1.0, SHA-256 3b960bd7ed85110ff574708a349eadf024f9a8ffc36a96842a427fec24071791. Its user unit is installed but inactive; the private state directory is empty. No enrollment key, profile or certificate has been created yet.
+
 After successful activation, the remaining acceptance is a real Agent enrollment and browser approval, certificate issuance, explicit profile enablement, authenticated mTLS connection/heartbeat/reconnect and a test from a genuinely off-LAN client (e.g. mobile tethering). Remote execution and public MCP remain disabled.
