@@ -29,7 +29,7 @@ async fn load(actor: u64, org: &str, project: &str, id: &str, include_receipt: b
         LEFT JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id
         WHERE j.organization_id=CAST({org} AS uuid) AND j.project_id=CAST({project} AS uuid) AND j.id=CAST({id} AS uuid) AND j.actor_id={actor}
         AND j.project_target IS NOT NULL AND u.email_verified_at IS NOT NULL AND b.state='pending' AND d.revoked_at IS NULL AND p.revoked_at IS NULL
-        AND (g.capability='read' OR (g.capability='execute' AND m.role IN ('owner','developer')))").select_one_as().await?.or_abort(404)
+        AND (g.capability='read' OR (g.capability IN ('execute','write') AND m.role IN ('owner','developer')))").select_one_as().await?.or_abort(404)
 }
 
 #[derive(Debug, Serialize)]

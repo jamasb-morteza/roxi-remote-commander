@@ -77,7 +77,7 @@ pub async fn get(actor: u64, org: &str, selector: &str) -> laravel::Result<Proje
         LEFT JOIN project_machine_context c ON c.organization_id=b.organization_id AND c.project_id=b.project_id AND c.device_id=b.device_id
         WHERE b.organization_id=CAST({org} AS uuid) AND b.project_id=CAST({id} AS uuid) AND g.user_id={actor}
         AND u.email_verified_at IS NOT NULL AND b.state='pending' AND d.revoked_at IS NULL AND p.revoked_at IS NULL
-        AND (g.capability='read' OR (g.capability='execute' AND m.role IN ('owner','developer')))
+        AND (g.capability='read' OR (g.capability IN ('execute','write') AND m.role IN ('owner','developer')))
         ORDER BY d.id,w.name,w.id,b.id LIMIT 201").select_as().await?;
     if rows.len() > MAX_BINDINGS {
         return Err(laravel::abort_with(422, "project_context_limit_exceeded"));

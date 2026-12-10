@@ -810,3 +810,356 @@ async fn mcp_project_discovery_requires_scoped_authenticated_fixture_actor(_app:
     allowed.tool("start_process", json!({})).await.assert_has_errors();
     Ok(())
 }
+
+#[laravel::test]
+async fn filesystem_mutation_admission_is_explicit_scoped_and_never_read_dispatchable(
+    _app: Application,
+) -> laravel::Result<()> {
+    use app::domains::{
+        devices::services::enrollment_crypto as crypto,
+        jobs::{
+            actions::{cancel_intent, create_intent, create_project_intent, get_project_job, read_lease},
+            dto::intent::{CreateIntent, Operation},
+        },
+        projects::{
+            actions::manage_machine,
+            dto::context::{MachineContextInput, TargetSelector},
+        },
+        quota::actions::request_quota,
+    };
+    let owner = User::factory().create().await?;
+    let developer = User::factory().create().await?;
+    let outsider = User::factory().create().await?;
+    let o = org(&owner, "Mutation QA").await?;
+    member(&o, &developer).await?;
+    let p = create_project::execute(owner.id, &o, "Mutation source").await?;
+    manage_member::set(owner.id, &o, &p, &developer.id.to_string(), "developer").await?;
+    let w = create_workspace::execute(owner.id, &o, &p, "Source").await?;
+    let token = "9c".repeat(32);
+    let digest = crypto::digest_hex(&token);
+    let (d, _) = connected_device(&o, &owner, &digest).await?;
+    let b = manage_binding::create(owner.id, &o, &p, &w, &d, "/opt/mutation-qa").await?;
+    manage_machine::set(
+        owner.id,
+        &o,
+        &p,
+        MachineContextInput {
+            device_id: d,
+            alias: "dev".into(),
+            machine_role: "development".into(),
+            environment: "testing".into(),
+            description: None,
+        },
+    )
+    .await?;
+    let target = TargetSelector {
+        machine: "dev".into(),
+        workspace: Some(w.clone()),
+    };
+    let request = uuid::Uuid::new_v4().to_string();
+    let write = Operation::WriteFile {
+        path: "src/a.txt".into(),
+        expected_revision: None,
+        content: "fixture write".into(),
+    };
+    let before = request_quota::own_usage(developer.id, &o).await?.used;
+    for capability in ["read", "execute"] {
+        manage_grant::set(owner.id, &o, &p, &b, &developer.id.to_string(), capability).await?;
+        assert!(
+            create_project_intent::execute(developer.id, &o, &p, target.clone(), request.clone(), write.clone())
+                .await
+                .is_err()
+        );
+    }
+    assert!(
+        create_project_intent::execute(owner.id, &o, &p, target.clone(), request.clone(), write.clone())
+            .await
+            .is_err()
+    );
+    manage_grant::set(owner.id, &o, &p, &b, &developer.id.to_string(), "write").await?;
+    assert!(
+        create_project_intent::execute(outsider.id, &o, &p, target.clone(), request.clone(), write.clone())
+            .await
+            .is_err()
+    );
+    assert!(
+        create_intent::execute(
+            developer.id,
+            &o,
+            &p,
+            CreateIntent {
+                binding_id: b.clone(),
+                request_id: request.clone(),
+                operation: write.clone()
+            }
+        )
+        .await
+        .is_err()
+    );
+    for operation in [
+        Operation::WriteFile {
+            path: "../outside".into(),
+            expected_revision: None,
+            content: "x".into(),
+        },
+        Operation::WriteFile {
+            path: "src/a".into(),
+            expected_revision: Some("invalid".into()),
+            content: "x".into(),
+        },
+        Operation::WriteFile {
+            path: "src/a".into(),
+            expected_revision: None,
+            content: "x".repeat(16384),
+        },
+        Operation::EditFile {
+            path: "src/a".into(),
+            expected_revision: "a".repeat(64),
+            old_text: "".into(),
+            new_text: "x".into(),
+        },
+    ] {
+        assert!(
+            create_project_intent::execute(developer.id, &o, &p, target.clone(), request.clone(), operation)
+                .await
+                .is_err()
+        );
+    }
+    assert_eq!(request_quota::own_usage(developer.id, &o).await?.used, before);
+    let device = app::domains::projects::actions::project_context::resolve(developer.id, &o, &p, &target)
+        .await?
+        .device_id;
+    manage_machine::set(
+        owner.id,
+        &o,
+        &p,
+        MachineContextInput {
+            device_id: device.clone(),
+            alias: "dev".into(),
+            machine_role: "development".into(),
+            environment: "production".into(),
+            description: None,
+        },
+    )
+    .await?;
+    assert!(
+        create_project_intent::execute(developer.id, &o, &p, target.clone(), request.clone(), write.clone())
+            .await
+            .is_err()
+    );
+    manage_machine::set(
+        owner.id,
+        &o,
+        &p,
+        MachineContextInput {
+            device_id: device,
+            alias: "dev".into(),
+            machine_role: "development".into(),
+            environment: "testing".into(),
+            description: None,
+        },
+    )
+    .await?;
+    let first =
+        create_project_intent::execute(developer.id, &o, &p, target.clone(), request.clone(), write.clone()).await?;
+    assert_eq!(first.intent.state, "pending_approval");
+    assert_eq!(first.target.workspace.requested_capability, "write");
+    let retry =
+        create_project_intent::execute(developer.id, &o, &p, target.clone(), request.clone(), write.clone()).await?;
+    assert_eq!(retry.intent.id, first.intent.id);
+    let changed = Operation::EditFile {
+        path: "src/a.txt".into(),
+        expected_revision: "b".repeat(64),
+        old_text: "fixture".into(),
+        new_text: "new".into(),
+    };
+    assert!(
+        create_project_intent::execute(developer.id, &o, &p, target.clone(), request.clone(), changed.clone())
+            .await
+            .is_err()
+    );
+    let edit = create_project_intent::execute(
+        developer.id,
+        &o,
+        &p,
+        target.clone(),
+        uuid::Uuid::new_v4().to_string(),
+        changed.clone(),
+    )
+    .await?;
+    // Ensure the two independently compiled wire DTOs serialize identically.
+    for op in [write.clone(), changed] {
+        let wire = serde_json::to_string(&op).unwrap();
+        let native: roxi_agent::filesystem::Mutation = serde_json::from_str(&wire).unwrap();
+        assert_eq!(wire, serde_json::to_string(&native).unwrap());
+        assert!(serde_json::from_str::<roxi_agent::jobs::read::Operation>(&wire).is_err());
+    }
+    let id = &first.intent.id;
+    assert!(read_lease::offer(&token, id).await.is_err());
+    assert!(read_lease::claim(&token, id, &"0".repeat(128)).await.is_err());
+    let direct=db::transaction(async |tx|{
+        db::query!(tx,"UPDATE remote_job_intents SET state='claimed',dispatch_id=gen_random_uuid(),claimed_at=clock_timestamp(),lease_expires_at=clock_timestamp()+interval '120 seconds' WHERE id=CAST({id} AS uuid)").update().await?;
+        Ok(())
+    }).await;
+    assert!(direct.is_err(), "DB mutation dispatch fence");
+    assert_eq!(
+        get_project_job::status(developer.id, &o, &p, id).await?.state,
+        "pending_approval"
+    );
+    // A read against the very same binding remains operational.
+    let read = create_project_intent::execute(
+        developer.id,
+        &o,
+        &p,
+        target.clone(),
+        uuid::Uuid::new_v4().to_string(),
+        Operation::ReadFile {
+            path: "src/a.txt".into(),
+        },
+    )
+    .await?;
+    assert!(read_lease::offer(&token, &read.intent.id).await.is_ok());
+    cancel_intent::execute(developer.id, &o, &p, &edit.intent.id).await?;
+    assert_eq!(
+        get_project_job::status(developer.id, &o, &p, &edit.intent.id)
+            .await?
+            .state,
+        "cancelled"
+    );
+    assert_eq!(request_quota::own_usage(developer.id, &o).await?.used, before + 3);
+    let edit_id = &edit.intent.id;
+    let events=db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({edit_id} AS uuid)").scalar::<String>().await?.unwrap();
+    assert_eq!(events, "created,cancelled");
+
+    manage_member::set(owner.id, &o, &p, &developer.id.to_string(), "viewer").await?;
+    assert!(
+        manage_grant::set(owner.id, &o, &p, &b, &developer.id.to_string(), "write")
+            .await
+            .is_err()
+    );
+    assert!(
+        create_project_intent::execute(developer.id, &o, &p, target, request, write)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "mcp-for-laravel-rust")]
+fn mutation_mcp_app() -> Application {
+    app::testing::configure()
+        .with_envs([
+            ("APP_URL", "https://roxi.example.invalid"),
+            ("MCP_HTTP", "true"),
+            ("MCP_ALLOW_WRITES", "true"),
+            ("MCP_TOKEN", ""),
+            ("MCP_TOKENS", ""),
+            ("MCP_AUTHORIZATION_SERVERS", ""),
+            ("MCP_PATH", "/mcp"),
+            ("ROXI_MCP_OAUTH_TEST_ENABLED", "false"),
+        ])
+        .create()
+}
+
+#[cfg(feature = "mcp-for-laravel-rust")]
+#[laravel::test(app=mutation_mcp_app)]
+async fn authenticated_mcp_mutation_intents_require_dedicated_scope_and_write_grant(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::domains::{
+        identity::actions::mcp_pilot,
+        projects::{actions::manage_machine, dto::context::MachineContextInput},
+        quota::actions::request_quota,
+    };
+    use serde_json::{Value, json};
+    let owner = User::factory().create().await?;
+    let o = org(&owner, "MCP mutation QA").await?;
+    let p = create_project::execute(owner.id, &o, "Source project").await?;
+    let w = create_workspace::execute(owner.id, &o, &p, "Source").await?;
+    let (d, _) = connected_device(&o, &owner, &"95".repeat(32)).await?;
+    let b = manage_binding::create(owner.id, &o, &p, &w, &d, "/opt/mutation-mcp-qa").await?;
+    manage_machine::set(
+        owner.id,
+        &o,
+        &p,
+        MachineContextInput {
+            device_id: d,
+            alias: "dev".into(),
+            machine_role: "development".into(),
+            environment: "testing".into(),
+            description: None,
+        },
+    )
+    .await?;
+    let write_token = mcp_pilot::issue_mutation(owner.id, &o, 600).await?;
+    let old_token = mcp_pilot::issue(owner.id, &o, true, 600).await?;
+    let readonly = mcp_pilot::issue(owner.id, &o, false, 600).await?;
+    let foreign_org = org(&owner, "Another org").await?;
+    let foreign = mcp_pilot::issue_mutation(owner.id, &foreign_org, 600).await?;
+    app::mcp::tools::mutation_pilot::register();
+    let endpoint = "/api/mcp/filesystem-mutations";
+    let args = json!({"organization_id":o,"project":p,"machine":"dev","workspace":"Source","request_id":uuid::Uuid::new_v4().to_string(),"path":"src/a.txt","content":"fixture-only-text"});
+    let rpc = |name: &str, args: Value| json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}});
+    let call = async |token: &str, name: &str, args: Value| {
+        app.post(endpoint)
+            .header("authorization", format!("Bearer {token}"))
+            .json(rpc(name, args))
+            .await
+    };
+    let denied = |response: &laravel::testing::TestResponse| {
+        // Depending on whether the endpoint or tool denies, the transport
+        // hides the endpoint or sends an RPC error. Never accept a structured pending intent.
+        let body = response.text();
+        assert!(!body.contains("pending_approval"));
+    };
+    let before = request_quota::own_usage(owner.id, &o).await?.used;
+    app.post(endpoint)
+        .json(rpc("write_file", args.clone()))
+        .await
+        .assert_status(404);
+    manage_grant::set(owner.id, &o, &p, &b, &owner.id.to_string(), "read").await?;
+    denied(&call(&write_token, "write_file", args.clone()).await);
+    manage_grant::set(owner.id, &o, &p, &b, &owner.id.to_string(), "write").await?;
+    for token in [&old_token, &readonly, &foreign] {
+        denied(&call(token, "write_file", args.clone()).await);
+    }
+    let list = app
+        .post(endpoint)
+        .header("authorization", format!("Bearer {write_token}"))
+        .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .await;
+    list.assert_ok();
+    assert!(
+        list.json()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "write_file")
+    );
+    let first = call(&write_token, "write_file", args.clone()).await;
+    first.assert_ok();
+    let result = first.json();
+    let job = result["result"]["structuredContent"]["intent"]["id"].as_str().unwrap();
+    assert_eq!(
+        result["result"]["structuredContent"]["intent"]["state"],
+        "pending_approval"
+    );
+    assert!(!first.text().contains("fixture-only-text"));
+    let retry = call(&write_token, "write_file", args.clone()).await;
+    assert_eq!(retry.json()["result"]["structuredContent"]["intent"]["id"], job);
+    let mut conflicting = args.clone();
+    conflicting["content"] = json!("changed fixture");
+    denied(&call(&write_token, "write_file", conflicting).await);
+    let edit = json!({"organization_id":o,"project":p,"machine":"dev","workspace":"Source","request_id":uuid::Uuid::new_v4().to_string(),"path":"src/a.txt","expected_revision":"a".repeat(64),"old_text":"old","new_text":"new"});
+    let edited = call(&write_token, "edit_file", edit).await;
+    edited.assert_ok();
+    assert_eq!(
+        edited.json()["result"]["structuredContent"]["intent"]["state"],
+        "pending_approval"
+    );
+    assert_eq!(request_quota::own_usage(owner.id, &o).await?.used, before + 2);
+    let id = mcp_pilot::authenticate(&write_token).await?.unwrap().id;
+    mcp_pilot::revoke(owner.id, &o, &id).await?;
+    call(&write_token, "write_file", args).await.assert_status(404);
+    Ok(())
+}

@@ -111,3 +111,113 @@ fn cooperative_concurrent_replace_has_one_winner() {
     });
     assert!(["a", "b"].contains(&ws.read("a").unwrap().content.as_str()));
 }
+
+#[test]
+fn typed_mutation_preserves_revision_and_rejects_ambiguous_edits() {
+    use roxi_agent::{Error, filesystem::Mutation};
+    let temp = tempfile::tempdir().unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let ws = Workspace::open(temp.path()).unwrap();
+    let first = Mutation::WriteFile {
+        path: "a.txt".into(),
+        expected_revision: None,
+        content: "سلام\nhello\n".into(),
+    }
+    .apply_local(&ws)
+    .unwrap();
+    let changed = Mutation::EditFile {
+        path: "a.txt".into(),
+        expected_revision: first.revision.clone(),
+        old_text: "سلام".into(),
+        new_text: "درود".into(),
+    }
+    .apply_local(&ws)
+    .unwrap();
+    assert_eq!(ws.read("a.txt").unwrap().content, "درود\nhello\n");
+    assert_eq!(ws.read("a.txt").unwrap().revision, changed.revision);
+    assert!(matches!(
+        ws.replace_text_local("a.txt", &first.revision, "hello", "bye"),
+        Err(Error::Conflict)
+    ));
+    assert!(matches!(
+        ws.replace_text_local("a.txt", &changed.revision, "missing", "bye"),
+        Err(Error::Conflict)
+    ));
+    assert!(ws.replace_text_local("a.txt", &changed.revision, "", "bye").is_err());
+    let first = ws.edit_local("ambiguous", None, "aaa سلام سلام").unwrap();
+    for old in ["aa", "سلام"] {
+        assert!(matches!(
+            ws.replace_text_local("ambiguous", &first.revision, old, "x"),
+            Err(Error::Conflict)
+        ));
+    }
+    assert_eq!(ws.read("ambiguous").unwrap().revision, first.revision);
+    assert!(matches!(
+        ws.replace_text_local("a.txt", &changed.revision, "hello", &"x".repeat(1024 * 1024)),
+        Err(Error::Capacity)
+    ));
+    assert_eq!(ws.read("a.txt").unwrap().revision, changed.revision);
+    assert!(
+        serde_json::from_str::<Mutation>(r#"{"kind":"edit_file","path":"a","old_text":"a","new_text":"b"}"#).is_err()
+    );
+    assert!(
+        serde_json::from_str::<Mutation>(
+            r#"{"kind":"write_file","path":"a","expected_revision":null,"content":"a","root":"/"}"#
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn typed_local_cli_writes_and_edits_real_files_without_echoing_content() {
+    use serde_json::{Value, json};
+    use std::{
+        io::Write,
+        os::unix::fs::PermissionsExt,
+        process::{Command, Stdio},
+    };
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let run = |request: Value| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+            .arg("mutate-file-local")
+            .arg(temp.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(request.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let create =
+        run(json!({"kind":"write_file","path":"file.txt","expected_revision":null,"content":"private fixture"}));
+    assert!(create.status.success());
+    assert!(!String::from_utf8_lossy(&create.stdout).contains("private fixture"));
+    let receipt: Value = serde_json::from_slice(&create.stdout).unwrap();
+    let revision = receipt["revision"].as_str().unwrap();
+    let edit = run(
+        json!({"kind":"edit_file","path":"file.txt","expected_revision":revision,"old_text":"private","new_text":"updated"}),
+    );
+    assert!(edit.status.success());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+        "updated fixture"
+    );
+    let conflict = run(json!({"kind":"write_file","path":"file.txt","expected_revision":revision,"content":"stale"}));
+    assert!(!conflict.status.success());
+    assert_eq!(
+        fs::read_to_string(temp.path().join("file.txt")).unwrap(),
+        "updated fixture"
+    );
+    let oversized = run(json!({"kind":"write_file","path":"large.txt","content":"a".repeat(16384)}));
+    assert!(!oversized.status.success());
+    assert!(!temp.path().join("large.txt").exists());
+    assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
+}

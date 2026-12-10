@@ -17,6 +17,8 @@ pub enum Error {
     Capacity,
     #[error("conflicting state")]
     Conflict,
+    #[error("file mutation may have committed; durability is uncertain, re-read before retrying")]
+    MutationOutcomeUnknown,
     #[error("sandbox command did not complete successfully; see JSON receipt")]
     ProcessExited,
     #[error("transport unavailable")]

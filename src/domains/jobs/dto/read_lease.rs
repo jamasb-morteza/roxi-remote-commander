@@ -37,6 +37,7 @@ impl OfferRow {
     pub fn offer(&self) -> laravel::Result<ReadOffer> {
         let operation: Operation = serde_json::from_str(&self.operation_json).map_err(|_| laravel::abort(500))?;
         operation.validate()?;
+        laravel::abort_unless(!operation.is_mutation(), 404)?;
         let body = serde_json::to_string(&operation).map_err(|_| laravel::abort(500))?;
         laravel::abort_unless(crypto::digest_hex(&body) == self.operation_digest, 409)?;
         Ok(ReadOffer {

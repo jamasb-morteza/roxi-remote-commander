@@ -25,6 +25,19 @@ pub(crate) async fn execute_with_target(
         validate_id(id)?;
     }
     input.operation.validate()?;
+    let mutation = input.operation.is_mutation();
+    // Pending mutation contracts are available only in the isolated
+    // development path. No unscoped legacy submission or dispatch.
+    if mutation {
+        laravel::abort_unless(
+            laravel::config().app.env.as_str() == "testing"
+                && target.is_some_and(|t| {
+                    t.workspace.requested_capability == "write"
+                        && matches!(t.environment.as_deref(), Some("development" | "testing"))
+                }),
+            404,
+        )?;
+    }
     let operation = serde_json::to_string(&input.operation).map_err(|_| laravel::abort(422))?;
     laravel::abort_if(operation.len() > 16384, 422)?;
     let digest = crypto::digest_hex(&operation);
@@ -35,7 +48,7 @@ pub(crate) async fn execute_with_target(
     let request = &request.to_string();
     db::transaction(async |tx|{
   // Serialize all submissions to a binding. Read grants and membership are explicit, not inferred from ownership.
-  let device=db::query!(tx,"SELECT b.device_id::text FROM workspace_device_bindings b JOIN workspace_grants g ON g.binding_id=b.id AND g.organization_id=b.organization_id AND g.project_id=b.project_id JOIN project_memberships m ON m.project_id=b.project_id AND m.organization_id=b.organization_id AND m.user_id=g.user_id JOIN users u ON u.id=g.user_id JOIN devices d ON d.id=b.device_id AND d.organization_id=b.organization_id WHERE b.id=CAST({binding} AS uuid) AND b.organization_id=CAST({org} AS uuid) AND b.project_id=CAST({project} AS uuid) AND b.state='pending' AND g.user_id={actor} AND u.email_verified_at IS NOT NULL AND d.revoked_at IS NULL FOR UPDATE OF b FOR SHARE OF g,m,u,d").scalar::<String>().await?.or_abort(404)?;
+  let device=db::query!(tx,"SELECT b.device_id::text FROM workspace_device_bindings b JOIN workspace_grants g ON g.binding_id=b.id AND g.organization_id=b.organization_id AND g.project_id=b.project_id JOIN project_memberships m ON m.project_id=b.project_id AND m.organization_id=b.organization_id AND m.user_id=g.user_id JOIN users u ON u.id=g.user_id JOIN devices d ON d.id=b.device_id AND d.organization_id=b.organization_id WHERE b.id=CAST({binding} AS uuid) AND b.organization_id=CAST({org} AS uuid) AND b.project_id=CAST({project} AS uuid) AND b.state='pending' AND g.user_id={actor} AND u.email_verified_at IS NOT NULL AND d.revoked_at IS NULL AND (NOT {mutation} OR (g.capability='write' AND m.role IN ('owner','developer'))) FOR UPDATE OF b FOR SHARE OF g,m,u,d").scalar::<String>().await?.or_abort(404)?;
   if let Some(target)=target {laravel::abort_unless(target.device_id==device && target.workspace.binding_id==*binding && target.organization_id==org && target.project_id==project,409)?;}
   request_quota::lock(tx,org,actor).await?;
   let prior:Option<Intent>=db::query!(tx,"SELECT id::text AS id,state,binding_id::text AS binding_id,request_id::text AS request_id,operation_digest,project_target FROM remote_job_intents WHERE organization_id=CAST({org} AS uuid) AND project_id=CAST({project} AS uuid) AND actor_id={actor} AND request_id=CAST({request} AS uuid)").select_one_as().await?;

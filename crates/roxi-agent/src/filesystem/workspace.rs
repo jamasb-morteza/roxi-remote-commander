@@ -257,11 +257,14 @@ pub struct EditReceipt {
 struct Staged<'a> {
     parent: &'a File,
     name: CString,
+    armed: bool,
 }
 impl Drop for Staged<'_> {
     fn drop(&mut self) {
-        unsafe {
-            libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0);
+        if self.armed {
+            unsafe {
+                libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0);
+            }
         }
     }
 }
@@ -358,9 +361,10 @@ impl Workspace {
         if fd < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let staged = Staged {
+        let mut staged = Staged {
             parent: &parent,
             name: temp,
+            armed: true,
         };
         let mut f = unsafe { File::from_raw_fd(fd) };
         f.write_all(content.as_bytes())?;
@@ -394,10 +398,16 @@ impl Workspace {
             )
         };
         if result != 0 {
-            return Err(std::io::Error::last_os_error().into());
+            let error = std::io::Error::last_os_error();
+            return Err(if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Error::Conflict
+            } else {
+                error.into()
+            });
         }
-        // A failure here means the rename happened but durability is uncertain. Caller must re-read.
-        parent.sync_all()?;
+        staged.armed = false;
+        // The rename is visible; a failed directory sync is not an ordinary failure.
+        parent.sync_all().map_err(|_| Error::MutationOutcomeUnknown)?;
         Ok(EditReceipt {
             path: path.into(),
             bytes: content.len(),

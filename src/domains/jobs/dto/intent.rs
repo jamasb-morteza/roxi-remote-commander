@@ -10,10 +10,29 @@ pub struct CreateIntent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
-    ReadFile { path: String },
-    SearchFiles { paths: Vec<String>, query: String },
+    ReadFile {
+        path: String,
+    },
+    SearchFiles {
+        paths: Vec<String>,
+        query: String,
+    },
+    WriteFile {
+        path: String,
+        expected_revision: Option<String>,
+        content: String,
+    },
+    EditFile {
+        path: String,
+        expected_revision: String,
+        old_text: String,
+        new_text: String,
+    },
 }
 impl Operation {
+    pub fn is_mutation(&self) -> bool {
+        matches!(self, Self::WriteFile { .. } | Self::EditFile { .. })
+    }
     pub fn validate(&self) -> laravel::Result<()> {
         let valid = |p: &str| {
             !p.is_empty()
@@ -21,7 +40,30 @@ impl Operation {
                 && !p.chars().any(char::is_control)
                 && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
         };
+        let revision = |r: &str| r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
         match self {
+            Self::WriteFile {
+                path,
+                expected_revision,
+                content,
+            } => laravel::abort_unless(
+                valid(path) && expected_revision.as_deref().is_none_or(revision) && content.len() <= 16384,
+                422,
+            ),
+            Self::EditFile {
+                path,
+                expected_revision,
+                old_text,
+                new_text,
+            } => laravel::abort_unless(
+                valid(path)
+                    && revision(expected_revision)
+                    && !old_text.is_empty()
+                    && old_text != new_text
+                    && old_text.len() <= 16384
+                    && new_text.len() <= 16384,
+                422,
+            ),
             Self::ReadFile { path } => laravel::abort_unless(valid(path), 422),
             Self::SearchFiles { paths, query } => laravel::abort_unless(
                 !paths.is_empty()

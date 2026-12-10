@@ -31,11 +31,15 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
     if p.can_submit {
         caller = caller.allow(["jobs.submit", "jobs.cancel"]);
     }
+    if p.can_submit && mcp_pilot::may_mutate(&p.id).await.ok()? {
+        caller = caller.allow(["files.write"]);
+    }
     Some(caller)
 }
 
 async fn principal(ability: &str) -> laravel::Result<Principal> {
     if super::oauth::selected() {
+        laravel::abort_unless(ability != "files.write", 403)?;
         return super::oauth::principal(ability).await;
     }
     laravel::abort_unless(allowed(), 404)?;
@@ -44,9 +48,12 @@ async fn principal(ability: &str) -> laravel::Result<Principal> {
     let id = caller.name().strip_prefix("roxi-pilot:").or_abort(401)?;
     let p = mcp_pilot::current(id).await?;
     laravel::abort_unless(!matches!(ability, "jobs.submit" | "jobs.cancel") || p.can_submit, 403)?;
+    if ability == "files.write" {
+        laravel::abort_unless(p.can_submit && mcp_pilot::may_mutate(&p.id).await?, 403)?;
+    }
     Ok(p)
 }
-fn scope(p: &Principal, org: &str) -> laravel::Result<u64> {
+pub(super) fn scope(p: &Principal, org: &str) -> laravel::Result<u64> {
     let id = uuid::Uuid::parse_str(org).map_err(|_| laravel::abort(404))?;
     laravel::abort_unless(id.to_string() == p.organization_id, 404)?;
     u64::try_from(p.actor_id).map_err(|_| laravel::abort(401))
@@ -73,7 +80,7 @@ fn safe_error(e: laravel::Error) -> String {
         _ => "Project operation unavailable".into(),
     }
 }
-async fn scoped<T, F>(ability: &str, f: F) -> Result<::mcp::Reply, String>
+pub(super) async fn scoped<T, F>(ability: &str, f: F) -> Result<::mcp::Reply, String>
 where
     T: serde::Serialize,
     F: AsyncFnOnce(Principal) -> laravel::Result<T>,
