@@ -15,6 +15,10 @@ fn settings() -> Option<Settings> {
     Settings::from_config(oauth, true)
 }
 pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
+    #[cfg(feature = "local-mcp-oauth")]
+    if laravel::config().section::<McpOAuth>().local_test_enabled {
+        return crate::mcp::local_oauth::authenticate(token).await;
+    }
     let settings = settings()?;
     let verified = settings.verify(&token).await?;
     let p = mcp_oauth::lookup(&settings.issuer, &verified.subject).await.ok()??;
@@ -25,6 +29,10 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
     Some(::mcp::Caller::new(format!("roxi-oauth:{}:{}", p.id, verified.expires_at)).allow(scopes))
 }
 pub async fn principal(ability: &str) -> laravel::Result<Principal> {
+    #[cfg(feature = "local-mcp-oauth")]
+    if laravel::config().section::<McpOAuth>().local_test_enabled {
+        return crate::mcp::local_oauth::principal(ability).await;
+    }
     let settings = settings().or_abort(404)?;
     let caller = ::mcp::caller().or_abort(401)?;
     laravel::abort_unless(caller.can(ability), 403)?;

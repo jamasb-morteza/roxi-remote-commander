@@ -16,6 +16,9 @@ hex = "0.4.3"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.13.1", features = ["server", "http1"] }
 hyper-util = { version = "=0.1.21", features = ["tokio"] }
+form_urlencoded = { version = "1.2", optional = true }
+laravel-rust-oauth = { version = "=0.2.0", features = ["ui"], optional = true }
+laravel-rust-api-tokens = { version = "=0.4.0", optional = true }
 laravel-rust = { version = "0.2", features = ["database-postgres", "redis", "sqs"] }
 libc = "0.2"
 mcp-for-laravel-rust = { version = "=2.0.0", optional = true }
@@ -44,6 +47,7 @@ debug = false
 
 [features]
 mcp-for-laravel-rust = ["dep:mcp-for-laravel-rust", "dep:reqwest"]
+local-mcp-oauth = ["mcp-for-laravel-rust", "dep:laravel-rust-oauth", "dep:laravel-rust-api-tokens", "dep:form_urlencoded"]
 
 [dev-dependencies]
 tower = { version = "=0.5.3", features = ["util"] }

@@ -1,0 +1,47 @@
+import { Head, router, useForm, usePage } from '@inertiajs/react';
+import { Button } from '@/components/ui/button';
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+
+type Consent = {
+    authorization: string;
+    client: { name: string };
+    redirect_host: string;
+    scopes: { name: string; label: string; checked: boolean; available: boolean }[];
+    approve: string;
+    deny: string;
+};
+type Organization = { organization_name: string; organization_id: string };
+
+export default function Show({ consent }: { consent: Consent }) {
+    const { localMcpOrganization } = usePage<{ localMcpOrganization: Organization | null }>().props;
+    const form = useForm({
+        authorization: consent.authorization,
+        scopes: consent.scopes.filter(s => s.checked && s.available).map(s => s.name),
+    });
+    return <main className="min-h-screen flex items-center justify-center bg-muted/40 p-6">
+        <Head title="Authorize MCP client" />
+        <Card className="w-full max-w-lg">
+            <CardHeader>
+                <CardTitle>Authorize {consent.client.name}</CardTitle>
+                <CardDescription>Allow this registered MCP client to act on your Roxi account.</CardDescription>
+            </CardHeader>
+            <CardContent>
+                <form className="space-y-5" onSubmit={e => { e.preventDefault(); form.post(consent.approve); }}>
+                    <div className="space-y-1 text-sm">
+                        <p>Organization: <strong>{localMcpOrganization?.organization_name ?? 'Unavailable'}</strong></p>
+                        <p className="break-all">Return to: {consent.redirect_host}</p>
+                        <p className="text-muted-foreground">Existing project grants and Runner approval still apply. No filesystem writes or terminal access.</p>
+                    </div>
+                    {consent.scopes.map(s => <label key={s.name} className="flex items-start gap-2 text-sm">
+                        <input type="checkbox" checked={form.data.scopes.includes(s.name)} disabled={!s.available}
+                            onChange={e => form.setData('scopes', e.target.checked ? [...form.data.scopes, s.name] : form.data.scopes.filter(v => v !== s.name))} />
+                        <span>{s.label}{!s.available && ' (unavailable)'}</span>
+                    </label>)}
+                    {Object.entries(form.errors).map(([field, error]) => <p role="alert" key={field} className="text-sm text-destructive">{error}</p>)}
+                    <Button className="w-full" disabled={!localMcpOrganization || !form.data.scopes.includes('projects.read') || form.processing}>Allow selected access</Button>
+                    <Button className="w-full" type="button" variant="outline" disabled={form.processing} onClick={() => router.delete(consent.deny, { data: { authorization: consent.authorization } })}>Deny</Button>
+                </form>
+            </CardContent>
+        </Card>
+    </main>;
+}

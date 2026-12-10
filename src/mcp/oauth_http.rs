@@ -30,6 +30,7 @@ pub(crate) fn configured_resource() -> Option<String> {
         || issuer_url.query().is_some()
         || issuer_url.fragment().is_some()
         || issuer.ends_with('/')
+        || (oauth.local_test_enabled && issuer.as_str() != config.app.url.trim_end_matches('/'))
         || parsed.host_str().is_none()
         || parsed.as_str() != resource
         || parsed.scheme() != "https"

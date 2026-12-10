@@ -4,6 +4,8 @@ use laravel::config::Section;
 pub struct McpOAuth {
     #[env("ROXI_MCP_OAUTH_TEST_ENABLED", default = false)]
     pub test_enabled: bool,
+    #[env("ROXI_MCP_LOCAL_OAUTH_TEST_ENABLED", default = false)]
+    pub local_test_enabled: bool,
     #[env("ROXI_MCP_OAUTH_ISSUER")]
     pub issuer: Option<String>,
     #[env("ROXI_MCP_OAUTH_RESOURCE")]

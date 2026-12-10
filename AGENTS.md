@@ -66,3 +66,7 @@ Follow ADR-0007 and the current implementation priority in ROADMAP.md. Roxi is a
 
 ## Identity direction (ADR-0009)
 Alpha uses existing local Roxi user creation/registration and password login forms, with current verification and invitation policies. Google sign-in and optional external IdPs are deferred. MCP authorization is separate from web login: evaluate a maintained first-party OAuth authorization-server integration with local accounts, consent and scoped revocable tokens. Do not make Keycloak or Google an Alpha dependency, bypass existing grants, or enable production tools before acceptance.
+
+
+### Provisional OAuth dependency
+The user requires replacing community OAuth/API-token packages with official Laravel Rust Passport after its release and compatibility/security review (AUTH-PASSPORT-01). Keep package-specific code in Identity/provider adapters; do not couple project/job/Runner tools to token models. Current local-mcp-oauth is an isolated testing-only provider; production remains gated. Preserve existing local form login, explicit scopes and grants, and safe token migration/re-consent.

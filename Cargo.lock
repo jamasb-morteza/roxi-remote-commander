@@ -2295,6 +2295,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "laravel-rust-api-tokens"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "174c9d00c1bdf3e480d23585017dea40297a48673b218c9e2e413f0498bd877b"
+dependencies = [
+ "crc",
+ "form_urlencoded",
+ "hex",
+ "laravel-rust",
+ "laravel-rust-cache",
+ "serde",
+ "sha2",
+ "subtle",
+ "tracing",
+]
+
+[[package]]
 name = "laravel-rust-cache"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2647,6 +2664,26 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+]
+
+[[package]]
+name = "laravel-rust-oauth"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1788ee426b797724ecb9fe384d95303c76c3002efe4f73a3634b298c491ecc88"
+dependencies = [
+ "base64 0.22.1",
+ "form_urlencoded",
+ "futures-core",
+ "hex",
+ "laravel-rust",
+ "laravel-rust-api-tokens",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3534,12 +3571,15 @@ name = "roxi-remote-commander"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "form_urlencoded",
  "futures-util",
  "hex",
  "http-body-util",
  "hyper",
  "hyper-util",
  "laravel-rust",
+ "laravel-rust-api-tokens",
+ "laravel-rust-oauth",
  "libc",
  "mcp-for-laravel-rust",
  "mimalloc",
