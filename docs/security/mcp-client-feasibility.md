@@ -19,3 +19,8 @@ Current OpenAI documentation reviewed 2026-12-07: https://help.openai.com/en/art
 Regression note: the first isolated HTTP test passed. Expanded assertions (unscoped default endpoint and stateless 2026-07-28/header-mismatch path) were added but the subsequent compilation was blocked by concurrently added RC-04 identity/organization validation DTOs using unsupported `#[transform(trim)]` attributes. No RC-04 files were changed here. Re-run the expanded test once RC-04 builds; do not mark its added checks passed before execution.
 
 Follow-up RC-04 regression: fixture now registers application authentication routes as required by Laravel Rust 0.2. Expanded HTTP feasibility test passed, including default endpoint scope denial, stateless 2026-07-28 tool discovery and mismatched header rejection. Real OAuth/external client remain unverified.
+
+
+## ALPHA-07A authenticated vertical slice (2026-12-10)
+
+See docs/acceptance/alpha-07a-authenticated-mcp-read-pilot.md. Actual package HTTP router uses a testing-only random account credential verifier and scoped domain actions; actual managed mTLS Runner sockets and native isolated workers return real temporary file/search results. Scope, replay/quota, expiry/revocation, grant removal and cancellation checked. This replaces simulated identity for the isolated operational acceptance, not for OAuth or an external client. Normal application registration and HTTP gates are unchanged. ALPHA-07B must resolve real authorization-server integration and package tool authentication metadata before external exposure. The isolated credential mechanism must not be used as a production master-token fallback.

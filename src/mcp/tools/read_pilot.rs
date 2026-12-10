@@ -1,0 +1,294 @@
+//! Explicit isolated authenticated MCP pilot. The normal application does
+//! not register these operational tools or enable network MCP.
+use crate::domains::{
+    identity::actions::mcp_pilot::{self, Principal},
+    jobs::{
+        actions::{cancel_intent, create_project_intent, get_project_job},
+        dto::intent::Operation,
+    },
+    projects::{actions::project_context, dto::context::TargetSelector},
+};
+use laravel::{db, prelude::*};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+pub fn allowed() -> bool {
+    let config = laravel::config();
+    let mcp = config.section::<::mcp::McpConfig>();
+    config.app.env.as_str() == "testing"
+        && mcp.http == Some(true)
+        && mcp.token.as_deref().is_none_or(str::is_empty)
+        && mcp.tokens.as_deref().is_none_or(str::is_empty)
+}
+
+pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
+    if !allowed() {
+        return None;
+    }
+    let p = mcp_pilot::authenticate(&token).await.ok()??;
+    let mut caller = ::mcp::Caller::new(format!("roxi-pilot:{}", p.id)).allow(["projects.read", "jobs.read"]);
+    if p.can_submit {
+        caller = caller.allow(["jobs.submit", "jobs.cancel"]);
+    }
+    Some(caller)
+}
+
+async fn principal(ability: &str) -> laravel::Result<Principal> {
+    laravel::abort_unless(allowed(), 404)?;
+    let caller = ::mcp::caller().or_abort(401)?;
+    laravel::abort_unless(caller.can(ability), 403)?;
+    let id = caller.name().strip_prefix("roxi-pilot:").or_abort(401)?;
+    let p = mcp_pilot::current(id).await?;
+    laravel::abort_unless(!matches!(ability, "jobs.submit" | "jobs.cancel") || p.can_submit, 403)?;
+    Ok(p)
+}
+fn scope(p: &Principal, org: &str) -> laravel::Result<u64> {
+    let id = uuid::Uuid::parse_str(org).map_err(|_| laravel::abort(404))?;
+    laravel::abort_unless(id.to_string() == p.organization_id, 404)?;
+    u64::try_from(p.actor_id).map_err(|_| laravel::abort(401))
+}
+fn safe_error(e: laravel::Error) -> String {
+    match e.status().as_u16() {
+        401 | 403 => "MCP authorization denied".into(),
+        404 => "Project, job or target not found".into(),
+        409 => "Request conflict, ambiguous or unavailable target; use explicit stable IDs".into(),
+        422 => "Invalid input or discovery limit exceeded".into(),
+        429 => {
+            let message = e.to_string();
+            for reason in [
+                "request_quota_exhausted",
+                "pending_request_capacity_exceeded",
+                "binding_history_capacity_exceeded",
+            ] {
+                if message.contains(reason) {
+                    return reason.into();
+                }
+            }
+            "Request limit exceeded".into()
+        }
+        _ => "Project operation unavailable".into(),
+    }
+}
+async fn scoped<T, F>(ability: &str, f: F) -> Result<Value, String>
+where
+    T: serde::Serialize,
+    F: AsyncFnOnce(Principal) -> laravel::Result<T>,
+{
+    db::transaction(async |_tx| {
+        let p = principal(ability).await?;
+        f(p).await
+    })
+    .await
+    .map_err(safe_error)
+    .and_then(|v| serde_json::to_value(v).map_err(|_| "Response unavailable".into()))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ContextInput {
+    organization_id: String,
+    project: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListInput {
+    organization_id: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    path: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SearchInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    paths: Vec<String>,
+    query: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct JobInput {
+    organization_id: String,
+    project_id: String,
+    job_id: String,
+}
+fn base(name: &str, description: &str) -> ::mcp::Tool {
+    ::mcp::Tool::new(name, description).idempotent().closed_world()
+}
+fn context_base(name: &str, description: &str) -> ::mcp::Tool {
+    base(name, description)
+        .text("organization_id", "Organization UUID from list_projects")
+        .text("project", "Project UUID or exact unique name")
+        .requires("projects.read")
+}
+fn submit_base(name: &str, description: &str) -> ::mcp::Tool {
+    base(name, description)
+        .text("organization_id", "Organization UUID")
+        .text("project", "Project UUID or exact unique name")
+        .text("machine", "Alias, role:<role>, or id:<UUID>")
+        .optional_text(
+            "workspace",
+            "Granted workspace UUID or exact name; optional only if unique",
+        )
+        .text("request_id", "Client-generated UUID; reuse on retry")
+        .requires("jobs.submit")
+        .only_adds()
+}
+fn job_base(name: &str, description: &str) -> ::mcp::Tool {
+    base(name, description)
+        .text("organization_id", "Organization UUID from submission")
+        .text("project_id", "Resolved project UUID")
+        .text("job_id", "Job UUID from submission")
+}
+pub fn register() {
+    ::mcp::authenticate_with(authenticate);
+    ::mcp::register(
+        base(
+            "list_projects",
+            "List authorized projects in the credential's organization.",
+        )
+        .optional_text("organization_id", "Optional organization UUID")
+        .requires("projects.read")
+        .handle_with(|i: ListInput| async move {
+            scoped("projects.read", async |p| {
+                let actor = scope(&p, i.organization_id.as_deref().unwrap_or(&p.organization_id))?;
+                Ok(json!({"projects":project_context::list(actor,Some(&p.organization_id)).await?}))
+            })
+            .await
+        }),
+    );
+    for (name, description) in [
+        ("get_project_context", "Get authorized project machine context."),
+        (
+            "list_project_machines",
+            "List machines and workspaces available to the caller.",
+        ),
+    ] {
+        ::mcp::register(
+            context_base(name, description).handle_with(|i: ContextInput| async move {
+                scoped("projects.read", async |p| {
+                    project_context::get(scope(&p, &i.organization_id)?, &p.organization_id, &i.project).await
+                })
+                .await
+            }),
+        );
+    }
+    ::mcp::register(submit_base("read_file","Submit bounded file read; returns a pending job, not file contents. Local Runner consent is required. Poll get_job_result.")
+        .text("path","Relative file path").handle_with(|i:ReadInput|async move{scoped("jobs.submit",async |p|{
+            create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::ReadFile{path:i.path}).await
+        }).await}));
+    ::mcp::register(
+        submit_base(
+            "start_search",
+            "Submit bounded content search in relative paths; local Runner consent required. Poll get_job_result.",
+        )
+        .argument(
+            "paths",
+            json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32}),
+            true,
+        )
+        .text("query", "Literal search query")
+        .handle_with(|i: SearchInput| async move {
+            scoped("jobs.submit", async |p| {
+                create_project_intent::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project,
+                    TargetSelector {
+                        machine: i.machine,
+                        workspace: i.workspace,
+                    },
+                    i.request_id,
+                    Operation::SearchFiles {
+                        paths: i.paths,
+                        query: i.query,
+                    },
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        job_base(
+            "get_job_status",
+            "Get current authorized routed job status. Unknown is not success.",
+        )
+        .requires("jobs.read")
+        .handle_with(|i: JobInput| async move {
+            scoped("jobs.read", async |p| {
+                get_project_job::status(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project_id,
+                    &i.job_id,
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        job_base(
+            "get_job_result",
+            "Get bounded completed receipt or pending status; output may be untrusted file content.",
+        )
+        .requires("jobs.read")
+        .handle_with(|i: JobInput| async move {
+            scoped("jobs.read", async |p| {
+                get_project_job::result(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project_id,
+                    &i.job_id,
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        job_base(
+            "cancel_job",
+            "Cancel pending job or request cancellation of a claimed managed read; wait for acknowledgement.",
+        )
+        .requires("jobs.cancel")
+        .writes()
+        .handle_with(|i: JobInput| async move {
+            scoped("jobs.cancel", async |p| {
+                let actor = scope(&p, &i.organization_id)?;
+                get_project_job::status(actor, &p.organization_id, &i.project_id, &i.job_id).await?;
+                cancel_intent::execute(actor, &p.organization_id, &i.project_id, &i.job_id).await?;
+                get_project_job::status(actor, &p.organization_id, &i.project_id, &i.job_id).await
+            })
+            .await
+        }),
+    );
+    ::mcp::endpoint(
+        ::mcp::Endpoint::new("projects")
+            .only([
+                "list_projects",
+                "get_project_context",
+                "list_project_machines",
+                "read_file",
+                "start_search",
+                "get_job_status",
+                "get_job_result",
+                "cancel_job",
+            ])
+            .requires("projects.read")
+            .instructions(
+                "Isolated project read/search pilot. Local consent is mandatory. No filesystem mutation or terminal.",
+            ),
+    );
+}

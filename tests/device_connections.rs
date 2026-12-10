@@ -1691,7 +1691,25 @@ async fn native_profile_csr_mtls_rotation_joins_real_gateway(_app: Application) 
     Ok(())
 }
 
-#[laravel::test]
+#[cfg(feature = "mcp-for-laravel-rust")]
+fn isolated_mcp_read_app() -> Application {
+    app::testing::configure()
+        .with_envs([
+            ("MCP_HTTP", "true"),
+            ("MCP_ALLOW_WRITES", "true"),
+            ("MCP_TOKEN", ""),
+            ("MCP_TOKENS", ""),
+            ("MCP_AUTHORIZATION_SERVERS", ""),
+            ("MCP_ALLOW", ""),
+            ("MCP_ORIGINS", ""),
+            ("MCP_PATH", "/mcp"),
+            ("MCP_LARGEST_ANSWER", "262144"),
+        ])
+        .create()
+}
+
+#[cfg_attr(feature="mcp-for-laravel-rust",laravel::test(app=isolated_mcp_read_app))]
+#[cfg_attr(not(feature = "mcp-for-laravel-rust"), laravel::test)]
 async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Application) -> laravel::Result<()> {
     use app::domains::{
         connections::{
@@ -2033,7 +2051,7 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     use roxi_agent::{
         connections::managed_read::ManagedReadSession,
         jobs::{managed_pilot::ManagedReadPilot, supervisor::ReadSupervisor},
-        scheduler::{Admission, Scope},
+        scheduler::Scope,
     };
     let root_a = dir.0.join("workspace-a");
     let root_b = dir.0.join("workspace-b");
@@ -2067,9 +2085,20 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     let sb = ManagedReadSession::connect(&store, bid, &access_b, tls_b.clone())
         .await
         .unwrap();
-    let mut pilot = ManagedReadPilot::new(ReadSupervisor::local_read(store).unwrap());
+    let execution = match std::env::var_os("ROXI_NATIVE_QA_BINARY") {
+        Some(binary) => ReadSupervisor::isolated_local(store, std::path::Path::new(&binary)).unwrap(),
+        None => ReadSupervisor::local_read(store).unwrap(),
+    };
+    let admission = execution.local_admission().unwrap();
+    let mut pilot = ManagedReadPilot::new(execution);
     assert_eq!(pilot.attach(sa).await.unwrap().reconciled, 0);
     assert_eq!(pilot.attach(sb).await.unwrap().reconciled, 0);
+    #[cfg(feature = "mcp-for-laravel-rust")]
+    Box::pin(authenticated_mcp_runner_fixture(
+        &app, &mut pilot, aid, bid, &a, &b, &org, &pa, &pb, &work_a, &work_b, da, device_b, &root_a, &root_b, admission,
+    ))
+    .await?;
+
     assert!(pilot.offer(aid, jid_b).await.is_err());
     assert!(pilot.offer(bid, jid_a).await.is_err());
     let oa = pilot.offer(aid, jid_a).await.unwrap();
@@ -2077,12 +2106,6 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     assert!(pilot.approve(aid, oa.clone(), &root_b).await.is_err());
     pilot.approve(aid, oa, &root_a).await.unwrap();
     pilot.approve(bid, ob, &root_b).await.unwrap();
-    let admission = Admission {
-        disk_free: Some(1_000_000_000),
-        isolation_verified: true,
-        memory_available: Some(1_000_000_000),
-        min_memory_available: 1,
-    };
     pilot.tick(admission).await.unwrap();
     assert_eq!(pilot.counts(), (0, 2));
     timeout(Duration::from_secs(12), async {
@@ -2674,4 +2697,285 @@ async fn managed_daemon_read_fixture(
     );
     journal.close().await;
     Ok(store)
+}
+
+#[cfg(feature = "mcp-for-laravel-rust")]
+async fn authenticated_mcp_runner_fixture(
+    app: &Application,
+    pilot: &mut roxi_agent::jobs::managed_pilot::ManagedReadPilot,
+    aid: Uuid,
+    bid: Uuid,
+    a: &User,
+    b: &User,
+    org: &str,
+    pa: &str,
+    pb: &str,
+    wa: &str,
+    wb: &str,
+    da: &str,
+    db_device: &str,
+    root_a: &std::path::Path,
+    root_b: &std::path::Path,
+    admission: roxi_agent::scheduler::Admission,
+) -> laravel::Result<()> {
+    use app::domains::{
+        identity::actions::mcp_pilot,
+        projects::{actions::manage_machine, dto::context::MachineContextInput},
+        quota::actions::request_quota,
+    };
+    use laravel::testing::MakesHttpRequests;
+    use serde_json::{Value, json};
+
+    app::mcp::tools::read_pilot::register();
+    manage_machine::set(
+        a.id,
+        org,
+        pa,
+        MachineContextInput {
+            device_id: da.into(),
+            alias: "app".into(),
+            machine_role: "application".into(),
+            environment: "testing".into(),
+            description: Some("Read fixture".into()),
+        },
+    )
+    .await?;
+    manage_machine::set(
+        a.id,
+        org,
+        pb,
+        MachineContextInput {
+            device_id: db_device.into(),
+            alias: "db".into(),
+            machine_role: "database".into(),
+            environment: "testing".into(),
+            description: None,
+        },
+    )
+    .await?;
+    let token_a = mcp_pilot::issue(a.id, org, true, 600).await?;
+    let token_b = mcp_pilot::issue(b.id, org, true, 600).await?;
+    let readonly = mcp_pilot::issue(a.id, org, false, 600).await?;
+    let wrong_org = app::domains::organizations::actions::create_organization::execute(
+        a.id,
+        app::domains::organizations::dto::organization::CreateOrganization {
+            name: "MCP other organization".into(),
+        },
+    )
+    .await?;
+    let other_token = mcp_pilot::issue(a.id, &wrong_org, true, 600).await?;
+    let endpoint = "/api/mcp/projects";
+    let call = async |token: &str, name: &str, args: Value| -> Value {
+        let result = app
+            .post(endpoint)
+            .header("authorization", format!("Bearer {token}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))
+            .await;
+        result.assert_ok();
+        result.json()
+    };
+    let ok = |body: Value| -> Value {
+        assert!(
+            body.get("error").is_none() && body["result"]["isError"] != true,
+            "MCP error: {body}"
+        );
+        body["result"]["structuredContent"].clone()
+    };
+    let denied = |body: Value| {
+        assert!(
+            body.get("error").is_some() || body["result"]["isError"] == true,
+            "unexpected authorization: {body}"
+        );
+    };
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+    app.post(endpoint).json(&list).await.assert_status(404);
+    app.post(endpoint)
+        .header("authorization", "Bearer invalid")
+        .json(&list)
+        .await
+        .assert_status(404);
+    let list_response = app
+        .post(endpoint)
+        .header("authorization", format!("Bearer {readonly}"))
+        .json(&list)
+        .await;
+    list_response.assert_ok();
+    let tools = list_response.json()["result"]["tools"].clone();
+    assert!(tools.as_array().unwrap().iter().any(|t| t["name"] == "get_job_result"));
+    assert!(
+        !tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "read_file" || t["name"] == "start_search" || t["name"] == "cancel_job")
+    );
+    let projects = ok(call(&token_a, "list_projects", json!({})).await);
+    assert!(projects["projects"].as_array().unwrap().iter().any(|p| p["id"] == pa));
+    let context = ok(call(
+        &token_a,
+        "get_project_context",
+        json!({"organization_id":org,"project":"Read A"}),
+    )
+    .await);
+    assert_eq!(context["machines"][0]["alias"], "app");
+    assert_eq!(context["machines"][0]["online"], true);
+    denied(
+        call(
+            &token_b,
+            "get_project_context",
+            json!({"organization_id":org,"project":pa}),
+        )
+        .await,
+    );
+    denied(
+        call(
+            &other_token,
+            "get_project_context",
+            json!({"organization_id":org,"project":pa}),
+        )
+        .await,
+    );
+    let req_a = Uuid::new_v4().to_string();
+    let req_b = Uuid::new_v4().to_string();
+    let read = json!({"organization_id":org,"project":"Read A","machine":"app","workspace":wa,"request_id":req_a,"path":"read.txt"});
+    let search = json!({"organization_id":org,"project":pb,"machine":"role:database","workspace":wb,"request_id":req_b,"paths":["read.txt"],"query":"beta scoped"});
+    let before_a = request_quota::own_usage(a.id, org).await?.used;
+    let before_b = request_quota::own_usage(b.id, org).await?.used;
+    request_quota::configure(org, a.id, Some(before_a + 1), "day").await?;
+    denied(call(&readonly, "read_file", read.clone()).await);
+    denied(call(&token_b, "read_file", read.clone()).await);
+    let mut traversal = read.clone();
+    traversal["path"] = json!("../private");
+    denied(call(&token_a, "read_file", traversal).await);
+    let ra = ok(call(&token_a, "read_file", read.clone()).await);
+    let rb = ok(call(&token_b, "start_search", search).await);
+    let ja = ra["intent"]["id"].as_str().unwrap();
+    let jb = rb["intent"]["id"].as_str().unwrap();
+    assert_eq!(ra["intent"]["state"], "pending_approval");
+    assert_eq!(rb["target"]["device_id"], db_device);
+    assert_eq!(ra["target"]["device_id"], da);
+    assert_eq!(ok(call(&token_a, "read_file", read.clone()).await)["intent"]["id"], ja);
+    let mut over = read.clone();
+    over["request_id"] = json!(Uuid::new_v4().to_string());
+    let quota = call(&token_a, "read_file", over).await;
+    assert!(quota.to_string().contains("request_quota_exhausted"));
+    let args_a = json!({"organization_id":org,"project_id":pa,"job_id":ja});
+    let args_b = json!({"organization_id":org,"project_id":pb,"job_id":jb});
+    let pending = ok(call(&token_a, "get_job_result", args_a.clone()).await);
+    assert_eq!(pending["status"]["state"], "pending_approval");
+    assert!(pending["receipt"].is_null());
+    denied(call(&token_b, "get_job_result", args_a.clone()).await);
+    denied(call(&other_token, "get_job_status", args_a.clone()).await);
+    denied(call(&token_b, "cancel_job", args_a.clone()).await);
+    let ja_id = Uuid::parse_str(ja).unwrap();
+    let jb_id = Uuid::parse_str(jb).unwrap();
+    assert!(pilot.offer(bid, ja_id).await.is_err());
+    let oa = pilot.offer(aid, ja_id).await.unwrap();
+    let ob = pilot.offer(bid, jb_id).await.unwrap();
+    pilot.approve(aid, oa, root_a).await.unwrap();
+    pilot.approve(bid, ob, root_b).await.unwrap();
+    timeout(Duration::from_secs(12), async {
+        while pilot.has_pending() {
+            pilot.tick(admission).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let result_a = ok(call(&token_a, "get_job_result", args_a.clone()).await);
+    let result_b = ok(call(&token_b, "get_job_result", args_b.clone()).await);
+    assert_eq!(result_a["status"]["state"], "succeeded");
+    assert_eq!(result_b["status"]["state"], "succeeded");
+    assert!(
+        result_a["receipt"]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("alpha scoped result")
+    );
+    assert!(
+        result_b["receipt"]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("beta scoped result")
+    );
+    assert!(
+        !result_b["receipt"]["stdout"]
+            .as_str()
+            .unwrap()
+            .contains("alpha scoped result")
+    );
+    assert_eq!(
+        ok(call(&readonly, "get_job_result", args_a.clone()).await)["receipt"],
+        result_a["receipt"]
+    );
+    let binding = rb["target"]["workspace"]["binding_id"].as_str().unwrap();
+    app::domains::projects::actions::manage_grant::remove(a.id, org, pb, binding, &b.id.to_string()).await?;
+    denied(call(&token_b, "get_job_result", args_b.clone()).await);
+    denied(call(&token_b, "get_job_status", args_b).await);
+    app::domains::projects::actions::manage_grant::set(a.id, org, pb, binding, &b.id.to_string(), "read").await?;
+    assert_eq!(request_quota::own_usage(a.id, org).await?.used, before_a + 1);
+    assert_eq!(request_quota::own_usage(b.id, org).await?.used, before_b + 1);
+    request_quota::configure(org, a.id, None, "day").await?;
+    // Cancel pending, then request cancellation of a claimed job via the MCP path.
+    let mut cancel_input = read.clone();
+    cancel_input["request_id"] = json!(Uuid::new_v4().to_string());
+    let cancelled = ok(call(&token_a, "read_file", cancel_input.clone()).await);
+    let cancel_args = json!({"organization_id":org,"project_id":pa,"job_id":cancelled["intent"]["id"]});
+    assert_eq!(
+        ok(call(&token_a, "cancel_job", cancel_args.clone()).await)["state"],
+        "cancelled"
+    );
+    assert_eq!(
+        ok(call(&token_a, "cancel_job", cancel_args).await)["state"],
+        "cancelled"
+    );
+    cancel_input["request_id"] = json!(Uuid::new_v4().to_string());
+    let claimed = ok(call(&token_a, "read_file", cancel_input).await);
+    let jid = Uuid::parse_str(claimed["intent"]["id"].as_str().unwrap()).unwrap();
+    let offer = pilot.offer(aid, jid).await.unwrap();
+    pilot.approve(aid, offer, root_a).await.unwrap();
+    let args = json!({"organization_id":org,"project_id":pa,"job_id":jid});
+    let cancelling = ok(call(&token_a, "cancel_job", args.clone()).await);
+    assert_eq!(cancelling["state"], "claimed");
+    assert_eq!(cancelling["cancellation_requested"], true);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    timeout(Duration::from_secs(12), async {
+        while pilot.has_pending() {
+            pilot.tick(admission).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ok(call(&token_a, "get_job_status", args).await)["state"], "cancelled");
+    let actor_b = b.id;
+    db::query!("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES(CAST({wrong_org} AS uuid),{actor_b},'member')").insert().await?;
+    let removed_token = mcp_pilot::issue(b.id, &wrong_org, true, 600).await?;
+    assert!(mcp_pilot::authenticate(&removed_token).await?.is_some());
+    db::query!(
+        "DELETE FROM organization_memberships WHERE organization_id=CAST({wrong_org} AS uuid) AND user_id={actor_b}"
+    )
+    .delete()
+    .await?;
+    assert!(mcp_pilot::authenticate(&removed_token).await?.is_none());
+    db::query!("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES(CAST({wrong_org} AS uuid),{actor_b},'member')").insert().await?;
+    assert!(mcp_pilot::authenticate(&removed_token).await?.is_none());
+    let principal = mcp_pilot::authenticate(&token_a).await?.unwrap();
+    mcp_pilot::revoke(a.id, org, &principal.id).await?;
+    app.post(endpoint)
+        .header("authorization", format!("Bearer {token_a}"))
+        .json(&list)
+        .await
+        .assert_status(404);
+    let expiry = mcp_pilot::issue(a.id, org, true, 1).await?;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    app.post(endpoint)
+        .header("authorization", format!("Bearer {expiry}"))
+        .json(&list)
+        .await
+        .assert_status(404);
+    println!(
+        "Authenticated MCP pilot: actual HTTP router, credential lookup, project read/search, managed mTLS Runner receipt, quota, cancellation, revocation and expiry passed"
+    );
+    Ok(())
 }

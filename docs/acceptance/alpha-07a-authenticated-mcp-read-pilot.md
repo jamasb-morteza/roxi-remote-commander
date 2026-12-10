@@ -1,0 +1,30 @@
+# ALPHA-07A — Authenticated project-aware MCP read/search pilot
+
+Status: scoped development implementation and acceptance complete (2026-12-10, joolio-dev); ALPHA-07 and ALPHA-06B.3 remain open. No external AI client or production MCP/dispatch activation.
+
+## Contract
+The explicit isolated pilot registers native Laravel MCP tools and uses existing domain actions, PostgreSQL and the managed Rust Runner lane. No custom JSON-RPC implementation.
+- list_projects, get_project_context, list_project_machines: organization-scoped discovery.
+- read_file: organization_id, project, machine, optional workspace, request_id UUID, relative path.
+- start_search: same target and request_id, relative paths (1..32), literal query.
+- get_job_status, get_job_result, cancel_job: organization_id, resolved project_id and job_id.
+Submission creates a pending approval intent, not immediate file content. The local owner explicitly inspects and approves the exact offer and root. The existing managed mTLS session, signed claim, lease, pinned workspace, native worker, durable receipt and cancellation fences remain authoritative. Status exposes effective Unknown on expired claim and cancellation_requested separately. The result uses one authorized database snapshot for state, grant, target and bounded receipt; no receipt for pending/claimed/cancelled/unknown. Returned file contents are untrusted data. The existing 64KiB combined output bound remains in force. Current grant revocation denies result retrieval. No filesystem mutation, arbitrary commands or auto-approval.
+
+Request-count quota is charged once at successful logical read/search admission; exact retry of a matching resolved target and payload reuses the intent. Polling, result retrieval and cancellation are lifecycle calls, unmetered per ADR-0006. Quota exhaustion is distinguished from queue/history capacity. No hardware quota.
+
+## Isolated identity
+A dedicated testing-only credential action generates 256-bit random opaque bearer credentials, stores SHA-256 digests, binds each to a verified account and one organization, restricts lifetime to at most one hour, and has two privilege sets: discovery/result only or additionally submit/cancel. The MCP package verifier resolves the credential from PostgreSQL; every tool rechecks the credential, membership, verification and ability within a transaction. No actor ID from tool input. Revocation/expiry block later calls, and membership deletion removes credentials with a scoped FK (re-adding membership cannot revive the old credential). Existing accepted work is still governed by the job grant/lease and cancellation policy; revoking a client credential alone is not a forced Runner termination.
+
+The explicit pilot registration is used only by the isolated test. It requires APP_ENV=testing, MCP_HTTP=true and no configured static master/named tokens. Submission and cancellation are annotated as state-changing MCP operations; enabling them in the test does not enable host writes. The normal application still hard-disables HTTP MCP and MCP writes and does not register operational tools. No user-accessible token issuance endpoint or production role grant. The pilot credentials are not OAuth access tokens, are not a production authentication design, and are not intended for external AI client configuration.
+
+## Evidence and reproduction
+Final targeted regression: 34 passed, zero failed (10 Device Connections, 6 Device Protocol, 10 Project/Workspace, 5 Native Workers, 1 MCP diagnostics and 2 HTTP feasibility). Actual native worker backend enabled; test run completed with exit code 0. No frontend changes.
+
+Run the existing guarded PostgreSQL test runner with feature mcp-for-laravel-rust. The expanded managed_issuer_real_https_auto_renewal_and_bound_credentials test uses the real MCP HTTP router in-process (not an external TCP MCP client), real random scoped credentials, actual database, real loopback TLS/mTLS issuer and managed Gateway sockets, two independent authenticated Runner profiles, distinct projects/workspaces and actual temporary files. Calls via MCP create read/search jobs, enforce denied missing/invalid/read-only/revoked/expired/wrong-organization/wrong-account credentials, enforce quota and exact retry, obtain actual scoped file/search results, deny cross-account results/cancellation, deny result after grant removal, and cancel a pending and then a claimed managed job with actual terminal acknowledgment. Membership removal/re-add does not revive credentials.
+
+The same test is exercised with ROXI_NATIVE_QA_BINARY pointing to a freshly built private trusted native agent executable. The supervisor obtains measured host admission, launches the existing native isolated backend, and verifies separate cgroup scopes, CPU max 25000/100000, memory max 134217728, swap max 0, pids max 16, Landlock ABI 4 and filesystem/network/process-creation denial before work. These are execution protections, not quota. Two successful MCP-submitted jobs traverse that backend. See ALPHA-08B for native fault test boundaries.
+
+Reproduction: follow the native binary preparation in docs/acceptance/alpha-08b-native-isolated-read-workers.md, then run scripts/test.sh --test device_connections --test device_protocol --test project_workspaces --test native_workers --test mcp_diagnostics --test mcp_http_feasibility.
+
+## Remaining
+Real OAuth authorization server/client registration/PKCE exchange, validated access-token issuer/audience/scopes and verified subject-account mapping, tool-level client OAuth metadata compatibility, real external HTTPS MCP invocation from an eligible client, staged deployed role/upgrade, physical multi-machine acceptance, real stalled-peer/in-flight revocation fault tests and production rollout remain open. Do not equate this successful in-process MCP HTTP plus real loopback Runner chain with external ChatGPT compatibility. No production service/config/database change or laptop modification. No new worktree. No advanced resource forecast or dynamic tools implemented.
