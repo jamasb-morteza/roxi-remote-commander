@@ -2,6 +2,8 @@
 
 #[path = "fixtures/mcp_oauth_project.rs"]
 mod fixture_project;
+#[path = "fixtures/mcp_oauth_wire.rs"]
+mod fixture_wire;
 
 use app::{
     config::mcp_oauth::McpOAuth,
@@ -38,6 +40,35 @@ struct Fixture {
     listener: TcpListener,
     acceptor: TlsAcceptor,
     issuer: String,
+    resource: String,
+    wire_material: Option<WireMaterial>,
+}
+struct WireMaterial {
+    directory: std::path::PathBuf,
+}
+impl Drop for WireMaterial {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.directory);
+    }
+}
+fn wire_material(cert: &rcgen::CertifiedKey<rcgen::KeyPair>, pem: &str) -> Option<WireMaterial> {
+    if std::env::var_os("ROXI_QA_MCP_SDK_DIR").is_none() {
+        return None;
+    }
+    use std::os::unix::fs::DirBuilderExt;
+    let directory = std::env::temp_dir().join(format!("roxi-oauth-wire-{}", uuid::Uuid::new_v4()));
+    std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
+    let material = WireMaterial { directory };
+    for (name, bytes) in [
+        ("mcp-cert.der", cert.cert.der().as_ref()),
+        ("mcp-key.der", cert.signing_key.serialize_der().as_slice()),
+        ("ca.pem", pem.as_bytes()),
+        ("access.token", b"fixture-good-token-123"),
+        ("readonly.token", b"fixture-read-token-123"),
+    ] {
+        std::fs::write(material.directory.join(name), bytes).unwrap();
+    }
+    Some(material)
 }
 static FIXTURE: Mutex<Option<Fixture>> = Mutex::new(None);
 
@@ -59,14 +90,22 @@ fn oauth_app() -> Application {
         "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
         STANDARD.encode(cert.cert.der().as_ref())
     );
+    let wire_material = wire_material(&cert, &pem);
+    let resource = if wire_material.is_some() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        format!("https://127.0.0.1:{port}{PATH}")
+    } else {
+        RESOURCE.to_string()
+    };
     *FIXTURE.lock().unwrap() = Some(Fixture {
         listener,
         acceptor: TlsAcceptor::from(Arc::new(server)),
         issuer: issuer.clone(),
+        resource: resource.clone(),
+        wire_material,
     });
     app::testing::configure()
         .with_envs([
-            ("APP_URL", "https://roxi.example.invalid"),
             ("MCP_HTTP", "true"),
             ("MCP_ALLOW_WRITES", "true"),
             ("MCP_TOKEN", ""),
@@ -74,11 +113,12 @@ fn oauth_app() -> Application {
             ("MCP_PATH", "/mcp"),
             ("MCP_SCOPES", "projects.read jobs.read jobs.submit jobs.cancel"),
             ("ROXI_MCP_OAUTH_TEST_ENABLED", "true"),
-            ("ROXI_MCP_OAUTH_RESOURCE", RESOURCE),
             ("ROXI_MCP_OAUTH_INTROSPECTION_CLIENT", INTROSPECTION_CLIENT),
             ("ROXI_MCP_OAUTH_INTROSPECTION_SECRET", SECRET),
             ("ROXI_MCP_OAUTH_ALLOWED_CLIENT", CLIENT),
         ])
+        .with_env("APP_URL", resource.strip_suffix(PATH).unwrap())
+        .with_env("ROXI_MCP_OAUTH_RESOURCE", &resource)
         .with_env("MCP_AUTHORIZATION_SERVERS", &issuer)
         .with_env("ROXI_MCP_OAUTH_ISSUER", &issuer)
         .with_env("ROXI_MCP_OAUTH_INTROSPECTION_URL", format!("{issuer}/introspect"))
@@ -93,7 +133,23 @@ fn reply(status: u16, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
         .body(Full::new(body.into()))
         .unwrap()
 }
-async fn introspect(req: Request<Incoming>, issuer: String) -> Result<Response<Full<Bytes>>, Infallible> {
+async fn introspect(
+    req: Request<Incoming>,
+    issuer: String,
+    resource: String,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    if req.method() == "GET"
+        && matches!(
+            req.uri().path(),
+            "/.well-known/oauth-authorization-server" | "/.well-known/openid-configuration"
+        )
+    {
+        return Ok(reply(200,json!({"issuer":issuer,"authorization_endpoint":format!("{issuer}/authorize"),
+            "token_endpoint":format!("{issuer}/token"),"response_types_supported":["code"],
+            "grant_types_supported":["authorization_code"],"code_challenge_methods_supported":["S256"],
+            "token_endpoint_auth_methods_supported":["none"],"scopes_supported":["projects.read","jobs.read","jobs.submit","jobs.cancel"]}).to_string()));
+    }
+
     let auth = format!("Basic {}", STANDARD.encode(format!("{INTROSPECTION_CLIENT}:{SECRET}")));
     if req.uri().path() != "/introspect"
         || req.method() != "POST"
@@ -108,7 +164,7 @@ async fn introspect(req: Request<Incoming>, issuer: String) -> Result<Response<F
         return Ok(reply(400, "{}"));
     }
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
-    let mut claims = json!({"active":true,"iss":issuer,"sub":"alice-subject","aud":[RESOURCE],"exp":now+300,"nbf":now-2,"iat":now-2,"scope":"projects.read jobs.read jobs.submit jobs.cancel","client_id":CLIENT,"token_type":"Bearer"});
+    let mut claims = json!({"active":true,"iss":issuer,"sub":"alice-subject","aud":[resource],"exp":now+300,"nbf":now-2,"iat":now-2,"scope":"projects.read jobs.read jobs.submit jobs.cancel","client_id":CLIENT,"token_type":"Bearer"});
     match fields.get("token").map(String::as_str).unwrap_or_default() {
         "fixture-good-token-123" => {}
         "fixture-read-token-123" => claims["scope"] = json!("projects.read jobs.read"),
@@ -156,15 +212,19 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
 ) -> laravel::Result<()> {
     let fixture = FIXTURE.lock().unwrap().take().unwrap();
     let issuer = fixture.issuer.clone();
+    let resource = fixture.resource.clone();
+    let wire_material = fixture.wire_material;
     let listener = tokio::net::TcpListener::from_std(fixture.listener).unwrap();
     let server = tokio::spawn(async move {
         loop {
             let (socket, _) = listener.accept().await.unwrap();
             let acceptor = fixture.acceptor.clone();
             let issuer = fixture.issuer.clone();
+            let resource = fixture.resource.clone();
             tokio::spawn(async move {
                 if let Ok(stream) = acceptor.accept(socket).await {
-                    let service = hyper::service::service_fn(move |req| introspect(req, issuer.clone()));
+                    let service =
+                        hyper::service::service_fn(move |req| introspect(req, issuer.clone(), resource.clone()));
                     let _ = hyper::server::conn::http1::Builder::new()
                         .serve_connection(TokioIo::new(stream), service)
                         .await;
@@ -223,7 +283,14 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
         .assert_header_contains("www-authenticate", "resource_metadata=");
     let metadata = app.get("/.well-known/oauth-protected-resource/api/mcp/projects").await;
     metadata.assert_ok();
-    assert_eq!(metadata.json()["resource"], RESOURCE);
+    assert_eq!(metadata.json()["resource"], resource);
+    let root = app.get("/.well-known/oauth-protected-resource").await;
+    root.assert_ok();
+    assert_eq!(root.json()["resource"], resource);
+    app.get("/.well-known/oauth-protected-resource/api/mcp")
+        .await
+        .assert_status(404);
+
     assert_eq!(metadata.json()["authorization_servers"], json!([issuer]));
     for token in [
         "fixture-expired-token-123",
@@ -260,6 +327,22 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
         .json(&list)
         .await
         .assert_status(403);
+    app.post("/api/mcp")
+        .header("authorization", good)
+        .json(&list)
+        .await
+        .assert_status(404);
+    app.post("/api/mcp/diagnostics")
+        .header("authorization", good)
+        .json(&list)
+        .await
+        .assert_status(404);
+    app.post(PATH)
+        .header("authorization", good)
+        .header("host", "forged.invalid")
+        .json(&list)
+        .await
+        .assert_status(404);
     let response = app.post(PATH).header("authorization", good).json(&list).await;
     response.assert_ok();
     assert!(
@@ -269,6 +352,39 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
             .iter()
             .any(|t| t["name"] == "read_file")
     );
+    let tools = response.json()["result"]["tools"].as_array().unwrap().clone();
+    assert_eq!(tools.len(), 8);
+    for t in tools {
+        let ability = match t["name"].as_str().unwrap() {
+            "list_projects" | "get_project_context" | "list_project_machines" => "projects.read",
+            "read_file" | "start_search" => "jobs.submit",
+            "get_job_status" | "get_job_result" => "jobs.read",
+            "cancel_job" => "jobs.cancel",
+            _ => panic!("unexpected tool"),
+        };
+        let scopes = if ability == "projects.read" {
+            json!(["projects.read"])
+        } else {
+            json!(["projects.read", ability])
+        };
+        let expected = json!([{"type":"oauth2","scopes":scopes}]);
+        assert_eq!(t["_meta"]["securitySchemes"], expected);
+        assert_eq!(t["securitySchemes"], expected);
+    }
+    // A caller whose token expires after transport admission must get a
+    // structured OAuth challenge, without entering domain actions.
+    let expired = mcp::Caller::new(format!("roxi-oauth:{a}:1")).allow(["projects.read"]);
+    let answer = mcp::testing::client()
+        .acting_as(expired)
+        .tool("list_projects", json!({}))
+        .await;
+    answer.assert_has_errors();
+    let challenge = answer.result()["_meta"]["mcp/www_authenticate"][0].as_str().unwrap();
+    assert!(challenge.contains("error=\"invalid_token\"") && challenge.contains("error_description="));
+    assert!(challenge.contains(&format!(
+        "{}/.well-known/oauth-protected-resource{PATH}",
+        resource.strip_suffix(PATH).unwrap()
+    )));
     for auth in [ro, bob_auth] {
         let r = app.post(PATH).header("authorization", auth).json(&list).await;
         r.assert_ok();
@@ -339,6 +455,18 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
             .used,
         quota + 1
     );
+    if let Some(material) = wire_material.as_ref() {
+        let before = app::domains::quota::actions::request_quota::own_usage(alice.id, &org_a)
+            .await?
+            .used;
+        fixture_wire::run(&app, &resource, &issuer, &org_a, &pa, CLIENT, &material.directory).await?;
+        assert_eq!(
+            app::domains::quota::actions::request_quota::own_usage(alice.id, &org_a)
+                .await?
+                .used,
+            before + 1
+        );
+    }
     // Membership deletion permanently removes the old mapping; rejoining cannot revive it.
     let uid = bob.id;
     db::query!("DELETE FROM organization_memberships WHERE organization_id=CAST({org_b} AS uuid) AND user_id={uid}")

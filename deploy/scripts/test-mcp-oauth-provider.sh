@@ -38,12 +38,23 @@ rm -- "$tmp/keycloak.tar.gz" "$tmp/java.tar.gz"
 port="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 export ROXI_QA_ISSUER="https://127.0.0.1:$port/realms/roxi-qa"
 export ROXI_QA_RESOURCE='https://roxi.example.invalid/api/mcp/projects'
+if [[ -n "${ROXI_QA_MCP_SDK_DIR:-}" ]]; then
+    [[ -d "$ROXI_QA_MCP_SDK_DIR/dist/esm/client" ]] || { echo 'Set ROXI_QA_MCP_SDK_DIR to the installed MCP SDK package directory'; exit 2; }
+    sdk_version="$(node -p 'require(process.env.ROXI_QA_MCP_SDK_DIR+"/package.json").version')"
+    [[ "$sdk_version" == 1.32.2 ]] || { echo 'Use @modelcontextprotocol/sdk 1.32.2 for this acceptance'; exit 2; }
+    mcp_port="$(python3 -c 'import socket,sys; s=socket.socket(); s.bind(("127.0.0.1",0)); p=s.getsockname()[1]; assert p!=int(sys.argv[1]); print(p)' "$port")"
+    export ROXI_QA_RESOURCE="https://127.0.0.1:$mcp_port/api/mcp/projects"
+fi
 export ROXI_QA_IDP_DIR="$tmp"
 export ROXI_QA_CA="$tmp/ca.pem"
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=Roxi OAuth disposable CA' -addext 'basicConstraints=critical,CA:TRUE' -keyout "$tmp/ca.key" -out "$tmp/ca.pem" >/dev/null 2>&1
 openssl req -new -newkey rsa:2048 -nodes -subj '/CN=127.0.0.1' -keyout "$tmp/server.key" -out "$tmp/server.csr" >/dev/null 2>&1
 printf 'basicConstraints=critical,CA:FALSE\nsubjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth\n' >"$tmp/ext.cnf"
 openssl x509 -req -in "$tmp/server.csr" -CA "$tmp/ca.pem" -CAkey "$tmp/ca.key" -CAcreateserial -days 1 -extfile "$tmp/ext.cnf" -out "$tmp/server.pem" >/dev/null 2>&1
+if [[ -n "${ROXI_QA_MCP_SDK_DIR:-}" ]]; then
+    openssl x509 -in "$tmp/server.pem" -outform DER -out "$tmp/mcp-cert.der"
+    openssl pkcs8 -topk8 -nocrypt -in "$tmp/server.key" -outform DER -out "$tmp/mcp-key.der"
+fi
 mkdir -p "$tmp/kc/data/import"
 python3 tests/fixtures/mcp_oauth_keycloak.py prepare
 echo 'Starting disposable Keycloak on a private loopback HTTPS port'

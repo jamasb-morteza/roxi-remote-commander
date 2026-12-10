@@ -29,6 +29,8 @@ pub fn configure() -> ApplicationBuilder {
             if let Some(host) = &alpha.trusted_host {
                 middleware.trust_hosts([host.clone()]);
             }
+            #[cfg(feature = "mcp-for-laravel-rust")]
+            middleware.append(crate::mcp::oauth_http::project_oauth_resource);
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests))
                     .append(example_middleware);

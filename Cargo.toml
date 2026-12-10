@@ -46,4 +46,5 @@ debug = false
 mcp-for-laravel-rust = ["dep:mcp-for-laravel-rust", "dep:reqwest"]
 
 [dev-dependencies]
+tower = { version = "=0.5.3", features = ["util"] }
 roxi-agent = { path = "crates/roxi-agent" }

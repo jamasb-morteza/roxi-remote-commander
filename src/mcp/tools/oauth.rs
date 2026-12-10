@@ -10,20 +10,8 @@ pub fn selected() -> bool {
 }
 fn settings() -> Option<Settings> {
     let config = laravel::config();
-    let mcp = config.section::<::mcp::McpConfig>();
+    crate::mcp::oauth_http::configured_resource()?;
     let oauth = config.section::<McpOAuth>();
-    if config.app.env.as_str() != "testing"
-        || !oauth.test_enabled
-        || mcp.http != Some(true)
-        || mcp.token.as_deref().is_some_and(|s| !s.is_empty())
-        || mcp.tokens.as_deref().is_some_and(|s| !s.is_empty())
-        || mcp.path != "/mcp"
-        || mcp.authorization_servers.as_deref() != oauth.issuer.as_deref()
-        || oauth.resource.as_deref()
-            != Some(format!("{}/api/mcp/projects", config.app.url.trim_end_matches('/')).as_str())
-    {
-        return None;
-    }
     Settings::from_config(oauth, true)
 }
 pub async fn authenticate(token: String) -> Option<::mcp::Caller> {

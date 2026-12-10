@@ -10,7 +10,7 @@ use crate::domains::{
 };
 use laravel::{db, prelude::*};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::json;
 
 pub fn allowed() -> bool {
     let config = laravel::config();
@@ -73,18 +73,25 @@ fn safe_error(e: laravel::Error) -> String {
         _ => "Project operation unavailable".into(),
     }
 }
-async fn scoped<T, F>(ability: &str, f: F) -> Result<Value, String>
+async fn scoped<T, F>(ability: &str, f: F) -> Result<::mcp::Reply, String>
 where
     T: serde::Serialize,
     F: AsyncFnOnce(Principal) -> laravel::Result<T>,
 {
-    db::transaction(async |_tx| {
+    let result = db::transaction(async |_tx| {
         let p = principal(ability).await?;
         f(p).await
     })
-    .await
-    .map_err(safe_error)
-    .and_then(|v| serde_json::to_value(v).map_err(|_| "Response unavailable".into()))
+    .await;
+    match result {
+        Ok(value) => serde_json::to_value(value)
+            .map(::mcp::Reply::structured)
+            .map_err(|_| "Response unavailable".into()),
+        Err(error) if error.status().as_u16() == 401 && super::oauth::selected() => {
+            crate::mcp::oauth_http::invalid_token_reply(ability).ok_or_else(|| safe_error(error))
+        }
+        Err(error) => Err(safe_error(error)),
+    }
 }
 
 #[derive(Deserialize)]
@@ -134,6 +141,7 @@ fn context_base(name: &str, description: &str) -> ::mcp::Tool {
         .text("organization_id", "Organization UUID from list_projects")
         .text("project", "Project UUID or exact unique name")
         .requires("projects.read")
+        .meta(crate::mcp::oauth_http::tool_metadata("projects.read"))
 }
 fn submit_base(name: &str, description: &str) -> ::mcp::Tool {
     base(name, description)
@@ -146,6 +154,7 @@ fn submit_base(name: &str, description: &str) -> ::mcp::Tool {
         )
         .text("request_id", "Client-generated UUID; reuse on retry")
         .requires("jobs.submit")
+        .meta(crate::mcp::oauth_http::tool_metadata("jobs.submit"))
         .only_adds()
 }
 fn job_base(name: &str, description: &str) -> ::mcp::Tool {
@@ -170,6 +179,7 @@ fn register_tools() {
         )
         .optional_text("organization_id", "Optional organization UUID")
         .requires("projects.read")
+        .meta(crate::mcp::oauth_http::tool_metadata("projects.read"))
         .handle_with(|i: ListInput| async move {
             scoped("projects.read", async |p| {
                 let actor = scope(&p, i.organization_id.as_deref().unwrap_or(&p.organization_id))?;
@@ -236,6 +246,7 @@ fn register_tools() {
             "Get current authorized routed job status. Unknown is not success.",
         )
         .requires("jobs.read")
+        .meta(crate::mcp::oauth_http::tool_metadata("jobs.read"))
         .handle_with(|i: JobInput| async move {
             scoped("jobs.read", async |p| {
                 get_project_job::status(
@@ -255,6 +266,7 @@ fn register_tools() {
             "Get bounded completed receipt or pending status; output may be untrusted file content.",
         )
         .requires("jobs.read")
+        .meta(crate::mcp::oauth_http::tool_metadata("jobs.read"))
         .handle_with(|i: JobInput| async move {
             scoped("jobs.read", async |p| {
                 get_project_job::result(
@@ -274,6 +286,7 @@ fn register_tools() {
             "Cancel pending job or request cancellation of a claimed managed read; wait for acknowledgement.",
         )
         .requires("jobs.cancel")
+        .meta(crate::mcp::oauth_http::tool_metadata("jobs.cancel"))
         .writes()
         .handle_with(|i: JobInput| async move {
             scoped("jobs.cancel", async |p| {

@@ -1,6 +1,8 @@
 #![cfg(feature = "mcp-for-laravel-rust")]
 #[path = "fixtures/mcp_oauth_project.rs"]
 mod fixture_project;
+#[path = "fixtures/mcp_oauth_wire.rs"]
+mod fixture_wire;
 
 use app::{
     config::mcp_oauth::McpOAuth,
@@ -29,7 +31,6 @@ fn provider_app() -> Application {
     assert!(issuer.starts_with("https://127.0.0.1:"));
     app::testing::configure()
         .with_envs([
-            ("APP_URL", "https://roxi.example.invalid"),
             ("MCP_HTTP", "true"),
             ("MCP_ALLOW_WRITES", "true"),
             ("MCP_TOKEN", ""),
@@ -42,7 +43,8 @@ fn provider_app() -> Application {
         ])
         .with_env("MCP_AUTHORIZATION_SERVERS", &issuer)
         .with_env("ROXI_MCP_OAUTH_ISSUER", &issuer)
-        .with_env("ROXI_MCP_OAUTH_RESOURCE", resource)
+        .with_env("APP_URL", resource.strip_suffix(PATH).unwrap())
+        .with_env("ROXI_MCP_OAUTH_RESOURCE", &resource)
         .with_env(
             "ROXI_MCP_OAUTH_INTROSPECTION_URL",
             format!("{issuer}/protocol/openid-connect/token/introspect"),
@@ -134,6 +136,18 @@ async fn real_provider_pkce_token_acceptance(app: Application) -> laravel::Resul
         response.json()["result"]["structuredContent"]["intent"]["state"],
         "pending_approval"
     );
+    if std::env::var_os("ROXI_QA_MCP_SDK_DIR").is_some() {
+        fixture_wire::run(
+            &app,
+            &settings.resource,
+            &settings.issuer,
+            &org,
+            &project,
+            "roxi-mcp-qa",
+            &root(),
+        )
+        .await?;
+    }
     mcp_oauth::revoke(&binding).await?;
     app.post(PATH)
         .header("authorization", &auth)
