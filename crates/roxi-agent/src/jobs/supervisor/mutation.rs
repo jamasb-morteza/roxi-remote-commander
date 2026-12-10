@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     connections::managed_mutation::ManagedMutationSession,
-    jobs::mutation::{ManagedOffer, deliver, execute_prepared},
+    jobs::mutation::{ManagedOffer, execute_prepared, reconcile},
     process::mutation_worker::{MutationControl, NativeMutationBackend, PreparedMutation},
 };
 use serde::Serialize;
@@ -167,6 +167,25 @@ impl ReadSupervisor {
         self.mutations.backend = Some(Arc::new(NativeMutationBackend::new(binary)?));
         Ok(())
     }
+    /// Reopen existing mutation journals once, under the exclusive Store
+    /// lock, before any new managed execution is admitted.
+    pub(crate) async fn recover_existing_mutations(&mut self) -> Result<Vec<Uuid>> {
+        let mut failed = Vec::new();
+        if !self.mutation_enabled() {
+            return Ok(failed);
+        }
+        for profile in self.store.profile_ids()? {
+            match std::fs::symlink_metadata(self.store.profile_dir(profile).join("mutation-journal.sqlite")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {}
+            }
+            if self.mutations.journal(&self.store, profile).await.is_err() {
+                self.revoke(profile);
+                failed.push(profile);
+            }
+        }
+        Ok(failed)
+    }
     pub fn mutation_enabled(&self) -> bool {
         self.mutations.backend.is_some()
     }
@@ -277,14 +296,7 @@ impl ReadSupervisor {
         mut session: Box<ManagedMutationSession>,
         job: Uuid,
     ) -> Result<Box<ManagedMutationSession>> {
-        let offer = session.offer(job).await?;
-        let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
-        let receipt = journal
-            .receipt_bound(offer.identity(), &offer.lease_digest(dispatch))
-            .await?
-            .ok_or(Error::Conflict)?;
-        deliver(&mut session, job, dispatch, &receipt).await?;
-        journal.mark_reconciled(job).await?;
+        reconcile(&journal, &mut session, job).await?;
         Ok(session)
     }
 }

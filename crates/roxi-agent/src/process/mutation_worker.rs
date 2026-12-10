@@ -242,8 +242,20 @@ impl NativeMutationBackend {
         deadline: Instant,
         authorize: impl FnOnce(&Evidence) -> Result<()>,
     ) -> Result<Receipt> {
-        self.run_inner(prepared, owner, control, deadline, authorize, |_| Ok(()))
+        self.run_checked(prepared, owner, control, deadline, || Ok(()), authorize)
     }
+    pub(crate) fn run_checked(
+        &self,
+        prepared: PreparedMutation,
+        owner: &Store,
+        control: &MutationControl,
+        deadline: Instant,
+        check: impl FnMut() -> Result<()>,
+        authorize: impl FnOnce(&Evidence) -> Result<()>,
+    ) -> Result<Receipt> {
+        self.run_guarded(prepared, owner, control, deadline, check, authorize, |_| Ok(()))
+    }
+    #[cfg(test)]
     fn run_inner(
         &self,
         prepared: PreparedMutation,
@@ -253,16 +265,33 @@ impl NativeMutationBackend {
         authorize: impl FnOnce(&Evidence) -> Result<()>,
         released: impl FnOnce(&Evidence) -> Result<()>,
     ) -> Result<Receipt> {
+        self.run_guarded(prepared, owner, control, deadline, || Ok(()), authorize, released)
+    }
+    fn run_guarded(
+        &self,
+        prepared: PreparedMutation,
+        owner: &Store,
+        control: &MutationControl,
+        deadline: Instant,
+        mut authority: impl FnMut() -> Result<()>,
+        authorize: impl FnOnce(&Evidence) -> Result<()>,
+        released: impl FnOnce(&Evidence) -> Result<()>,
+    ) -> Result<Receipt> {
         if self.fenced.load(Ordering::Acquire) {
             return Err(Error::Isolation);
         }
         verify_binary(&self.binary)?;
         let deadline = deadline.min(Instant::now() + WALL);
-        let precheck = || {
+        let mut precheck = || {
             if control.cancelled() || Instant::now() >= deadline {
                 Err(Error::Conflict)
             } else {
-                Ok(())
+                authority()?;
+                if control.cancelled() || Instant::now() >= deadline {
+                    Err(Error::Conflict)
+                } else {
+                    Ok(())
+                }
             }
         };
         let postcheck = || {
@@ -272,8 +301,12 @@ impl NativeMutationBackend {
                 Ok(())
             }
         };
-        if precheck().is_err() {
-            return Ok(cancelled());
+        if let Err(e) = precheck() {
+            return if control.cancelled() || Instant::now() >= deadline {
+                Ok(cancelled())
+            } else {
+                Err(e)
+            };
         }
         prepared.revalidate()?;
         let input = Input {
@@ -335,7 +368,7 @@ impl NativeMutationBackend {
         let result = (|| -> Result<Receipt> {
             channel::send_fds(&socket, [prepared.parent.pinned_fd(), owner.worker_lock_fd()])?;
             channel::write_frame(&mut socket, &input, channel::REQUEST_MAX)?;
-            let evidence: MutationEvidence = channel::read_frame(&mut socket, channel::REQUEST_MAX, precheck)?;
+            let evidence: MutationEvidence = channel::read_frame(&mut socket, channel::REQUEST_MAX, &mut precheck)?;
             verify(&evidence.common, &scope_path, child.id())?;
             if !evidence.owner_lock_denial_verified {
                 return Err(Error::Isolation);
@@ -344,7 +377,7 @@ impl NativeMutationBackend {
             // until the second gate is durably authorized.
             precheck()?;
             socket.write_all(&[1])?;
-            let first: Reply = channel::read_frame(&mut socket, channel::RESPONSE_MAX, precheck)?;
+            let first: Reply = channel::read_frame(&mut socket, channel::RESPONSE_MAX, &mut precheck)?;
             let reply = match first {
                 Reply::CommitReady => {
                     precheck()?;
@@ -700,6 +733,116 @@ mod tests {
             assert!(journal.accept_new(job, &digest).await.is_err());
             assert_eq!(journal.recover_after_process_restart().await.unwrap(), 0);
             assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
+        });
+    }
+    #[test]
+    #[ignore = "helper only; invoked by native_mutation_parent_crash"]
+    fn mutation_crash_helper() {
+        let base = PathBuf::from(std::env::var_os("ROXI_MUTATION_CRASH_QA").expect("private fixture"));
+        let ids = fs::read_to_string(base.join("identity")).unwrap();
+        let ids: Vec<_> = ids.lines().map(|s| Uuid::parse_str(s).unwrap()).collect();
+        let profile = ids[0];
+        let job = JobIdentity {
+            id: ids[1],
+            project_id: ids[2],
+            workspace_id: ids[3],
+            actor_id: 1,
+        };
+        let store = Store::open(&base.join("state")).unwrap();
+        let root = base.join("workspace");
+        let binary = PathBuf::from(std::env::var_os("ROXI_NATIVE_QA_BINARY").unwrap());
+        let backend = NativeMutationBackend::new(&binary).unwrap();
+        let prepared = backend.prepare(&root, replacement(&root), &store).unwrap();
+        let digest = prepared.digest(profile, job).unwrap();
+        let runtime = rt();
+        let journal = runtime
+            .block_on(Journal::open_mutation(&store.profile_dir(profile), profile))
+            .unwrap();
+        runtime.block_on(async {
+            journal.accept_new(job, &digest).await.unwrap();
+            journal.mark_running(job).await.unwrap();
+        });
+        let _ = backend.run(
+            prepared,
+            &store,
+            &MutationControl::default(),
+            Instant::now() + WALL,
+            |e| {
+                runtime.block_on(journal.authorize_mutation(job, &digest))?;
+                fs::write(base.join("ready.tmp"), serde_json::to_vec(e).unwrap())?;
+                fs::rename(base.join("ready.tmp"), base.join("ready"))?;
+                std::thread::sleep(Duration::from_secs(8));
+                Err(Error::Transport)
+            },
+        );
+    }
+
+    #[test]
+    #[ignore = "requires real delegated systemd and Landlock"]
+    fn native_mutation_parent_crash() {
+        let (tmp, store, root, _backend) = setup();
+        let profile = store
+            .create("https://example.test", "Mutation crash fixture")
+            .unwrap()
+            .id;
+        let job = identity();
+        fs::write(
+            tmp.path().join("identity"),
+            format!("{profile}\n{}\n{}\n{}", job.id, job.project_id, job.workspace_id),
+        )
+        .unwrap();
+        drop(store);
+        let mut parent = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "process::mutation_worker::tests::mutation_crash_helper",
+            ])
+            .env("ROXI_MUTATION_CRASH_QA", tmp.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let evidence: Evidence = loop {
+            if let Ok(data) = fs::read(tmp.path().join("ready")) {
+                break serde_json::from_slice(&data).unwrap();
+            }
+            if Instant::now() > deadline || parent.try_wait().unwrap().is_some() {
+                let _ = parent.kill();
+                let _ = parent.wait();
+                panic!("mutation crash fixture did not reach commit fence");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let locked = matches!(Store::open(&tmp.path().join("state")), Err(Error::Conflict));
+        let child_exists = Path::new(&format!("/proc/{}/status", evidence.pid)).exists();
+        parent.kill().unwrap();
+        parent.wait().unwrap();
+        assert!(locked && child_exists);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let recovered = loop {
+            match Store::open(&tmp.path().join("state")) {
+                Ok(s) => break s,
+                Err(Error::Conflict) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                other => panic!("mutation Store recovery failed: {}", other.err().unwrap()),
+            }
+        };
+        empty_scope(Path::new(&evidence.limits.cgroup_path)).unwrap();
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "original");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let runtime = rt();
+        runtime.block_on(async {
+            let journal = Journal::open_mutation(&recovered.profile_dir(profile), profile)
+                .await
+                .unwrap();
+            assert_eq!(journal.recover_after_process_restart().await.unwrap(), 1);
+            assert!(journal.mutation_authorized(job).await.unwrap());
+            assert_eq!(journal.unknown_jobs().await.unwrap(), vec![job]);
+            assert!(journal.receipt(job).await.unwrap().is_none());
+            assert!(journal.accept_new(job, &"00".repeat(32)).await.is_err());
+            assert_eq!(journal.recover_after_process_restart().await.unwrap(), 0);
+            journal.close().await;
         });
     }
 }

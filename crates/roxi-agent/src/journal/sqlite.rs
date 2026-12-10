@@ -329,6 +329,11 @@ impl Journal {
         tx.commit().await?;
         Ok(())
     }
+    pub(crate) async fn unknown_bound(&self, job: JobIdentity, digest: &str) -> Result<bool> {
+        let actor = job.validate()?;
+        Ok(sqlx::query_scalar::<_,i64>("SELECT count(*) FROM jobs WHERE id=? AND project_id=? AND workspace_id=? AND actor_id=? AND digest=? AND state='unknown'")
+            .bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor).bind(digest).fetch_one(&self.pool).await?==1)
+    }
     pub async fn receipt_bound(&self, job: JobIdentity, digest: &str) -> Result<Option<Receipt>> {
         let actor = job.validate()?;
         let body:Option<String>=sqlx::query_scalar("SELECT r.body FROM job_receipts r JOIN jobs j ON j.id=r.job_id WHERE j.id=? AND j.project_id=? AND j.workspace_id=? AND j.actor_id=? AND j.digest=?").bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor).bind(digest).fetch_optional(&self.pool).await?;

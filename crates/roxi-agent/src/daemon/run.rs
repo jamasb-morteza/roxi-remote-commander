@@ -71,6 +71,12 @@ async fn run_inner(
         );
     }
 
+    for id in execution.recover_existing_mutations().await? {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"mutation_journal_rejected","profile_id":id})
+        );
+    }
     for id in store.profile_ids()? {
         match start_profile(&store, &mut supervisor, id) {
             Ok(true) => {}
@@ -108,6 +114,25 @@ async fn run_inner(
                         mutations.control(&store,&mut execution,request).await.map(Some)
                     },
                     super::control::Request::MutationPilot{..}=>Err(Error::Authentication),
+                    super::control::Request::SwitchPilot{profile_id,lane} if mutation_enabled
+                        && supervisor.state(profile_id).is_none() && !enrollments.busy(profile_id)=>{
+                        async {
+                            if store.enabled(profile_id)?{return Err(Error::Authentication);}
+                            use super::control::PilotLane;
+                            match lane{
+                                PilotLane::Read if !pilot.owns(profile_id)=>{
+                                    mutations.release_idle(profile_id,&execution)?;
+                                    pilot.control(&store,&mut execution,super::read_pilot::Request::Open{profile_id}).await.map(Some)
+                                },
+                                PilotLane::Mutation if !mutations.owns(profile_id)=>{
+                                    pilot.release_idle(profile_id)?;
+                                    mutations.control(&store,&mut execution,super::mutation_pilot::Request::Open{profile_id}).await.map(Some)
+                                },
+                                _=>Err(Error::Conflict)
+                            }
+                        }.await
+                    },
+                    super::control::Request::SwitchPilot{..}=>Err(Error::Authentication),
                     request=>apply_control(&store,&mut supervisor,&mut enrollments,&mut execution,&pilot,&mutations,request).await,
                 };
                 let profiles=super::control::snapshot(&store,&supervisor).unwrap_or_default();
@@ -219,7 +244,9 @@ async fn apply_control(
     use super::control::Request;
     match request {
         Request::Status => Ok(None),
-        Request::ReadPilot { .. } | Request::MutationPilot { .. } => Err(Error::Authentication),
+        Request::ReadPilot { .. } | Request::MutationPilot { .. } | Request::SwitchPilot { .. } => {
+            Err(Error::Authentication)
+        }
         Request::EnrollmentCreate { origin, label } => {
             let p = store.create(&origin, &label)?;
             Ok(Some(serde_json::json!({"profile_id":p.id})))

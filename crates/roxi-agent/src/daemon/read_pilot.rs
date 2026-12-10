@@ -167,6 +167,22 @@ impl Pilot {
     pub fn owns(&self, id: Uuid) -> bool {
         self.profiles.contains_key(&id)
     }
+    /// Only a fully drained local owner can relinquish its session to another lane.
+    pub(crate) fn release_idle(&mut self, id: Uuid) -> Result<()> {
+        let p = self.profiles.get(&id).ok_or(Error::Invalid)?;
+        if p.state != "ready"
+            || p.task.is_some()
+            || p.consent.is_some()
+            || p.work.is_some()
+            || p.reconcile
+            || p.deferred != 0
+            || p.session.is_none()
+        {
+            return Err(Error::Conflict);
+        }
+        self.profiles.remove(&id);
+        Ok(())
+    }
     pub async fn control(
         &mut self,
         store: &Arc<Store>,

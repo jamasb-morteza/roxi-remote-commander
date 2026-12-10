@@ -1693,19 +1693,43 @@ async fn native_profile_csr_mtls_rotation_joins_real_gateway(_app: Application) 
 
 #[cfg(feature = "mcp-for-laravel-rust")]
 fn isolated_mcp_read_app() -> Application {
-    app::testing::configure()
-        .with_envs([
-            ("MCP_HTTP", "true"),
-            ("MCP_ALLOW_WRITES", "true"),
-            ("MCP_TOKEN", ""),
-            ("MCP_TOKENS", ""),
-            ("MCP_AUTHORIZATION_SERVERS", ""),
-            ("MCP_ALLOW", ""),
-            ("MCP_ORIGINS", ""),
-            ("MCP_PATH", "/mcp"),
-            ("MCP_LARGEST_ANSWER", "262144"),
-        ])
-        .create()
+    let builder = app::testing::configure().with_envs([
+        ("MCP_HTTP", "true"),
+        ("MCP_ALLOW_WRITES", "true"),
+        ("MCP_TOKEN", ""),
+        ("MCP_TOKENS", ""),
+        ("MCP_AUTHORIZATION_SERVERS", ""),
+        ("MCP_ALLOW", ""),
+        ("MCP_ORIGINS", ""),
+        ("MCP_PATH", "/mcp"),
+        ("MCP_LARGEST_ANSWER", "262144"),
+    ]);
+    #[cfg(feature = "local-mcp-oauth")]
+    if local_oauth_qa() {
+        let origin = "https://roxi.example.invalid";
+        return app::mcp::local_oauth::configure(builder)
+            .with_envs([
+                ("ROXI_MCP_OAUTH_TEST_ENABLED", "true"),
+                ("ROXI_MCP_LOCAL_OAUTH_TEST_ENABLED", "true"),
+                ("ROXI_WEB_LOCAL_AUTH", "true"),
+                ("ROXI_GOOGLE_ONLY", "false"),
+                ("GOOGLE_CLIENT_ID", ""),
+                ("APP_URL", origin),
+                ("MCP_AUTHORIZATION_SERVERS", origin),
+                ("ROXI_MCP_OAUTH_ISSUER", origin),
+                (
+                    "ROXI_MCP_OAUTH_RESOURCE",
+                    "https://roxi.example.invalid/api/mcp/projects",
+                ),
+            ])
+            .create();
+    }
+    builder.create()
+}
+
+#[cfg(feature = "mcp-for-laravel-rust")]
+fn local_oauth_qa() -> bool {
+    cfg!(feature = "local-mcp-oauth") && std::env::var_os("ROXI_QA_LOCAL_OAUTH_MUTATION").is_some()
 }
 
 #[cfg_attr(feature="mcp-for-laravel-rust",laravel::test(app=isolated_mcp_read_app))]
@@ -1863,20 +1887,43 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         server_key(),
     ));
     let mutation_qa = std::env::var_os("ROXI_QA_MANAGED_MUTATION").is_some();
-    let relay = if mutation_qa {
-        laravel::task::spawn(gateway::serve_mtls_mutation_pilot(
-            wss,
-            signer.roots(),
-            server_chain(),
-            server_key(),
-        ))
-    } else {
-        laravel::task::spawn(gateway::serve_mtls_read_pilot(
-            wss,
-            signer.roots(),
-            server_chain(),
-            server_key(),
-        ))
+    #[cfg(feature = "mcp-for-laravel-rust")]
+    let faults = Arc::new(gateway::MutationFaults::default());
+    let relay = {
+        #[cfg(feature = "qa-mutation-faults")]
+        let fault_listener = mutation_qa && std::env::var_os("ROXI_QA_LOCAL_OAUTH_MUTATION").is_some();
+        #[cfg(not(feature = "qa-mutation-faults"))]
+        let fault_listener = false;
+        if fault_listener {
+            #[cfg(feature = "qa-mutation-faults")]
+            {
+                laravel::task::spawn(gateway::serve_mtls_mutation_fault_pilot(
+                    wss,
+                    signer.roots(),
+                    server_chain(),
+                    server_key(),
+                    faults.clone(),
+                ))
+            }
+            #[cfg(not(feature = "qa-mutation-faults"))]
+            {
+                unreachable!()
+            }
+        } else if mutation_qa {
+            laravel::task::spawn(gateway::serve_mtls_mutation_pilot(
+                wss,
+                signer.roots(),
+                server_chain(),
+                server_key(),
+            ))
+        } else {
+            laravel::task::spawn(gateway::serve_mtls_read_pilot(
+                wss,
+                signer.roots(),
+                server_chain(),
+                server_key(),
+            ))
+        }
     };
     let store = Store::open(&dir.0.join("state")).unwrap();
     let a = User::factory().create().await?;
@@ -2104,10 +2151,16 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     assert_eq!(pilot.attach(sa).await.unwrap().reconciled, 0);
     assert_eq!(pilot.attach(sb).await.unwrap().reconciled, 0);
     #[cfg(feature = "mcp-for-laravel-rust")]
-    Box::pin(authenticated_mcp_runner_fixture(
-        &app, &mut pilot, aid, bid, &a, &b, &org, &pa, &pb, &work_a, &work_b, da, device_b, &root_a, &root_b, admission,
-    ))
-    .await?;
+    {
+        Box::pin(setup_mcp_machine_context(&a, &org, &pa, &pb, da, device_b)).await?;
+        if !local_oauth_qa() {
+            Box::pin(authenticated_mcp_runner_fixture(
+                &app, &mut pilot, aid, bid, &a, &b, &org, &pa, &pb, &work_a, &work_b, da, device_b, &root_a, &root_b,
+                admission,
+            ))
+            .await?;
+        }
+    }
 
     assert!(pilot.offer(aid, jid_b).await.is_err());
     assert!(pilot.offer(bid, jid_a).await.is_err());
@@ -2228,11 +2281,20 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
             da,
             &root_a,
             &root_b,
+            faults.clone(),
         ))
         .await?
     } else {
         store
     };
+    #[cfg(feature = "local-mcp-oauth")]
+    if local_oauth_qa() {
+        assert!(mutation_qa, "OAuth mutation QA requires actual native mutation opt-in");
+        http.abort();
+        relay.abort();
+        println!("Local OAuth PKCE token to actual managed native Write/Edit and receipt acceptance passed");
+        return Ok(());
+    }
     // The daemon refreshed the credentials; use a fresh pair for existing heartbeat/renewal tests.
     let access_a = client_a.refresh_managed(&store, aid).await.unwrap();
     let access_b = client_b.refresh_managed(&store, bid).await.unwrap();
@@ -2737,33 +2799,15 @@ async fn managed_daemon_read_fixture(
 }
 
 #[cfg(feature = "mcp-for-laravel-rust")]
-async fn authenticated_mcp_runner_fixture(
-    app: &Application,
-    pilot: &mut roxi_agent::jobs::managed_pilot::ManagedReadPilot,
-    aid: Uuid,
-    bid: Uuid,
+async fn setup_mcp_machine_context(
     a: &User,
-    b: &User,
     org: &str,
     pa: &str,
     pb: &str,
-    wa: &str,
-    wb: &str,
     da: &str,
     db_device: &str,
-    root_a: &std::path::Path,
-    root_b: &std::path::Path,
-    admission: roxi_agent::scheduler::Admission,
 ) -> laravel::Result<()> {
-    use app::domains::{
-        identity::actions::mcp_pilot,
-        projects::{actions::manage_machine, dto::context::MachineContextInput},
-        quota::actions::request_quota,
-    };
-    use laravel::testing::MakesHttpRequests;
-    use serde_json::{Value, json};
-
-    app::mcp::tools::read_pilot::register();
+    use app::domains::projects::{actions::manage_machine, dto::context::MachineContextInput};
     manage_machine::set(
         a.id,
         org,
@@ -2790,6 +2834,32 @@ async fn authenticated_mcp_runner_fixture(
         },
     )
     .await?;
+    Ok(())
+}
+#[cfg(feature = "mcp-for-laravel-rust")]
+async fn authenticated_mcp_runner_fixture(
+    app: &Application,
+    pilot: &mut roxi_agent::jobs::managed_pilot::ManagedReadPilot,
+    aid: Uuid,
+    bid: Uuid,
+    a: &User,
+    b: &User,
+    org: &str,
+    pa: &str,
+    pb: &str,
+    wa: &str,
+    wb: &str,
+    da: &str,
+    db_device: &str,
+    root_a: &std::path::Path,
+    root_b: &std::path::Path,
+    admission: roxi_agent::scheduler::Admission,
+) -> laravel::Result<()> {
+    use app::domains::{identity::actions::mcp_pilot, quota::actions::request_quota};
+    use laravel::testing::MakesHttpRequests;
+    use serde_json::{Value, json};
+
+    app::mcp::tools::read_pilot::register();
     let token_a = mcp_pilot::issue(a.id, org, true, 600).await?;
     let token_b = mcp_pilot::issue(b.id, org, true, 600).await?;
     let readonly = mcp_pilot::issue(a.id, org, false, 600).await?;
@@ -3036,6 +3106,7 @@ async fn authenticated_mutation_fixture(
     device: &str,
     root: &std::path::Path,
     other_root: &std::path::Path,
+    faults: Arc<gateway::MutationFaults>,
 ) -> laravel::Result<roxi_agent::profiles::Store> {
     use app::domains::{
         identity::actions::mcp_pilot,
@@ -3057,8 +3128,24 @@ async fn authenticated_mutation_fixture(
         std::path::PathBuf::from(std::env::var_os("ROXI_NATIVE_QA_BINARY").expect("explicit native QA binary"));
     fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
     manage_grant::set(a.id, org, project, binding, &a.id.to_string(), "write").await?;
-    let token = mcp_pilot::issue_mutation(a.id, org, 600).await?;
-    app::mcp::tools::mutation_pilot::register();
+    #[cfg(feature = "local-mcp-oauth")]
+    let oauth = if local_oauth_qa() {
+        Some(Box::pin(issue_local_mutation_token(app, a, org)).await?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "local-mcp-oauth"))]
+    let oauth: Option<String> = None;
+    let (token, endpoint) = if let Some(token) = oauth {
+        app::mcp::tools::read_pilot::register_oauth();
+        (token, "/api/mcp/projects")
+    } else {
+        app::mcp::tools::mutation_pilot::register();
+        (
+            mcp_pilot::issue_mutation(a.id, org, 600).await?,
+            "/api/mcp/filesystem-mutations",
+        )
+    };
     let owner = LocalMutationOwner::new(store, &binary).unwrap();
     let connect = async || {
         ManagedMutationSession::connect(owner.store(), aid, access_a, tls_a.clone())
@@ -3066,7 +3153,6 @@ async fn authenticated_mutation_fixture(
             .unwrap()
     };
     let mut session = connect().await;
-    let endpoint = "/api/mcp/filesystem-mutations";
     let call = async |name: &str, args: Value| -> Value {
         let r = app
             .post(endpoint)
@@ -3273,6 +3359,7 @@ async fn authenticated_mutation_fixture(
         workspace,
         root,
         other_root,
+        faults,
     ))
     .await
 }
@@ -3294,6 +3381,7 @@ async fn mixed_mutation_fixture(
     workspace: &str,
     root: &std::path::Path,
     other_root: &std::path::Path,
+    _faults: Arc<gateway::MutationFaults>,
 ) -> laravel::Result<roxi_agent::profiles::Store> {
     use app::domains::{
         jobs::{
@@ -3512,6 +3600,18 @@ async fn mixed_mutation_fixture(
         .unwrap()
         .ok
     );
+    assert!(
+        !control::request(
+            state,
+            &control::Request::SwitchPilot {
+                profile_id: aid,
+                lane: control::PilotLane::Read
+            }
+        )
+        .await
+        .unwrap()
+        .ok
+    );
     assert!(!root.join("daemon-write.txt").exists());
     assert!(
         local(
@@ -3596,6 +3696,162 @@ async fn mixed_mutation_fixture(
         fs::read_to_string(root.join("daemon-second.txt")).unwrap(),
         "mixed worker"
     );
+    if local_oauth_qa() {
+        // Explicit, drained same-profile lane change. No second concurrent session.
+        let switch = async |lane| {
+            control::request(state, &control::Request::SwitchPilot { profile_id: aid, lane })
+                .await
+                .unwrap()
+        };
+        let device_a = access_a.principal.device_id.to_string();
+        let old_generation = db::query!("SELECT connection_generation FROM devices WHERE id=CAST({device_a} AS uuid)")
+            .scalar::<i64>()
+            .await?;
+        assert!(switch(control::PilotLane::Read).await.ok);
+        assert!(!local(state, M::Status { profile_id: aid }).await.ok);
+        async fn read_ready(state: &Path, profile_id: Uuid, desired: &str) -> serde_json::Value {
+            timeout(Duration::from_secs(20), async {
+                loop {
+                    let r = control::request(
+                        state,
+                        &control::Request::ReadPilot {
+                            request: R::Status { profile_id },
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    if let Some(data) = r.data {
+                        if data["state"] == desired && data["busy"] == false {
+                            return data;
+                        }
+                        assert_ne!(data["state"], "reconnect_required");
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap()
+        }
+        read_ready(state, aid, "ready").await;
+        let device_a = access_a.principal.device_id.to_string();
+        let new_generation = db::query!("SELECT connection_generation FROM devices WHERE id=CAST({device_a} AS uuid)")
+            .scalar::<i64>()
+            .await?;
+        assert!(new_generation > old_generation);
+        let bind=db::query!("SELECT id::text FROM workspace_device_bindings WHERE device_id=CAST({device_a} AS uuid) AND project_id=CAST({project} AS uuid) AND workspace_id=CAST({workspace} AS uuid)").scalar::<String>().await?.unwrap();
+        let readback = create_intent::execute(
+            a.id,
+            org,
+            project,
+            CreateIntent {
+                binding_id: bind,
+                request_id: Uuid::new_v4().to_string(),
+                operation: Operation::ReadFile {
+                    path: "daemon-second.txt".into(),
+                },
+            },
+        )
+        .await?;
+        let read_id = Uuid::parse_str(&readback.id).unwrap();
+        assert!(
+            control::request(
+                state,
+                &control::Request::ReadPilot {
+                    request: R::Inspect {
+                        profile_id: aid,
+                        job_id: read_id
+                    }
+                }
+            )
+            .await
+            .unwrap()
+            .ok
+        );
+        let c = read_ready(state, aid, "awaiting_consent").await;
+        assert!(!switch(control::PilotLane::Mutation).await.ok);
+        let read_consent = Uuid::parse_str(c["consent"]["id"].as_str().unwrap()).unwrap();
+        assert!(
+            control::request(
+                state,
+                &control::Request::ReadPilot {
+                    request: R::Approve {
+                        profile_id: aid,
+                        consent_id: read_consent,
+                        root: root.to_str().unwrap().into()
+                    }
+                }
+            )
+            .await
+            .unwrap()
+            .ok
+        );
+        read_ready(state, aid, "ready").await;
+        assert!(
+            app::domains::jobs::actions::show_receipt::execute(a.id, org, project, &readback.id)
+                .await?
+                .stdout
+                .contains("mixed worker")
+        );
+        assert!(switch(control::PilotLane::Mutation).await.ok);
+        wait(state, aid, |s| s["state"] == "ready" && s["online"] == true).await;
+        assert!(
+            !control::request(
+                state,
+                &control::Request::ReadPilot {
+                    request: R::Approve {
+                        profile_id: aid,
+                        consent_id: read_consent,
+                        root: root.to_str().unwrap().into()
+                    }
+                }
+            )
+            .await
+            .unwrap()
+            .ok
+        );
+        let after = write("daemon-after-switch.txt").await?;
+        let after_id = Uuid::parse_str(&after.intent.id).unwrap();
+        assert!(
+            local(
+                state,
+                M::Inspect {
+                    profile_id: aid,
+                    job_id: after_id
+                }
+            )
+            .await
+            .ok
+        );
+        let c = wait(state, aid, |s| s["state"] == "awaiting_consent").await;
+        let fresh = Uuid::parse_str(c["consent"]["id"].as_str().unwrap()).unwrap();
+        assert!(
+            local(
+                state,
+                M::Approve {
+                    profile_id: aid,
+                    consent_id: fresh,
+                    root: root.to_str().unwrap().into()
+                }
+            )
+            .await
+            .ok
+        );
+        wait(state, aid, |s| {
+            s["state"] == "ready" && s["job"]["state"] == "succeeded"
+        })
+        .await;
+        assert_eq!(
+            fs::read_to_string(root.join("daemon-after-switch.txt")).unwrap(),
+            "mixed worker"
+        );
+    }
+    #[cfg(feature = "qa-mutation-faults")]
+    if local_oauth_qa() {
+        Box::pin(mutation_fault_fixture(
+            state, aid, a, org, project, workspace, root, &_faults,
+        ))
+        .await?;
+    }
     assert!(local(state, M::Close { profile_id: aid }).await.ok);
     stop.send(()).unwrap();
     timeout(Duration::from_secs(15), daemon)
@@ -3607,4 +3863,279 @@ async fn mixed_mutation_fixture(
         "Shared managed mutation QA: distinct roots overlap in time, same root serialized, scoped cancellation, local daemon one-use consent and receipt replay passed"
     );
     Ok(roxi_agent::profiles::Store::open(state).unwrap())
+}
+
+#[cfg(feature = "local-mcp-oauth")]
+async fn issue_local_mutation_token(app: &Application, user: &User, org: &str) -> laravel::Result<String> {
+    use app::domains::identity::actions::local_mcp;
+    use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+    use laravel::testing::MakesHttpRequests;
+    use serde_json::json;
+    local_mcp::admit_mutation(user.id, org).await?;
+    let redirect = "http://127.0.0.1:49191/callback";
+    let client = local_mcp::register_public_client("Native mutation acceptance", &[redirect.into()]).await?;
+    let origin = laravel::config().app.url.clone();
+    let resource = format!("{origin}/api/mcp/projects");
+    let verifier = crypto::random_hex::<32>()?;
+    let challenge = URL_SAFE_NO_PAD.encode(ring::digest::digest(&ring::digest::SHA256, verifier.as_bytes()).as_ref());
+    let mut url = reqwest::Url::parse(&format!("{origin}/oauth/authorize")).unwrap();
+    let scopes = [
+        "projects.read",
+        "jobs.read",
+        "jobs.submit",
+        "jobs.cancel",
+        "files.write",
+    ];
+    let state = crypto::random_hex::<16>()?;
+    url.query_pairs_mut().extend_pairs([
+        ("client_id", client.as_str()),
+        ("redirect_uri", redirect),
+        ("response_type", "code"),
+        ("state", state.as_str()),
+        ("resource", resource.as_str()),
+        ("scope", &scopes.join(" ")),
+        ("code_challenge_method", "S256"),
+        ("code_challenge", challenge.as_str()),
+    ]);
+    let consent = app
+        .get(url.as_str())
+        .acting_as(user)
+        .header("accept", "application/json")
+        .await;
+    consent.assert_ok();
+    let approval = app
+        .post("/oauth/authorize")
+        .acting_as(user)
+        .with_cookies_from(&consent)
+        .json(json!({"authorization":consent.json()["authorization"],"scopes":scopes}))
+        .await;
+    approval.assert_ok();
+    let callback = reqwest::Url::parse(approval.json()["redirect_to"].as_str().unwrap()).unwrap();
+    assert_eq!(callback.query_pairs().find(|(k, _)| k == "state").unwrap().1, state);
+    let code = callback
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let token = app
+        .post("/oauth/token")
+        .form([
+            ("client_id", client.as_str()),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", redirect),
+            ("resource", resource.as_str()),
+            ("code", code.as_str()),
+            ("code_verifier", verifier.as_str()),
+        ])
+        .await;
+    token.assert_ok();
+    Ok(token.json()["access_token"].as_str().unwrap().to_owned())
+}
+
+#[cfg(feature = "qa-mutation-faults")]
+async fn mutation_fault_fixture(
+    state: &std::path::Path,
+    profile: Uuid,
+    a: &User,
+    org: &str,
+    project: &str,
+    workspace: &str,
+    root: &std::path::Path,
+    faults: &gateway::MutationFaults,
+) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::{
+            actions::{cancel_intent, create_project_intent, get_project_job},
+            dto::intent::Operation,
+        },
+        projects::dto::context::TargetSelector,
+    };
+    use gateway::{MutationFault, MutationGate};
+    use roxi_agent::daemon::{control, mutation_pilot::Request as M};
+    use std::{fs, path::Path};
+    async fn local(state: &Path, request: M) -> control::Reply {
+        control::request(state, &control::Request::MutationPilot { request })
+            .await
+            .unwrap()
+    }
+    async fn wait(state: &Path, profile: Uuid, predicate: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let r = local(state, M::Status { profile_id: profile }).await;
+                if let Some(data) = r.data {
+                    if predicate(&data) {
+                        return data;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("fault test state")
+    }
+    let submit = async |name: &str, fault: MutationFault| -> laravel::Result<Uuid> {
+        let job = create_project_intent::execute(
+            a.id,
+            org,
+            project,
+            TargetSelector {
+                machine: "app".into(),
+                workspace: Some(workspace.into()),
+            },
+            Uuid::new_v4().to_string(),
+            Operation::WriteFile {
+                path: name.into(),
+                expected_revision: None,
+                content: "fault fixture content".into(),
+            },
+        )
+        .await?;
+        let id = Uuid::parse_str(&job.intent.id).unwrap();
+        faults.arm(id, fault);
+        assert!(
+            local(
+                state,
+                M::Inspect {
+                    profile_id: profile,
+                    job_id: id
+                }
+            )
+            .await
+            .ok
+        );
+        let c = wait(state, profile, |s| s["state"] == "awaiting_consent").await;
+        let consent_id = Uuid::parse_str(c["consent"]["id"].as_str().unwrap()).unwrap();
+        assert!(
+            local(
+                state,
+                M::Approve {
+                    profile_id: profile,
+                    consent_id,
+                    root: root.to_str().unwrap().into()
+                }
+            )
+            .await
+            .ok
+        );
+        Ok(id)
+    };
+    let reconcile = async |job_id| {
+        assert!(
+            local(
+                state,
+                M::Reconcile {
+                    profile_id: profile,
+                    job_id
+                }
+            )
+            .await
+            .ok
+        );
+        wait(state, profile, |s| s["state"] == "reconciled" && s["online"] == true).await;
+    };
+    let gate = Arc::new(MutationGate::default());
+    let cancel = submit("fault-cancel.txt", MutationFault::PauseAuthorize(gate.clone())).await?;
+    timeout(Duration::from_secs(8), gate.entered()).await.unwrap();
+    let cancel_id = cancel.to_string();
+    cancel_intent::execute(a.id, org, project, &cancel_id).await?;
+    gate.release();
+    wait(state, profile, |s| {
+        s["state"] == "ready" && s["job"]["state"] == "cancelled"
+    })
+    .await;
+    assert!(!root.join("fault-cancel.txt").exists());
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &cancel_id).await?.state,
+        "cancelled"
+    );
+    assert_eq!(db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({cancel_id} AS uuid) AND event='mutation_commit_authorized'").scalar::<i64>().await?,Some(0));
+
+    let complete = submit("fault-receipt.txt", MutationFault::LoseCompletionReply).await?;
+    wait(state, profile, |s| {
+        s["state"] == "reconnect_required" && s["job"]["state"] == "unknown"
+    })
+    .await;
+    let complete_id = complete.to_string();
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &complete_id).await?.state,
+        "succeeded"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("fault-receipt.txt")).unwrap(),
+        "fault fixture content"
+    );
+    fs::write(root.join("fault-receipt.txt"), "independent local change").unwrap();
+    reconcile(complete).await;
+    assert_eq!(
+        fs::read_to_string(root.join("fault-receipt.txt")).unwrap(),
+        "independent local change"
+    );
+    assert_eq!(db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({complete_id} AS uuid) AND event='succeeded'").scalar::<i64>().await?,Some(1));
+
+    let authorize = submit("fault-authorize.txt", MutationFault::LoseAuthorizeReply).await?;
+    wait(state, profile, |s| {
+        s["state"] == "reconnect_required" && s["job"]["state"] == "unknown"
+    })
+    .await;
+    let authorize_id = authorize.to_string();
+    assert!(!root.join("fault-authorize.txt").exists());
+    assert_eq!(
+        db::query!(
+            "SELECT mutation_commit_at IS NOT NULL FROM remote_job_intents WHERE id=CAST({authorize_id} AS uuid)"
+        )
+        .scalar::<bool>()
+        .await?,
+        Some(true)
+    );
+    reconcile(authorize).await;
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &authorize_id).await?.state,
+        "unknown"
+    );
+    assert!(!root.join("fault-authorize.txt").exists());
+
+    let stalled = submit("fault-stalled.txt", MutationFault::StallCheck).await?;
+    wait(state, profile, |s| {
+        s["state"] == "reconnect_required" && s["job"]["state"] == "unknown"
+    })
+    .await;
+    let stalled_id = stalled.to_string();
+    assert!(!root.join("fault-stalled.txt").exists());
+    reconcile(stalled).await;
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &stalled_id).await?.state,
+        "unknown"
+    );
+    assert_eq!(db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({stalled_id} AS uuid) AND event='mutation_commit_authorized'").scalar::<i64>().await?,Some(0));
+
+    // Revoke the workspace grant after the native worker reaches CommitReady.
+    let gate = Arc::new(MutationGate::default());
+    let revoked = submit("fault-revoked.txt", MutationFault::PauseAuthorize(gate.clone())).await?;
+    timeout(Duration::from_secs(8), gate.entered()).await.unwrap();
+    let revoked_id = revoked.to_string();
+    let binding = db::query!("SELECT binding_id::text FROM remote_job_intents WHERE id=CAST({revoked_id} AS uuid)")
+        .scalar::<String>()
+        .await?
+        .unwrap();
+    app::domains::projects::actions::manage_grant::set(a.id, org, project, &binding, &a.id.to_string(), "read").await?;
+    gate.release();
+    wait(state, profile, |s| {
+        s["state"] == "reconnect_required" && s["job"]["state"] == "unknown"
+    })
+    .await;
+    assert!(!root.join("fault-revoked.txt").exists());
+    assert_eq!(db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({revoked_id} AS uuid) AND event='mutation_commit_authorized'").scalar::<i64>().await?,Some(0));
+    // Reconciliation is still subject to the current grant. Restore it only in this isolated fixture.
+    app::domains::projects::actions::manage_grant::set(a.id, org, project, &binding, &a.id.to_string(), "write")
+        .await?;
+    reconcile(revoked).await;
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &revoked_id).await?.state,
+        "unknown"
+    );
+    println!(
+        "Managed mutation fault acceptance: actual in-flight Hub cancel and grant revocation; lost completion/authorization replies; stalled check; durable authenticated replay/unknown without execution passed"
+    );
+    Ok(())
 }

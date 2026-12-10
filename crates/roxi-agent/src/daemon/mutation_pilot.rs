@@ -106,6 +106,20 @@ impl Pilot {
     pub fn owns(&self, id: Uuid) -> bool {
         self.profiles.contains_key(&id)
     }
+    pub(crate) fn release_idle(&mut self, id: Uuid, execution: &ReadSupervisor) -> Result<()> {
+        let p = self.profiles.get(&id).ok_or(Error::Invalid)?;
+        if p.closing
+            || !matches!(p.state, Some("ready" | "reconciled" | "consent_expired"))
+            || p.task.is_some()
+            || p.consent.is_some()
+            || p.session.is_none()
+            || execution.mutation_busy(id)
+        {
+            return Err(Error::Conflict);
+        }
+        self.profiles.remove(&id);
+        Ok(())
+    }
     pub async fn control(
         &mut self,
         store: &Arc<Store>,

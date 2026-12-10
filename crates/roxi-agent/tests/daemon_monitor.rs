@@ -276,6 +276,19 @@ async fn read_pilot_requires_explicit_mode_and_loopback_managed_profile() {
         .await
         .unwrap();
         assert!(!mutation.ok);
+        assert!(
+            !control::request(
+                &root,
+                &Request::SwitchPilot {
+                    profile_id: p.id,
+                    lane: roxi_agent::daemon::control::PilotLane::Mutation
+                }
+            )
+            .await
+            .unwrap()
+            .ok
+        );
+
         assert!(control::request(&root, &Request::Status).await.unwrap().ok);
         assert_eq!(unsafe { libc::kill(child.id().unwrap() as i32, libc::SIGTERM) }, 0);
         assert!(

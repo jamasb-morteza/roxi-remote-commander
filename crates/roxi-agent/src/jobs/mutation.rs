@@ -233,15 +233,7 @@ impl LocalMutationOwner {
         let profile = session.profile();
         let journal = Journal::open_mutation(&self.store.profile_dir(profile), profile).await?;
         journal.recover_after_process_restart().await?;
-        let offer = session.offer(job).await?;
-        let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
-        let identity = offer.identity();
-        let receipt = journal
-            .receipt_bound(identity, &offer.lease_digest(dispatch))
-            .await?
-            .ok_or(Error::Conflict)?;
-        deliver(&mut session, job, dispatch, &receipt).await?;
-        journal.mark_reconciled(job).await?;
+        reconcile(&journal, &mut session, job).await?;
         drop(slot);
         Ok(())
     }
@@ -285,14 +277,54 @@ pub(crate) async fn execute_prepared(
     let panic_fence = backend.clone();
     tokio::task::spawn_blocking(move || {
         let _ownership = ownership;
-        let outcome = backend.run(prepared, &store, &control, started + Duration::from_secs(10), |_| {
-            runtime.block_on(async {
-                journal.authorize_mutation(identity, &digest).await?;
-                // Live Hub revalidation of session, lease, grant, target,
-                // cancellation and the single-use commit authorization.
-                session.authorize(identity.id, dispatch).await
-            })
-        });
+        let session_cell = std::cell::RefCell::new(session);
+        let authority_lost = std::cell::Cell::new(false);
+        let commit_attempted = std::cell::Cell::new(false);
+        let commit_confirmed = std::cell::Cell::new(false);
+        let mut checked = Instant::now();
+        let outcome = backend.run_checked(
+            prepared,
+            &store,
+            &control,
+            started + Duration::from_secs(10),
+            || {
+                if checked.elapsed() < Duration::from_millis(500) {
+                    return Ok(());
+                }
+                let begin = Instant::now();
+                let result = runtime.block_on(async {
+                    let mut session = session_cell.borrow_mut();
+                    session.check(identity.id, dispatch).await
+                });
+                match result {
+                    Ok(true) => {
+                        checked = begin;
+                        Ok(())
+                    }
+                    Ok(false) => {
+                        control.cancel()?;
+                        Err(Error::Conflict)
+                    }
+                    _ => {
+                        authority_lost.set(true);
+                        Err(Error::Transport)
+                    }
+                }
+            },
+            |_| {
+                runtime.block_on(async {
+                    journal.authorize_mutation(identity, &digest).await?;
+                    commit_attempted.set(true);
+                    let mut session = session_cell.borrow_mut();
+                    // A missing authorization reply is not proof that the Hub
+                    // did not commit the authorization transaction.
+                    session.authorize(identity.id, dispatch).await?;
+                    commit_confirmed.set(true);
+                    Ok(())
+                })
+            },
+        );
+        let mut session = session_cell.into_inner();
         runtime.block_on(async {
             let mut receipt = match outcome {
                 Ok(r) => r,
@@ -303,6 +335,16 @@ pub(crate) async fn execute_prepared(
                 }
                 Err(_) => rejected("Native mutation refused before execution"),
             };
+            if authority_lost.get() || (commit_attempted.get() && !commit_confirmed.get()) {
+                match session.check(identity.id, dispatch).await {
+                    Ok(false) => receipt = crate::process::mutation_worker::cancelled(),
+                    Ok(true) => receipt = rejected("Mutation stopped before commit"),
+                    _ => {
+                        journal.mark_unknown(identity).await?;
+                        return Err(Error::MutationOutcomeUnknown);
+                    }
+                }
+            }
             // A Hub cancellation racing with CommitReady is acknowledged
             // only after the backend has stopped; Check rejects after commit.
             if receipt.state == crate::journal::TerminalState::Failed
@@ -328,6 +370,31 @@ pub(crate) async fn execute_prepared(
         panic_fence.fence();
         Error::MutationOutcomeUnknown
     })?
+}
+
+/// Reconciliation uses only an exact durable receipt or unknown marker. No
+/// execution and no new claim, even when the previous authorization reply was lost.
+pub(crate) async fn reconcile(
+    journal: &Journal,
+    session: &mut crate::connections::managed_mutation::ManagedMutationSession,
+    job: Uuid,
+) -> Result<()> {
+    if journal.profile() != session.profile() {
+        return Err(Error::Authentication);
+    }
+    let offer = session.offer(job).await?;
+    let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
+    let identity = offer.identity();
+    let digest = offer.lease_digest(dispatch);
+    if let Some(receipt) = journal.receipt_bound(identity, &digest).await? {
+        deliver(session, job, dispatch, &receipt).await?;
+        journal.mark_reconciled(job).await?;
+    } else if journal.unknown_bound(identity, &digest).await? && matches!(offer.state.as_str(), "claimed" | "unknown") {
+        session.unknown(job, dispatch).await?;
+    } else {
+        return Err(Error::Conflict);
+    }
+    Ok(())
 }
 
 pub(crate) async fn deliver(

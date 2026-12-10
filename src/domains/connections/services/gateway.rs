@@ -45,6 +45,52 @@ pub const SUBPROTOCOL: &str = "roxi.device.v1";
 pub const MAX_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
+// No wire command can configure faults. The separate loopback test listener
+// receives a process-local, single-job fault plan only in the QA feature build.
+#[derive(Clone)]
+pub enum MutationFault {
+    PauseAuthorize(Arc<MutationGate>),
+    LoseAuthorizeReply,
+    LoseCompletionReply,
+    StallCheck,
+}
+#[derive(Default)]
+pub struct MutationGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+#[cfg(feature = "qa-mutation-faults")]
+impl MutationGate {
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+}
+#[derive(Default)]
+pub struct MutationFaults(std::sync::Mutex<std::collections::BTreeMap<Uuid, MutationFault>>);
+impl MutationFaults {
+    #[cfg(feature = "qa-mutation-faults")]
+    pub fn arm(&self, job: Uuid, fault: MutationFault) {
+        assert!(self.0.lock().unwrap().insert(job, fault).is_none());
+    }
+    fn take(&self, command: &crate::domains::jobs::dto::managed_mutation::Command) -> Option<MutationFault> {
+        use crate::domains::jobs::dto::managed_mutation::Command;
+        let mut jobs = self.0.lock().ok()?;
+        let job = command.job();
+        let matches = matches!(
+            (jobs.get(&job)?, command),
+            (
+                MutationFault::PauseAuthorize(_) | MutationFault::LoseAuthorizeReply,
+                Command::Authorize { .. }
+            ) | (MutationFault::LoseCompletionReply, Command::Complete { .. })
+                | (MutationFault::StallCheck, Command::Check { .. })
+        );
+        if matches { jobs.remove(&job) } else { None }
+    }
+}
+
 fn refusal(status: StatusCode) -> ErrorResponse {
     tokio_tungstenite::tungstenite::http::Response::builder()
         .status(status)
@@ -54,7 +100,7 @@ fn refusal(status: StatusCode) -> ErrorResponse {
 
 /// Only an ephemeral loopback Testing listener may serve this transport prototype.
 pub async fn serve(listener: TcpListener, tls: TlsAcceptor) -> io::Result<()> {
-    serve_inner(listener, tls, false, false, false).await
+    serve_inner(listener, tls, false, false, false, None).await
 }
 
 /// Mutual TLS is mandatory here. Construct the verifier ourselves, so a caller cannot
@@ -66,7 +112,7 @@ pub async fn serve_mtls(
     server_chain: Vec<CertificateDer<'static>>,
     server_key: PrivateKeyDer<'static>,
 ) -> io::Result<()> {
-    serve_mtls_inner(listener, roots, server_chain, server_key, false, false).await
+    serve_mtls_inner(listener, roots, server_chain, server_key, false, false, None).await
 }
 
 /// Explicit test-only listener. Production does not advertise the read lane.
@@ -79,7 +125,7 @@ pub async fn serve_mtls_read_pilot(
     if laravel::config().app.env.as_str() != "testing" {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read pilot disabled"));
     }
-    serve_mtls_inner(listener, roots, server_chain, server_key, true, false).await
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, false, None).await
 }
 /// Explicit isolated mutation acceptance listener; never selected by production CLI.
 pub async fn serve_mtls_mutation_pilot(
@@ -94,7 +140,20 @@ pub async fn serve_mtls_mutation_pilot(
             "mutation pilot disabled",
         ));
     }
-    serve_mtls_inner(listener, roots, server_chain, server_key, true, true).await
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, true, None).await
+}
+#[cfg(feature = "qa-mutation-faults")]
+pub async fn serve_mtls_mutation_fault_pilot(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+    faults: Arc<MutationFaults>,
+) -> io::Result<()> {
+    if laravel::config().app.env.as_str() != "testing" || !listener.local_addr()?.ip().is_loopback() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "fault pilot disabled"));
+    }
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, true, Some(faults)).await
 }
 #[allow(deprecated)]
 async fn serve_mtls_inner(
@@ -104,6 +163,7 @@ async fn serve_mtls_inner(
     server_key: PrivateKeyDer<'static>,
     read_pilot: bool,
     mutation_pilot: bool,
+    faults: Option<Arc<MutationFaults>>,
 ) -> io::Result<()> {
     let invalid = |_| io::Error::new(io::ErrorKind::InvalidInput, "invalid mTLS configuration");
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -124,6 +184,7 @@ async fn serve_mtls_inner(
         true,
         read_pilot,
         mutation_pilot,
+        faults,
     )
     .await
 }
@@ -134,6 +195,7 @@ async fn serve_inner(
     require_certificate: bool,
     read_pilot: bool,
     mutation_pilot: bool,
+    faults: Option<Arc<MutationFaults>>,
 ) -> io::Result<()> {
     if !(laravel::config().app.env.as_str() == "testing"
         || (require_certificate && crate::config::managed_transport::production_enabled()))
@@ -149,7 +211,7 @@ async fn serve_inner(
         tokio::select! {
          accepted=listener.accept(), if connections.len()<MAX_CONNECTIONS=>{
           let (stream,peer)=accepted?;
-          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone(),require_certificate,read_pilot,mutation_pilot));}
+          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone(),require_certificate,read_pilot,mutation_pilot,faults.clone()));}
          },
          _=connections.next(), if !connections.is_empty()=>{},
         }
@@ -161,6 +223,7 @@ async fn handle_connection(
     require_certificate: bool,
     read_pilot: bool,
     mutation_pilot: bool,
+    faults: Option<Arc<MutationFaults>>,
 ) {
     let Ok(Ok(stream)) = timeout(IO_TIMEOUT, tls.accept(stream)).await else {
         return;
@@ -260,6 +323,7 @@ async fn handle_connection(
         } else {
             None
         },
+        faults,
     )
     .await;
     let _ = timeout(IO_TIMEOUT, session_liveness::close(&session, reason)).await;
@@ -271,6 +335,7 @@ async fn run_session(
     s: &SessionIdentity,
     read_peer: Option<&str>,
     mutation_peer: Option<&str>,
+    faults: Option<Arc<MutationFaults>>,
 ) -> &'static str {
     let Ok(session_id) = Uuid::parse_str(&s.session_id) else {
         return "protocol_error";
@@ -324,11 +389,25 @@ async fn run_session(
                         return "protocol_error";
                     }
                     read_sequence=req.sequence;
+                    let fault=faults.as_ref().and_then(|f|f.take(&req.command));
+                    match &fault{
+                        Some(MutationFault::PauseAuthorize(gate))=>{
+                            gate.entered.notify_one();
+                            if timeout(Duration::from_secs(4),gate.release.notified()).await.is_err(){return "transport_error";}
+                        },
+                        Some(MutationFault::StallCheck)=>{tokio::time::sleep(Duration::from_secs(3)).await;},
+                        _=>{}
+                    }
                     let result=match timeout(IO_TIMEOUT,crate::domains::jobs::actions::managed_mutation::execute(s,peer,req.command)).await {
                         Ok(Ok(outcome))=>outcome,
                         Ok(Err(_))=>Outcome::Rejected,
                         Err(_)=>return "transport_error",
                     };
+                    if matches!((&fault,&result),
+                        (Some(MutationFault::LoseAuthorizeReply),Outcome::Authorized)
+                        |(Some(MutationFault::LoseCompletionReply),Outcome::Completion(_))){
+                        return "transport_error";
+                    }
                     let reply=Reply{session_id,generation,sequence:read_sequence,request_id:req.request_id,result};
                     let Ok(reply)=serde_json::to_string(&reply) else{return "protocol_error"};
                     if reply.len()>MAX_FRAME_BYTES || !matches!(timeout(IO_TIMEOUT,socket.send(Message::Text(reply.into()))).await,Ok(Ok(()))){return "transport_error";}

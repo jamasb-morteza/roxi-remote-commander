@@ -289,16 +289,39 @@ impl ManagedMutationSession {
         }
     }
     pub async fn check(&mut self, job_id: Uuid, dispatch_id: Uuid) -> Result<bool> {
-        match self.request(Command::Check { job_id, dispatch_id }).await? {
+        let result = timeout(
+            std::time::Duration::from_secs(2),
+            self.request(Command::Check { job_id, dispatch_id }),
+        )
+        .await;
+        let result = match result {
+            Ok(r) => r?,
+            Err(_) => {
+                self.usable = false;
+                return Err(Error::Transport);
+            }
+        };
+        match result {
             Outcome::Current => Ok(true),
             Outcome::CancelRequested => Ok(false),
             _ => Err(Error::Authentication),
         }
     }
     pub async fn authorize(&mut self, job_id: Uuid, dispatch_id: Uuid) -> Result<()> {
-        let start = Instant::now();
-        match self.request(Command::Authorize { job_id, dispatch_id }).await? {
-            Outcome::Authorized if start.elapsed() < std::time::Duration::from_secs(2) => Ok(()),
+        let result = timeout(
+            std::time::Duration::from_secs(2),
+            self.request(Command::Authorize { job_id, dispatch_id }),
+        )
+        .await;
+        let result = match result {
+            Ok(r) => r?,
+            Err(_) => {
+                self.usable = false;
+                return Err(Error::Transport);
+            }
+        };
+        match result {
+            Outcome::Authorized => Ok(()),
             _ => Err(Error::Authentication),
         }
     }

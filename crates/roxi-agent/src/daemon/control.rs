@@ -19,6 +19,13 @@ use uuid::Uuid;
 const WAIT: Duration = Duration::from_secs(2);
 // Only public DER (hex) and bounded local control metadata. Never private keys.
 const LIMIT: usize = 73728;
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PilotLane {
+    Read,
+    Mutation,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
@@ -28,6 +35,10 @@ pub enum Request {
     },
     MutationPilot {
         request: super::mutation_pilot::Request,
+    },
+    SwitchPilot {
+        profile_id: Uuid,
+        lane: PilotLane,
     },
     EnrollmentCreate {
         origin: String,
