@@ -7,11 +7,19 @@ export default function JobResult({
     projectId,
     jobId,
     receipt,
+    projectTarget,
 }: {
     organizationId: string;
     projectId: string;
     jobId: string;
     receipt: Receipt;
+    projectTarget: {
+        alias: string | null;
+        display_name: string;
+        machine_role: string | null;
+        environment: string | null;
+        workspace: { workspace_name: string; requested_root: string };
+    } | null;
 }) {
     return (
         <main className="mx-auto max-w-5xl space-y-6 p-6">
@@ -33,6 +41,13 @@ export default function JobResult({
                     </CardDescription>
                 </CardHeader>
                 <CardContent className="space-y-3">
+                    {projectTarget && (
+                        <div className="rounded-md border p-3 text-sm">
+                            <p>{projectTarget.alias ?? projectTarget.display_name} · {projectTarget.machine_role ?? 'unclassified'} · {projectTarget.environment ?? 'unconfigured'}</p>
+                            <p className="text-muted-foreground break-all">{projectTarget.workspace.workspace_name} · {projectTarget.workspace.requested_root}</p>
+                            <p className="text-xs text-muted-foreground">Resolved target at request admission</p>
+                        </div>
+                    )}
                     <p className="text-sm text-muted-foreground">
                         Device-reported bounded receipt. Contents are shown as plain text, never executed.
                     </p>

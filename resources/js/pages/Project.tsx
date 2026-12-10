@@ -9,6 +9,29 @@ type Workspace = { id: string; name: string };
 type Device = { id: string; display_name: string; revoked: boolean };
 type Binding = { id: string; workspace_id: string; device_name: string; requested_root: string; state: string };
 type Grant = { binding_id: string; user_id: string; capability: string };
+type MachineMetadata = {
+    device_id: string;
+    display_name: string;
+    alias: string | null;
+    machine_role: string | null;
+    environment: string | null;
+    description: string | null;
+};
+type ProjectContext = {
+    machines: (MachineMetadata & {
+        online: boolean;
+        workspaces: {
+            binding_id: string;
+            workspace_id: string;
+            workspace_name: string;
+            requested_root: string;
+            requested_capability: string;
+        }[];
+    })[];
+    local_approval_required: boolean;
+    remote_execution_enabled: boolean;
+};
+
 const selectClass = 'h-9 border rounded-md bg-background px-3 text-sm max-w-full';
 function BindingForm({ base, workspace, devices }: { base: string; workspace: Workspace; devices: Device[] }) {
     const form = useForm({ device_id: '', requested_root: '' });
@@ -94,12 +117,60 @@ function GrantForm({ base, binding, members }: { base: string; binding: Binding;
         </form>
     );
 }
+function MachineContextForm({ base, machine }: { base: string; machine: MachineMetadata }) {
+    const form = useForm({
+        device_id: machine.device_id,
+        alias: machine.alias ?? '',
+        machine_role: machine.machine_role ?? '',
+        environment: machine.environment ?? '',
+        description: machine.description ?? '',
+    });
+    return (
+        <form className="space-y-3 rounded-lg border p-4" onSubmit={(e) => {
+            e.preventDefault();
+            form.post(base + '/machines', { preserveScroll: true });
+        }}>
+            <div className="flex items-center gap-2">
+                <Monitor className="size-5" />
+                <span className="font-medium">{machine.display_name}</span>
+            </div>
+            <div className="grid gap-3 md:grid-cols-3">
+                <label className="space-y-1 text-sm">
+                    <span>Machine alias</span>
+                    <Input required maxLength={63} pattern="[a-z][a-z0-9-]*" placeholder="app-1"
+                        value={form.data.alias} onChange={(e) => form.setData('alias', e.target.value)} />
+                </label>
+                <label className="space-y-1 text-sm">
+                    <span>Machine role</span>
+                    <Input required maxLength={63} pattern="[a-z][a-z0-9-]*" placeholder="application"
+                        value={form.data.machine_role} onChange={(e) => form.setData('machine_role', e.target.value)} />
+                </label>
+                <label className="space-y-1 text-sm">
+                    <span>Environment</span>
+                    <select className={selectClass + ' w-full'} required value={form.data.environment}
+                        onChange={(e) => form.setData('environment', e.target.value)}>
+                        <option value="">Select environment</option>
+                        {['development', 'testing', 'staging', 'production', 'other'].map((env) =>
+                            <option key={env} value={env}>{env}</option>)}
+                    </select>
+                </label>
+            </div>
+            <Input aria-label="Machine description" maxLength={500}
+                placeholder="Purpose of this machine in this project (no secrets)"
+                value={form.data.description} onChange={(e) => form.setData('description', e.target.value)} />
+            <Button type="submit" variant="outline" disabled={form.processing}>Save machine context</Button>
+            <p className="text-xs text-destructive">{form.errors.alias || form.errors.machine_role || form.errors.environment || form.errors.description || form.errors.device_id}</p>
+        </form>
+    );
+}
 export default function Project({
     organizationId,
     detail,
     canManage,
     eligibleMembers,
     devices,
+    machines,
+    projectContext,
 }: {
     organizationId: string;
     detail: {
@@ -112,6 +183,8 @@ export default function Project({
     canManage: boolean;
     eligibleMembers: Member[];
     devices: Device[];
+    machines: MachineMetadata[];
+    projectContext: ProjectContext | null;
 }) {
     const { project, workspaces, members, bindings, grants } = detail;
     const base = '/organizations/' + organizationId + '/projects/' + project.id;
@@ -161,6 +234,39 @@ export default function Project({
                     local agent approval and isolation are implemented.
                 </p>
             </div>
+            <Card>
+                <CardHeader>
+                    <CardTitle>Project machine context</CardTitle>
+                    <CardDescription>
+                        Machine aliases and roles are scoped to this project. A role never grants access.
+                        Online indicates a recent authenticated session, not execution approval.
+                    </CardDescription>
+                </CardHeader>
+                <CardContent className="space-y-4">
+                    {projectContext?.machines.map((machine) => (
+                        <div className="space-y-2 rounded-lg border p-3" key={machine.device_id}>
+                            <div className="flex flex-wrap items-center gap-2">
+                                <Monitor className="size-5" />
+                                <span className="font-medium">{machine.alias ?? machine.display_name}</span>
+                                <Badge variant="secondary">{machine.machine_role ?? 'Unclassified'}</Badge>
+                                <Badge variant="secondary">{machine.environment ?? 'Unconfigured'}</Badge>
+                                <Badge variant="outline">{machine.online ? 'Online' : 'Offline'}</Badge>
+                            </div>
+                            {machine.description && <p className="text-sm">{machine.description}</p>}
+                            {machine.workspaces.map((w) => (
+                                <div key={w.binding_id} className="text-xs text-muted-foreground break-all">
+                                    {w.workspace_name} · {w.requested_root} · {w.requested_capability} (approval required)
+                                </div>
+                            ))}
+                        </div>
+                    ))}
+                    {!projectContext?.machines.length && <p className="text-sm text-muted-foreground">
+                        No explicitly granted machine workspaces yet.
+                    </p>}
+                    {canManage && machines.map((machine) =>
+                        <MachineContextForm key={machine.device_id} base={base} machine={machine} />)}
+                </CardContent>
+            </Card>
             <Card>
                 <CardHeader>
                     <CardTitle className="flex gap-2 items-center">

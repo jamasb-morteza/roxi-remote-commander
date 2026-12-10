@@ -167,6 +167,12 @@ async fn isolated_http_resource_server_and_production_gate() {
         .json(&call)
         .await
         .assert_status(404);
+    gated
+        .post("/api/mcp/projects")
+        .header("authorization", GOOD)
+        .json(&list)
+        .await
+        .assert_status(404);
 }
 
 #[derive(Clone)]

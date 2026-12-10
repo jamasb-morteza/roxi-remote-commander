@@ -21,3 +21,7 @@ Existing request-count quota (ADR-0006) remains independent of hardware, with co
 
 ## Future direction
 After the usable Alpha, extend the Hub into a project-aware MCP platform with managed tools, reusable workflows and token-efficient results. See ADR-0008 and the Post-Alpha TOOL-01 epic. Built-in tool contracts are the current priority; do not build a speculative registry or workflow runtime as a prerequisite to the first operational MCP path.
+
+
+## ALPHA-03D implementation
+See docs/acceptance/alpha-03d-project-context.md. Workspace bindings remain the current project-machine membership relation; project_machine_context supplies metadata per enrolled device/profile within a project. No independent membership without workspace or global host duplication. Machine selectors are alias, role:<role>, id:<device UUID>; role uniqueness is evaluated only within the caller's granted context and includes offline candidates. Project UUID or exact unique visible name requires explicit organization. Stable target snapshots are recorded at intent admission; all current authority checks remain mandatory at execution. Three discovery adapters run only with scoped testing fixture principals until real OAuth mapping. Existing production MCP/dispatch gates stay closed.

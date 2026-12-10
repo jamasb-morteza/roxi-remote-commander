@@ -4,7 +4,10 @@ use crate::{
         organizations::actions::list_members,
         projects::{
             actions::{create_project, create_workspace, manage_binding, manage_grant, manage_member, show_project},
-            dto::project::{BindingInput, CreateNamedResource, GrantInput, ProjectMemberInput},
+            dto::{
+                context::MachineContextInput,
+                project::{BindingInput, CreateNamedResource, GrantInput, ProjectMemberInput},
+            },
         },
     },
     models::User,
@@ -36,9 +39,19 @@ pub async fn show(user: Authenticated<User>, Params((org, id)): Params<(String, 
     } else {
         (vec![], vec![])
     };
+    let machines = if can_manage {
+        crate::domains::projects::actions::manage_machine::list(user.id, &org, &id).await?
+    } else {
+        vec![]
+    };
+    let context = if user.email_verified_at.is_some() {
+        Some(crate::domains::projects::actions::project_context::get(user.id, &org, &id).await?)
+    } else {
+        None
+    };
     Ok(inertia::render(
         "Project",
-        props! { organizationId => org, detail => detail, canManage => can_manage, eligibleMembers => eligible_members, devices => devices },
+        props! { organizationId => org, detail => detail, canManage => can_manage, eligibleMembers => eligible_members, devices => devices, machines => machines, projectContext => context },
     ))
 }
 pub async fn set_member(
@@ -92,5 +105,14 @@ pub async fn remove_grant(
     Params((org, id, binding, target)): Params<(String, String, String, String)>,
 ) -> laravel::Result<Redirect> {
     manage_grant::remove(user.id, &org, &id, &binding, &target).await?;
+    Ok(back(&org, &id))
+}
+
+pub async fn machine_context(
+    user: Authenticated<User>,
+    Params((org, id)): Params<(String, String)>,
+    Valid(input): Valid<MachineContextInput>,
+) -> laravel::Result<Redirect> {
+    crate::domains::projects::actions::manage_machine::set(user.id, &org, &id, input).await?;
     Ok(back(&org, &id))
 }

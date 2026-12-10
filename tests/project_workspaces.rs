@@ -473,3 +473,340 @@ async fn request_quota_calendar_windows_use_utc_and_existing_ledger(_app: Applic
     }
     Ok(())
 }
+
+async fn connected_device(org: &str, owner: &User, key: &str) -> laravel::Result<(String, String)> {
+    let actor = owner.id;
+    let installation=db::query!("INSERT INTO agent_installations(organization_id,reported_installation_id) VALUES(CAST({org} AS uuid),gen_random_uuid()) RETURNING id::text").scalar::<String>().await?.unwrap();
+    let profile=db::query!("INSERT INTO agent_profiles(organization_id,installation_id,user_id,display_name) VALUES(CAST({org} AS uuid),CAST({installation} AS uuid),{actor},'Fixture profile') RETURNING id::text").scalar::<String>().await?.unwrap();
+    let d = device(org, key).await?;
+    db::query!(
+        "UPDATE devices SET profile_id=CAST({profile} AS uuid),connection_generation=1 WHERE id=CAST({d} AS uuid)"
+    )
+    .update()
+    .await?;
+    let credential=db::query!("INSERT INTO device_credentials(organization_id,device_id,token_digest,expires_at) VALUES(CAST({org} AS uuid),CAST({d} AS uuid),{key},clock_timestamp()+interval '10 minutes') RETURNING id::text").scalar::<String>().await?.unwrap();
+    let session=db::query!("INSERT INTO device_sessions(organization_id,device_id,credential_id,generation) VALUES(CAST({org} AS uuid),CAST({d} AS uuid),CAST({credential} AS uuid),1) RETURNING id::text").scalar::<String>().await?.unwrap();
+    Ok((d, session))
+}
+
+#[laravel::test]
+async fn project_context_routes_two_machines_with_explicit_grants_and_no_fallback(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::{actions::create_project_intent, dto::intent::Operation},
+        projects::{
+            actions::{manage_machine, project_context},
+            dto::context::{MachineContextInput, TargetSelector},
+        },
+        quota::actions::request_quota,
+    };
+    let owner = User::factory().create().await?;
+    let developer = User::factory().create().await?;
+    let outsider = User::factory().create().await?;
+    let unverified = User::factory().unverified().create().await?;
+    let o = org(&owner, "Multi-machine").await?;
+    let other = org(&outsider, "Other org").await?;
+    member(&o, &developer).await?;
+    member(&o, &unverified).await?;
+    let p = create_project::execute(owner.id, &o, "Roxi fixture").await?;
+    let q = create_project::execute(owner.id, &o, "Other project").await?;
+    let duplicate = create_project::execute(owner.id, &o, "Roxi fixture").await?;
+    let actor = developer.id;
+    manage_member::set(owner.id, &o, &p, &actor.to_string(), "developer").await?;
+    let w = create_workspace::execute(owner.id, &o, &p, "Source").await?;
+    let x = create_workspace::execute(owner.id, &o, &p, "Database").await?;
+    let another = create_workspace::execute(owner.id, &o, &q, "Source").await?;
+    let (a, sa) = connected_device(&o, &owner, &"81".repeat(32)).await?;
+    let (b, sb) = connected_device(&o, &owner, &"82".repeat(32)).await?;
+    let foreign = device(&other, &"83".repeat(32)).await?;
+    let ba = manage_binding::create(owner.id, &o, &p, &w, &a, "/opt/app").await?;
+    let bb = manage_binding::create(owner.id, &o, &p, &x, &b, "/opt/db").await?;
+    let shared = manage_binding::create(owner.id, &o, &q, &another, &a, "/opt/other").await?;
+    let meta = |device: &str, alias: &str, role: &str, env: &str| MachineContextInput {
+        device_id: device.into(),
+        alias: alias.into(),
+        machine_role: role.into(),
+        environment: env.into(),
+        description: Some("Fixture purpose".into()),
+    };
+    assert!(
+        manage_machine::set(actor, &o, &p, meta(&a, "app", "application", "development"))
+            .await
+            .is_err()
+    );
+    assert!(
+        manage_machine::set(owner.id, &o, &p, meta(&foreign, "foreign", "database", "production"))
+            .await
+            .is_err()
+    );
+    assert!(
+        manage_machine::set(
+            owner.id,
+            &o,
+            &duplicate,
+            meta(&a, "absent", "application", "development")
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        manage_machine::set(owner.id, &o, &p, meta(&a, "INVALID", "application", "development"))
+            .await
+            .is_err()
+    );
+    manage_machine::set(owner.id, &o, &p, meta(&a, "app", "application", "development")).await?;
+    assert_eq!(
+        manage_machine::set(owner.id, &o, &p, meta(&b, "app", "database", "production"))
+            .await
+            .unwrap_err()
+            .status()
+            .as_u16(),
+        409
+    );
+    manage_machine::set(owner.id, &o, &p, meta(&b, "db", "database", "production")).await?;
+    manage_machine::set(owner.id, &o, &q, meta(&a, "other-app", "application", "testing")).await?;
+    assert_eq!(manage_machine::list(owner.id, &o, &p).await?.len(), 2);
+    assert!(manage_machine::list(actor, &o, &p).await?.is_empty());
+    assert!(project_context::get(owner.id, &o, "Roxi fixture").await.is_err());
+    assert!(project_context::get(owner.id, &o, &p).await?.machines.is_empty());
+    assert!(project_context::list(unverified.id, None).await?.is_empty());
+    assert_eq!(project_context::list(actor, None).await?.len(), 1);
+    assert!(project_context::get(outsider.id, &o, &p).await.is_err());
+    assert!(project_context::get(actor, &o, &q).await.is_err());
+    assert!(project_context::get(actor, &other, &p).await.is_err());
+    manage_grant::set(owner.id, &o, &p, &ba, &actor.to_string(), "read").await?;
+    let context = project_context::get(actor, &o, "Roxi fixture").await?;
+    assert_eq!(context.machines.len(), 1);
+    assert_eq!(context.machines[0].device_id, a);
+    assert!(context.machines[0].online);
+    assert!(!context.remote_execution_enabled);
+    assert!(context.local_approval_required);
+    let select = |machine: &str, workspace: Option<&str>| TargetSelector {
+        machine: machine.into(),
+        workspace: workspace.map(str::to_owned),
+    };
+    assert!(
+        project_context::resolve(actor, &o, &p, &select("db", None))
+            .await
+            .is_err()
+    );
+    manage_grant::set(owner.id, &o, &p, &bb, &actor.to_string(), "read").await?;
+    let context = project_context::get(actor, &o, &p).await?;
+    assert_eq!(context.machines.len(), 2);
+    assert_eq!(
+        project_context::resolve(actor, &o, &p, &select("role:database", None))
+            .await?
+            .device_id,
+        b
+    );
+    assert_eq!(
+        project_context::resolve(actor, &o, &p, &select("app", Some("Source")))
+            .await?
+            .workspace
+            .binding_id,
+        ba
+    );
+    assert!(
+        project_context::resolve(actor, &o, &p, &select("app", Some("Database")))
+            .await
+            .is_err()
+    );
+    manage_machine::set(owner.id, &o, &p, meta(&b, "db", "application", "production")).await?;
+    assert_eq!(
+        project_context::resolve(actor, &o, &p, &select("role:application", None))
+            .await
+            .unwrap_err()
+            .status()
+            .as_u16(),
+        409
+    );
+    db::query!(
+        "UPDATE device_sessions SET last_seen_at=clock_timestamp()-interval '61 seconds' WHERE id=CAST({sb} AS uuid)"
+    )
+    .update()
+    .await?;
+    // The offline candidate still makes role selection ambiguous.
+    assert!(
+        project_context::resolve(actor, &o, &p, &select("role:application", None))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous_machine")
+    );
+    assert!(
+        project_context::resolve(actor, &o, &p, &select("db", None))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("target_runner_offline")
+    );
+    let extra = create_workspace::execute(owner.id, &o, &p, "Extra").await?;
+    let be = manage_binding::create(owner.id, &o, &p, &extra, &a, "/opt/extra").await?;
+    manage_grant::set(owner.id, &o, &p, &be, &actor.to_string(), "read").await?;
+    assert!(
+        project_context::resolve(actor, &o, &p, &select("app", None))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("ambiguous_workspace")
+    );
+    let req = "12345678-4321-4321-8321-000000000033";
+    let operation = || Operation::ReadFile {
+        path: "README.md".into(),
+    };
+    request_quota::configure(&o, actor, Some(1), "day").await?;
+    let routed = create_project_intent::execute(
+        actor,
+        &o,
+        "Roxi fixture",
+        select("app", Some(&w)),
+        req.into(),
+        operation(),
+    )
+    .await?;
+    assert_eq!(routed.intent.state, "pending_approval");
+    assert_eq!(routed.target.device_id, a);
+    assert_eq!(routed.target.workspace.requested_root, "/opt/app");
+    assert_eq!(routed.target.alias.as_deref(), Some("app"));
+    manage_machine::set(owner.id, &o, &p, meta(&a, "renamed", "application", "development")).await?;
+    let replay =
+        create_project_intent::execute(actor, &o, &p, select("renamed", Some(&w)), req.into(), operation()).await?;
+    assert_eq!(routed.intent.id, replay.intent.id);
+    assert_eq!(replay.target.alias.as_deref(), Some("app"));
+    let job_path = format!("/organizations/{o}/projects/{p}/jobs/routed");
+    let stable_machine = format!("id:{a}");
+    let form = [
+        ("machine", stable_machine.as_str()),
+        ("workspace", w.as_str()),
+        ("request_id", req),
+        ("path", "README.md"),
+    ];
+    app.post(&job_path).form(form).await.assert_redirect_to("/login");
+    app.post(&job_path)
+        .acting_as(&outsider)
+        .form(form)
+        .await
+        .assert_status(404);
+    app.post(&job_path)
+        .acting_as(&developer)
+        .form(form)
+        .await
+        .assert_redirect_to(format!("/organizations/{o}/projects/{p}/jobs"));
+    let history = app::domains::jobs::actions::list_intents::execute(actor, &o, &p).await?;
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].project_target.as_ref().unwrap()["alias"], "app");
+    let jid = &routed.intent.id;
+    let tamper = db::transaction(async |tx| {
+        db::query!(
+            tx,
+            "UPDATE remote_job_intents SET project_target=NULL WHERE id=CAST({jid} AS uuid)"
+        )
+        .update()
+        .await?;
+        Ok(())
+    })
+    .await;
+    assert!(tamper.is_err());
+
+    assert_eq!(request_quota::own_usage(actor, &o).await?.used, 1);
+    assert!(
+        create_project_intent::execute(actor, &o, &p, select("renamed", Some(&extra)), req.into(), operation())
+            .await
+            .is_err()
+    );
+    assert_eq!(request_quota::own_usage(actor, &o).await?.used, 1);
+    manage_grant::set(owner.id, &o, &q, &shared, &owner.id.to_string(), "read").await?;
+    assert_eq!(
+        project_context::resolve(owner.id, &o, &q, &select("other-app", None))
+            .await?
+            .device_id,
+        a
+    );
+    let route = format!("/organizations/{o}/projects/{p}/machines");
+    let form = [
+        ("device_id", a.as_str()),
+        ("alias", "web-app"),
+        ("machine_role", "application"),
+        ("environment", "development"),
+        ("description", "App fixture"),
+    ];
+    app.post(&route)
+        .acting_as(&developer)
+        .form(form)
+        .await
+        .assert_status(404);
+    app.post(&route).acting_as(&owner).form(form).await.assert_redirect();
+    app.get(format!("/organizations/{o}/projects/{p}"))
+        .acting_as(&developer)
+        .await
+        .assert_ok();
+    manage_grant::remove(owner.id, &o, &p, &ba, &actor.to_string()).await?;
+    assert!(
+        project_context::resolve(actor, &o, &p, &select("web-app", Some(&w)))
+            .await
+            .is_err()
+    );
+    db::query!(
+        "UPDATE device_sessions SET last_seen_at=clock_timestamp()-interval '61 seconds' WHERE id=CAST({sa} AS uuid)"
+    )
+    .update()
+    .await?;
+    assert!(
+        project_context::resolve(actor, &o, &p, &select("web-app", Some(&extra)))
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("target_runner_offline")
+    );
+    manage_binding::revoke(owner.id, &o, &p, &bb).await?;
+    assert_eq!(project_context::get(actor, &o, &p).await?.machines.len(), 1);
+    Ok(())
+}
+
+#[cfg(feature = "mcp-for-laravel-rust")]
+#[laravel::test]
+async fn mcp_project_discovery_requires_scoped_authenticated_fixture_actor(_app: Application) -> laravel::Result<()> {
+    use serde_json::json;
+    let owner = User::factory().create().await?;
+    let outsider = User::factory().create().await?;
+    let o = org(&owner, "MCP discovery").await?;
+    let p = create_project::execute(owner.id, &o, "Fixture").await?;
+    let w = create_workspace::execute(owner.id, &o, &p, "Source").await?;
+    let (d, _) = connected_device(&o, &owner, &"91".repeat(32)).await?;
+    let b = manage_binding::create(owner.id, &o, &p, &w, &d, "/opt/mcp").await?;
+    manage_grant::set(owner.id, &o, &p, &b, &owner.id.to_string(), "read").await?;
+    app::routes::mcp::register();
+    let allowed =
+        mcp::testing::client().acting_as(mcp::Caller::new(format!("roxi-user:{}", owner.id)).allow(["projects.read"]));
+    let denied = mcp::testing::client().acting_as(mcp::Caller::new(format!("roxi-user:{}", owner.id)));
+    let foreign = mcp::testing::client()
+        .acting_as(mcp::Caller::new(format!("roxi-user:{}", outsider.id)).allow(["projects.read"]));
+    let unmapped = mcp::testing::client().acting_as(mcp::Caller::trusted("developer"));
+    let args = json!({"organization_id":o,"project":p});
+    let result = allowed.tool("list_projects", json!({})).await;
+    result.assert_ok();
+    assert_eq!(result.structured()["projects"][0]["id"], p);
+    for tool in ["get_project_context", "list_project_machines"] {
+        let response = allowed.tool(tool, args.clone()).await;
+        response.assert_ok();
+        assert_eq!(response.structured()["machines"][0]["device_id"], d);
+        assert_eq!(
+            response.structured()["machines"][0]["workspaces"][0]["requested_root"],
+            "/opt/mcp"
+        );
+        assert_eq!(response.structured()["remote_execution_enabled"], false);
+        denied.tool(tool, args.clone()).await.assert_has_errors();
+        foreign.tool(tool, args.clone()).await.assert_has_errors();
+        unmapped.tool(tool, args.clone()).await.assert_has_errors();
+    }
+    allowed
+        .tool(
+            "get_project_context",
+            json!({"organization_id":o,"project":p,"actor_id":outsider.id}),
+        )
+        .await
+        .assert_has_errors();
+    allowed.tool("start_process", json!({})).await.assert_has_errors();
+    Ok(())
+}

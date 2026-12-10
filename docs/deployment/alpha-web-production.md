@@ -316,3 +316,8 @@ sudo ./deploy/scripts/install-alpha-web.sh console roxi:quota:set
 ```
 
 Enter organization UUID, numeric user ID, request count (0..1,000,000,000 or `unlimited`) and UTC window (`day`, `week`, `month`), then confirm. The limit covers all projects for that account in the chosen organization. Verify the signed-in Job Requests page shows Used, Remaining and Reset. An exact accepted retry remains valid even when exhausted. The operation has no CPU/RAM/Disk/I/O parameters.
+
+
+## ALPHA-03D — Project Context rollout (not activated)
+
+The forward migration 2026_12_10_020000_add_project_machine_context.rs adds per-project machine metadata and nullable immutable project_target on existing intents. Older retained intents stay valid without snapshots. Review all preceding pending migrations and role grants (including quota), take the protected database backup, stage the new release and apply the reviewed migrations before activation. A DBA must then apply deploy/sql/project-context-web-grants.sql to the existing dedicated production database. No new transport privileges or production MCP/dispatch flags. Verify role access, authenticated owner metadata edit, actor-granted context, routed pending intent/audit, rollback with no quota bypass, and health on a disposable authorized workspace. Production deployment and restricted grants have not been executed by ALPHA-03D.

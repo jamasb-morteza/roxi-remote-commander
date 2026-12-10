@@ -1,7 +1,7 @@
 use crate::{
     domains::jobs::{
-        actions::{cancel_intent, create_intent, list_intents},
-        dto::intent::{CreateIntent, Operation, ReadIntentInput},
+        actions::{cancel_intent, create_intent, create_project_intent, list_intents},
+        dto::intent::{CreateIntent, Operation, ReadIntentInput, RoutedReadIntentInput},
     },
     models::User,
 };
@@ -24,15 +24,14 @@ pub async fn show(
     } else {
         None
     };
-    let actor = user.id.to_string();
-    let bindings: Vec<_> = detail
-        .bindings
-        .into_iter()
-        .filter(|b| b.state == "pending" && detail.grants.iter().any(|g| g.binding_id == b.id && g.user_id == actor))
-        .collect();
+    let context = if user.email_verified_at.is_some() {
+        Some(crate::domains::projects::actions::project_context::get(user.id, &org, &project).await?)
+    } else {
+        None
+    };
     Ok(inertia::render(
         "JobIntents",
-        props! {organizationId=>org,project=>detail.project,bindings=>bindings,intents=>intents,requestQuota=>request_quota,canSubmit=>user.email_verified_at.is_some()},
+        props! {organizationId=>org,project=>detail.project,projectContext=>context,intents=>intents,requestQuota=>request_quota,canSubmit=>user.email_verified_at.is_some()},
     ))
 }
 pub async fn store(
@@ -53,6 +52,26 @@ pub async fn store(
     .await?;
     Ok(back(&org, &project))
 }
+pub async fn store_routed(
+    user: Authenticated<User>,
+    Params((org, project)): Params<(String, String)>,
+    Valid(input): Valid<RoutedReadIntentInput>,
+) -> laravel::Result<Redirect> {
+    create_project_intent::execute(
+        user.id,
+        &org,
+        &project,
+        crate::domains::projects::dto::context::TargetSelector {
+            machine: input.machine,
+            workspace: input.workspace,
+        },
+        input.request_id,
+        Operation::ReadFile { path: input.path },
+    )
+    .await?;
+    Ok(back(&org, &project))
+}
+
 pub async fn cancel(
     user: Authenticated<User>,
     Params((org, project, id)): Params<(String, String, String)>,
@@ -65,10 +84,11 @@ pub async fn result(
     user: Authenticated<User>,
     Params((org, project, id)): Params<(String, String, String)>,
 ) -> laravel::Result<Page> {
-    let receipt = crate::domains::jobs::actions::show_receipt::execute(user.id, &org, &project, &id).await?;
+    let (receipt, project_target) =
+        crate::domains::jobs::actions::show_receipt::execute_with_target(user.id, &org, &project, &id).await?;
     Ok(inertia::render(
         "JobResult",
-        props! {organizationId=>org,projectId=>project,jobId=>id,receipt=>receipt},
+        props! {organizationId=>org,projectId=>project,jobId=>id,receipt=>receipt,projectTarget=>project_target},
     )
     .with_header("cache-control", "no-store, private"))
 }

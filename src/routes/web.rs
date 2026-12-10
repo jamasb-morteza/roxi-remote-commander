@@ -116,6 +116,12 @@ pub fn routes(route: &mut Router) {
             .post("/organizations/{org}/projects", projects::store)
             .middleware(Throttle::per_minute(30).bucket("project-write"));
         route.get("/organizations/{org}/projects/{project}", projects::show);
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/machines",
+                projects::machine_context,
+            )
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
         route.get(
             "/organizations/{org}/projects/{project}/jobs/{job}/result",
             crate::domains::jobs::http::handlers::intents::result,
@@ -128,6 +134,12 @@ pub fn routes(route: &mut Router) {
             .post(
                 "/organizations/{org}/projects/{project}/jobs",
                 crate::domains::jobs::http::handlers::intents::store,
+            )
+            .middleware(Throttle::per_minute(20).bucket("job-intent"));
+        route
+            .post(
+                "/organizations/{org}/projects/{project}/jobs/routed",
+                crate::domains::jobs::http::handlers::intents::store_routed,
             )
             .middleware(Throttle::per_minute(20).bucket("job-intent"));
         route
