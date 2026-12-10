@@ -78,6 +78,15 @@ pub struct Journal {
 }
 impl Journal {
     pub async fn open(dir: &Path, profile: Uuid) -> Result<Self> {
+        Self::open_named(dir, profile, "journal.sqlite").await
+    }
+    pub async fn open_mutation(dir: &Path, profile: Uuid) -> Result<Self> {
+        let journal = Self::open_named(dir, profile, "mutation-journal.sqlite").await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS mutation_commit_grants (job_id TEXT PRIMARY KEY REFERENCES jobs(id),created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
+            .execute(&journal.pool).await?;
+        Ok(journal)
+    }
+    async fn open_named(dir: &Path, profile: Uuid, filename: &str) -> Result<Self> {
         let m = std::fs::symlink_metadata(dir)?;
         if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
             return Err(Error::Invalid);
@@ -85,7 +94,7 @@ impl Journal {
         if dir.file_name().and_then(|v| v.to_str()) != Some(profile.to_string().as_str()) {
             return Err(Error::Invalid);
         }
-        let path = dir.join("journal.sqlite");
+        let path = dir.join(filename);
         let f = OpenOptions::new()
             .read(true)
             .write(true)
@@ -235,6 +244,26 @@ impl Journal {
             .await?;
         tx.commit().await?;
         Ok(())
+    }
+    /// One-use durable authorization, committed before releasing the mutation
+    /// worker's side-effect gate. A lost response after this is not cancellation.
+    pub(crate) async fn authorize_mutation(&self, job: JobIdentity, digest: &str) -> Result<()> {
+        let actor = job.validate()?;
+        let mut tx = self.pool.begin().await?;
+        let n = sqlx::query("INSERT INTO mutation_commit_grants(job_id) SELECT id FROM jobs WHERE id=? AND project_id=? AND workspace_id=? AND actor_id=? AND digest=? AND state='running' ON CONFLICT(job_id) DO NOTHING")
+            .bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string())
+            .bind(actor).bind(digest).execute(&mut *tx).await?.rows_affected();
+        if n != 1 {
+            return Err(Error::Conflict);
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn mutation_authorized(&self, job: JobIdentity) -> Result<bool> {
+        let actor = job.validate()?;
+        Ok(sqlx::query_scalar::<_, i64>("SELECT count(*) FROM mutation_commit_grants g JOIN jobs j ON j.id=g.job_id WHERE j.id=? AND j.project_id=? AND j.workspace_id=? AND j.actor_id=?")
+            .bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string())
+            .bind(actor).fetch_one(&self.pool).await? == 1)
     }
     /// Only a trusted local execution owner may submit a verified terminal result.
     /// Unknown outcomes cannot be overwritten by this method.

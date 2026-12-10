@@ -1,4 +1,4 @@
-//! Linux confinement for the fixed, single-threaded native read worker.
+//! Linux confinement for fixed, single-threaded native workspace workers.
 //! Fail closed on unsupported architecture, Landlock or seccomp.
 use crate::{Error, Result};
 use std::{
@@ -16,17 +16,31 @@ struct PathRule {
     parent: i32,
 }
 const READ: u64 = (1 << 2) | (1 << 3);
-pub(super) fn landlock_abi() -> Result<i64> {
+pub(in crate::process) fn landlock_abi() -> Result<i64> {
     let abi = unsafe { libc::syscall(libc::SYS_landlock_create_ruleset, std::ptr::null::<u8>(), 0usize, 1u32) };
     if abi < 4 {
         return Err(Error::Isolation);
     }
     Ok(abi)
 }
-pub(super) fn apply(root: RawFd) -> Result<i64> {
+pub(in crate::process) fn apply(root: RawFd) -> Result<i64> {
+    apply_policy(root, None)
+}
+
+/// A distinct policy for a typed, trusted mutation worker. No arbitrary code,
+/// truncation, cross-directory referral, directory creation or execution.
+pub(in crate::process) fn apply_mutation(root: RawFd, owner_lock: RawFd) -> Result<i64> {
+    if owner_lock <= 2 || owner_lock == root {
+        return Err(Error::Isolation);
+    }
+    apply_policy(root, Some(owner_lock))
+}
+
+fn apply_policy(root: RawFd, owner_lock: Option<RawFd>) -> Result<i64> {
     let abi = landlock_abi()?;
-    // ABI 3 includes truncate; ABI 4 adds TCP bind/connect. No write or
-    // execute permission is granted anywhere, and no network rules exist.
+    // ABI 3 includes truncate; ABI 4 adds TCP bind/connect. Read workers
+    // receive only READ. Mutation workers may create/remove regular files
+    // within the approved parent; no REFER, TRUNCATE, EXECUTE or network.
     let attr = Ruleset {
         fs: (1 << 15) - 1,
         net: 3,
@@ -44,7 +58,12 @@ pub(super) fn apply(root: RawFd) -> Result<i64> {
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     let rule = PathRule {
-        access: READ,
+        access: READ
+            | if owner_lock.is_some() {
+                (1 << 1) | (1 << 5) | (1 << 8)
+            } else {
+                0
+            },
         parent: root,
     };
     if unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 1u32, &rule, 0u32) } != 0
@@ -54,11 +73,11 @@ pub(super) fn apply(root: RawFd) -> Result<i64> {
         return Err(Error::Isolation);
     }
     drop(fd);
-    seccomp()?;
+    seccomp(owner_lock)?;
     Ok(abi)
 }
 #[cfg(target_arch = "x86_64")]
-fn seccomp() -> Result<()> {
+fn seccomp(owner_lock: Option<RawFd>) -> Result<()> {
     // Narrow allowlist for the reviewed read/search implementation and Rust
     // allocation/stdio. No clone/exec/socket/ptrace/ioctl or mutation syscalls.
     const LD: u16 = 0x20;
@@ -72,9 +91,16 @@ fn seccomp() -> Result<()> {
     for nr in [libc::SYS_write, libc::SYS_writev] {
         code.push(jump(nr as u32, 0, 4));
         code.push(stmt(LD, 16)); // seccomp_data.args[0], low word
-        code.push(jump(0, 0, 1));
-        code.push(stmt(RET, ALLOW));
-        code.push(stmt(RET, ERRNO));
+        if let Some(lock) = owner_lock {
+            // The inherited store lock is never a mutation target.
+            code.push(jump(lock as u32, 0, 1));
+            code.push(stmt(RET, ERRNO));
+            code.push(stmt(RET, ALLOW));
+        } else {
+            code.push(jump(0, 0, 1));
+            code.push(stmt(RET, ALLOW));
+            code.push(stmt(RET, ERRNO));
+        }
     }
     let syscalls = [
         libc::SYS_read,
@@ -86,7 +112,6 @@ fn seccomp() -> Result<()> {
         libc::SYS_newfstatat,
         libc::SYS_statx,
         libc::SYS_lseek,
-        libc::SYS_mmap,
         libc::SYS_mprotect,
         libc::SYS_munmap,
         libc::SYS_mremap,
@@ -108,6 +133,37 @@ fn seccomp() -> Result<()> {
         code.push(jump(nr as u32, 0, 1));
         code.push(stmt(RET, ALLOW));
     }
+    // mmap's fifth argument is the FD. Anonymous allocation remains allowed.
+    if let Some(lock) = owner_lock {
+        code.push(jump(libc::SYS_mmap as u32, 0, 4));
+        code.push(stmt(LD, 48));
+        code.push(jump(lock as u32, 0, 1));
+        code.push(stmt(RET, ERRNO));
+        code.push(stmt(RET, ALLOW));
+    } else {
+        code.push(jump(libc::SYS_mmap as u32, 0, 1));
+        code.push(stmt(RET, ALLOW));
+    }
+    if let Some(lock) = owner_lock {
+        // Do not duplicate, unlock, chmod, or sync the inherited owner lock.
+        // The fixed implementation uses fcntl only to clone directory FDs.
+        for nr in [libc::SYS_fcntl, libc::SYS_flock, libc::SYS_fchmod, libc::SYS_fsync] {
+            code.push(jump(nr as u32, 0, 4));
+            code.push(stmt(LD, 16));
+            code.push(jump(lock as u32, 0, 1));
+            code.push(stmt(RET, ERRNO));
+            code.push(stmt(RET, ALLOW));
+        }
+        for nr in [
+            libc::SYS_flistxattr,
+            libc::SYS_renameat2,
+            libc::SYS_unlinkat,
+            libc::SYS_geteuid,
+        ] {
+            code.push(jump(nr as u32, 0, 1));
+            code.push(stmt(RET, ALLOW));
+        }
+    }
     code.push(stmt(RET, ERRNO));
     let prog = libc::sock_fprog {
         len: code.len() as u16,
@@ -119,6 +175,6 @@ fn seccomp() -> Result<()> {
     Ok(())
 }
 #[cfg(not(target_arch = "x86_64"))]
-fn seccomp() -> Result<()> {
+fn seccomp(_owner_lock: Option<RawFd>) -> Result<()> {
     Err(Error::Isolation)
 }

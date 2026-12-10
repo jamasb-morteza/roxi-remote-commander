@@ -1,7 +1,7 @@
 //! Fixed native read/search worker. No arbitrary program, shell, credentials or
 //! remote-selected executable. Parent retains its workspace lease until reaping.
-mod channel;
-mod confinement;
+pub(super) mod channel;
+pub(super) mod confinement;
 use crate::{
     Error, Result,
     filesystem::Workspace,
@@ -26,10 +26,10 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
-const CPU: &str = "25000 100000";
-const MEMORY: &str = "134217728";
-const PID_LIMIT: &str = "16";
-const WALL: Duration = Duration::from_secs(10);
+pub(super) const CPU: &str = "25000 100000";
+pub(super) const MEMORY: &str = "134217728";
+pub(super) const PID_LIMIT: &str = "16";
+pub(super) const WALL: Duration = Duration::from_secs(10);
 
 #[derive(Clone)]
 pub struct NativeReadBackend {
@@ -226,7 +226,7 @@ impl NativeReadBackend {
         }
     }
 }
-fn verify_binary(binary: &Path) -> Result<()> {
+pub(super) fn verify_binary(binary: &Path) -> Result<()> {
     let uid = unsafe { libc::geteuid() };
     let m = std::fs::symlink_metadata(binary)?;
     if !m.is_file() || m.mode() & 0o022 != 0 || m.mode() & 0o111 == 0 || ![0, uid].contains(&m.uid()) {
@@ -257,7 +257,7 @@ fn cancelled_result() -> WorkerResult {
         evidence: None,
     }
 }
-fn empty_scope(path: &Path) -> Result<()> {
+pub(super) fn empty_scope(path: &Path) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
         match std::fs::read_to_string(path.join("cgroup.events")) {
@@ -269,14 +269,14 @@ fn empty_scope(path: &Path) -> Result<()> {
     }
 }
 
-fn terminate(child: &mut Child) -> Result<()> {
+pub(super) fn terminate(child: &mut Child) -> Result<()> {
     if child.try_wait()?.is_none() {
         let _ = child.kill();
         child.wait()?;
     }
     Ok(())
 }
-fn verify(e: &Evidence, expected_path: &Path, pid: u32) -> Result<()> {
+pub(super) fn verify(e: &Evidence, expected_path: &Path, pid: u32) -> Result<()> {
     if e.pid != pid
         || e.landlock_abi < 4
         || !e.filesystem_denial_verified

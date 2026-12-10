@@ -248,7 +248,8 @@ impl Workspace {
 
 /// Only for operator-controlled directories with cooperative writers. This is not a remote
 /// write authorization mechanism or protection from hostile same-UID filesystem mutation.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EditReceipt {
     pub path: String,
     pub bytes: usize,
@@ -318,6 +319,16 @@ impl Workspace {
     /// The supplied content must be UTF-8. Existing nonstandard metadata is rejected rather
     /// than silently lost. This is cooperative CAS; a non-cooperating writer can still race.
     pub fn edit_local(&self, path: &str, expected: Option<&str>, content: &str) -> Result<EditReceipt> {
+        self.edit_guarded(path, expected, content, || Ok(()))
+    }
+
+    pub(crate) fn edit_guarded(
+        &self,
+        path: &str,
+        expected: Option<&str>,
+        content: &str,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<EditReceipt> {
         use std::io::Write;
         if content.len() > MAX_FILE {
             return Err(Error::Capacity);
@@ -349,6 +360,9 @@ impl Workspace {
             mode = m.mode() & 0o777;
             prior = Some((m.ino(), m.dev(), m.uid(), m.gid(), m.mode()));
         }
+        // The isolated worker must receive durable authorization before even
+        // creating a named staging file. Cancellation before this gate is clean.
+        authorize()?;
         let temp = CString::new(format!(".roxi-edit-{}", uuid::Uuid::new_v4())).map_err(|_| Error::Invalid)?;
         let fd = unsafe {
             libc::openat(
@@ -413,5 +427,66 @@ impl Workspace {
             bytes: content.len(),
             revision: hex::encode(ring::digest::digest(&ring::digest::SHA256, content.as_bytes())),
         })
+    }
+}
+
+impl Workspace {
+    /// Resolve each parent component using openat2, never following symlinks
+    /// or crossing mounts. A writable subtree must not have a shared-writable
+    /// ancestor. The returned descriptor is the only worker filesystem grant.
+    pub(crate) fn mutation_parent(&self, path: &str) -> Result<(Self, String)> {
+        if path.is_empty()
+            || path.len() > 4096
+            || path.chars().any(char::is_control)
+            || path
+                .split('/')
+                .any(|p| p.is_empty() || p == "." || p == ".." || p.starts_with(".roxi-edit-"))
+        {
+            return Err(Error::Invalid);
+        }
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let check = |dir: &File| -> Result<()> {
+            let m = dir.metadata()?;
+            if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o022 != 0 {
+                return Err(Error::Isolation);
+            }
+            Ok(())
+        };
+        let mut current = self.clone_pinned()?;
+        check(&current.root)?;
+        if !parent.is_empty() {
+            for part in parent.split('/') {
+                let name = CString::new(part).map_err(|_| Error::Invalid)?;
+                let how = OpenHow {
+                    flags: (libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+                    mode: 0,
+                    resolve: NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH,
+                };
+                let fd = unsafe {
+                    libc::syscall(
+                        libc::SYS_openat2,
+                        current.pinned_fd(),
+                        name.as_ptr(),
+                        &how,
+                        std::mem::size_of::<OpenHow>(),
+                    )
+                };
+                if fd < 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                current = Self {
+                    root: unsafe { File::from_raw_fd(fd as i32) },
+                };
+                check(&current.root)?;
+            }
+        }
+        // Do not infer local rename/fsync semantics on network or FUSE mounts.
+        let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(current.pinned_fd(), &mut stat) } != 0
+            || !matches!(stat.f_type as u64, 0xef53 | 0x58465342 | 0x9123683e)
+        {
+            return Err(Error::Isolation);
+        }
+        Ok((current, leaf.into()))
     }
 }

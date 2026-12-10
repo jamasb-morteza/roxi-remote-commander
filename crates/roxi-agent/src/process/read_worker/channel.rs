@@ -8,9 +8,9 @@ use std::{
         unix::net::UnixStream,
     },
 };
-pub(super) const REQUEST_MAX: usize = 32768;
-pub(super) const RESPONSE_MAX: usize = 410000;
-pub(super) fn send_fds(socket: &UnixStream, fds: [RawFd; 2]) -> Result<()> {
+pub(in crate::process) const REQUEST_MAX: usize = 32768;
+pub(in crate::process) const RESPONSE_MAX: usize = 410000;
+pub(in crate::process) fn send_fds(socket: &UnixStream, fds: [RawFd; 2]) -> Result<()> {
     let mut byte = 1u8;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -37,7 +37,7 @@ pub(super) fn send_fds(socket: &UnixStream, fds: [RawFd; 2]) -> Result<()> {
     }
     Ok(())
 }
-pub(super) fn recv_fds(socket: &UnixStream) -> Result<[OwnedFd; 2]> {
+pub(in crate::process) fn recv_fds(socket: &UnixStream) -> Result<[OwnedFd; 2]> {
     let mut byte = 0u8;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -79,7 +79,7 @@ pub(super) fn recv_fds(socket: &UnixStream) -> Result<[OwnedFd; 2]> {
         received.try_into().map_err(|_| Error::Isolation)
     }
 }
-pub(super) fn write_frame(socket: &mut impl Write, body: &impl Serialize, max: usize) -> Result<()> {
+pub(in crate::process) fn write_frame(socket: &mut impl Write, body: &impl Serialize, max: usize) -> Result<()> {
     let data = serde_json::to_vec(body).map_err(|_| Error::Invalid)?;
     if data.is_empty() || data.len() > max {
         return Err(Error::Capacity);
@@ -88,7 +88,7 @@ pub(super) fn write_frame(socket: &mut impl Write, body: &impl Serialize, max: u
     socket.write_all(&data)?;
     Ok(())
 }
-pub(super) fn read_frame<T: DeserializeOwned>(
+pub(in crate::process) fn read_frame<T: DeserializeOwned>(
     socket: &mut impl Read,
     max: usize,
     mut check: impl FnMut() -> Result<()>,

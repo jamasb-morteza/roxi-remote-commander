@@ -22,19 +22,39 @@ pub enum Mutation {
 }
 
 impl Mutation {
+    pub(crate) fn path(&self) -> &str {
+        match self {
+            Self::WriteFile { path, .. } | Self::EditFile { path, .. } => path,
+        }
+    }
+    pub(crate) fn with_leaf(mut self, leaf: String) -> Self {
+        match &mut self {
+            Self::WriteFile { path, .. } | Self::EditFile { path, .. } => *path = leaf,
+        }
+        self
+    }
+
     pub fn apply_local(&self, workspace: &Workspace) -> Result<EditReceipt> {
+        self.apply_guarded(workspace, || Ok(()))
+    }
+
+    pub(crate) fn apply_guarded(
+        &self,
+        workspace: &Workspace,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<EditReceipt> {
         match self {
             Self::WriteFile {
                 path,
                 expected_revision,
                 content,
-            } => workspace.edit_local(path, expected_revision.as_deref(), content),
+            } => workspace.edit_guarded(path, expected_revision.as_deref(), content, authorize),
             Self::EditFile {
                 path,
                 expected_revision,
                 old_text,
                 new_text,
-            } => workspace.replace_text_local(path, expected_revision, old_text, new_text),
+            } => workspace.replace_text_guarded(path, expected_revision, old_text, new_text, authorize),
         }
     }
 }
@@ -43,6 +63,16 @@ impl Workspace {
     /// Replace exactly one literal occurrence in the expected file revision.
     /// The final edit_local CAS rechecks the revision under its directory lock.
     pub fn replace_text_local(&self, path: &str, expected: &str, old: &str, new: &str) -> Result<EditReceipt> {
+        self.replace_text_guarded(path, expected, old, new, || Ok(()))
+    }
+    fn replace_text_guarded(
+        &self,
+        path: &str,
+        expected: &str,
+        old: &str,
+        new: &str,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<EditReceipt> {
         if old.is_empty() || old == new || old.len() > MAX_FILE || new.len() > MAX_FILE {
             return Err(Error::Invalid);
         }
@@ -64,6 +94,6 @@ impl Workspace {
         content.push_str(&page.content[..at]);
         content.push_str(new);
         content.push_str(&page.content[at + old.len()..]);
-        self.edit_local(path, Some(expected), &content)
+        self.edit_guarded(path, Some(expected), &content, authorize)
     }
 }
