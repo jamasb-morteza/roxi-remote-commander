@@ -93,6 +93,7 @@ pub struct ReadSupervisor {
     store: Arc<Store>,
     native: Option<crate::process::read_worker::NativeReadBackend>,
     scheduler: Scheduler,
+    mutations: mutation::Mutations,
     grants: BTreeMap<(Scope, Uuid), Grant>,
     journals: BTreeMap<Uuid, Arc<Journal>>,
     queued: BTreeMap<Uuid, Queued>,
@@ -120,6 +121,7 @@ impl ReadSupervisor {
             store,
             native: None,
             scheduler: Scheduler::new_scoped(limits, queues)?,
+            mutations: mutation::Mutations::default(),
             grants: BTreeMap::new(),
             journals: BTreeMap::new(),
             queued: BTreeMap::new(),
@@ -184,7 +186,7 @@ impl ReadSupervisor {
     }
     /// Read-only openat2 confinement, not OS isolation for arbitrary commands.
     pub fn local_admission(&self) -> Result<Admission> {
-        if self.native.as_ref().is_some_and(|n| n.is_fenced()) {
+        if self.mutations.fenced() || self.native.as_ref().is_some_and(|n| n.is_fenced()) {
             return Err(Error::Isolation);
         }
         let sample = crate::resources::sample_own(self.store.root())?;
@@ -209,6 +211,10 @@ impl ReadSupervisor {
         &self.store
     }
     fn check(&self, profile: Uuid, principal: &Principal, offer: &Offer) -> Result<()> {
+        if self.mutations.busy(profile) {
+            return Err(Error::Conflict);
+        }
+
         if self.native.as_ref().is_some_and(|n| n.is_fenced()) {
             return Err(Error::Isolation);
         }
@@ -236,10 +242,32 @@ impl ReadSupervisor {
     /// No grant is restored automatically after a process restart.
     pub fn register(&mut self, profile: Uuid, principal: &Principal, offer: &Offer, root: &Path) -> Result<()> {
         self.check(profile, principal, offer)?;
+        self.register_root(
+            profile,
+            offer.project_id,
+            offer.workspace_id,
+            offer.organization_id,
+            offer.binding_id,
+            offer.device_id,
+            &offer.requested_root,
+            root,
+        )
+    }
+    fn register_root(
+        &mut self,
+        profile: Uuid,
+        project: Uuid,
+        workspace: Uuid,
+        organization: Uuid,
+        binding: Uuid,
+        device: Uuid,
+        requested_root: &str,
+        root: &Path,
+    ) -> Result<()> {
         let canonical = root.canonicalize()?;
         let state = self.store.root().canonicalize()?;
         if !root.is_absolute()
-            || canonical != Path::new(&offer.requested_root)
+            || canonical != Path::new(requested_root)
             || canonical.starts_with(&state)
             || state.starts_with(&canonical)
         {
@@ -247,13 +275,13 @@ impl ReadSupervisor {
         }
         let scope = Scope {
             profile,
-            project: offer.project_id,
+            project: project,
         };
-        let key = (scope, offer.workspace_id);
+        let key = (scope, workspace);
         let grant = Grant {
-            organization: offer.organization_id,
-            binding: offer.binding_id,
-            device: offer.device_id,
+            organization: organization,
+            binding: binding,
+            device: device,
         };
         if self.revoked_workspaces.contains(&key) {
             return Err(Error::Authentication);
@@ -262,12 +290,10 @@ impl ReadSupervisor {
             if existing != &grant {
                 return Err(Error::Conflict);
             }
-            self.scheduler
-                .approved_workspace(scope, offer.workspace_id, &canonical)?;
+            self.scheduler.approved_workspace(scope, workspace, &canonical)?;
             return Ok(());
         }
-        self.scheduler
-            .register_workspace(scope, offer.workspace_id, &canonical)?;
+        self.scheduler.register_workspace(scope, workspace, &canonical)?;
         self.grants.insert(key, grant);
         Ok(())
     }
@@ -377,6 +403,9 @@ impl ReadSupervisor {
         }
     }
     pub fn cancel(&self, scope: Scope, id: Uuid) -> Result<()> {
+        if self.mutations.active(scope, id) {
+            return self.mutations.cancel(scope, id);
+        }
         if let Some(q) = self.queued.get(&id).filter(|q| q.request.scope == scope) {
             q.cancel.cancel()
         } else if let Some(r) = self.running.get(&id).filter(|r| r.request.scope == scope) {
@@ -393,6 +422,8 @@ impl ReadSupervisor {
             return Err(Error::Invalid);
         }
         self.revoked_workspaces.insert(key);
+        self.mutations
+            .cancel_matching(|r| r.scope == scope && r.workspace == workspace);
         for q in self
             .queued
             .values()
@@ -415,6 +446,7 @@ impl ReadSupervisor {
         self.cancel_profile(profile);
     }
     pub(crate) fn cancel_profile(&self, profile: Uuid) {
+        self.mutations.cancel_matching(|r| r.scope.profile == profile);
         for q in self.queued.values().filter(|q| q.request.scope.profile == profile) {
             let _ = q.cancel.cancel();
         }
@@ -423,7 +455,8 @@ impl ReadSupervisor {
         }
     }
     pub(crate) fn is_active(&self, scope: Scope, id: Uuid) -> bool {
-        self.queued.get(&id).is_some_and(|q| q.request.scope == scope)
+        self.mutations.active(scope, id)
+            || self.queued.get(&id).is_some_and(|q| q.request.scope == scope)
             || self.running.get(&id).is_some_and(|r| r.request.scope == scope)
     }
     pub fn counts(&self) -> (usize, usize) {
@@ -431,7 +464,11 @@ impl ReadSupervisor {
     }
     /// Poll from a single execution owner. Never abort a blocking task or release
     /// its slot while it can still access a workspace.
-    pub async fn pump(&mut self, admission: Admission) -> Result<()> {
+    pub async fn pump(&mut self, mut admission: Admission) -> Result<()> {
+        self.mutations.reap(&mut self.scheduler).await?;
+        if self.mutations.fenced() {
+            admission.isolation_verified = false;
+        }
         let done: Vec<_> = self
             .running
             .iter()
@@ -476,10 +513,11 @@ impl ReadSupervisor {
             .iter()
             .copied()
             .filter(|(scope, workspace)| {
-                !self
-                    .queued
-                    .values()
-                    .any(|q| q.request.scope == *scope && q.request.workspace == *workspace)
+                !self.mutations.has_workspace(*scope, *workspace)
+                    && !self
+                        .queued
+                        .values()
+                        .any(|q| q.request.scope == *scope && q.request.workspace == *workspace)
                     && !self
                         .running
                         .values()
@@ -491,6 +529,10 @@ impl ReadSupervisor {
             self.revoked_workspaces.remove(&(scope, workspace));
         }
         while let Some(req) = self.scheduler.take(admission) {
+            if req.write_heavy {
+                self.mutations.start(req, &self.scheduler, self.store.clone())?;
+                continue;
+            }
             let q = self.queued.remove(&req.id).ok_or(Error::Conflict)?;
             let identity = q.offer.identity();
             let workspace =
@@ -698,6 +740,7 @@ impl ReadSupervisor {
         for p in self.journals.keys().copied().collect::<Vec<_>>() {
             self.revoke(p);
         }
+        self.mutations.cancel_matching(|_| true);
         while self.counts() != (0, 0) {
             self.pump(Admission {
                 disk_free: None,
@@ -713,6 +756,7 @@ impl ReadSupervisor {
 }
 impl Drop for ReadSupervisor {
     fn drop(&mut self) {
+        self.mutations.cancel_matching(|_| true);
         for q in self.queued.values() {
             let _ = q.cancel.cancel();
         }
@@ -721,6 +765,8 @@ impl Drop for ReadSupervisor {
         }
     }
 }
+
+mod mutation;
 
 #[cfg(test)]
 mod tests;

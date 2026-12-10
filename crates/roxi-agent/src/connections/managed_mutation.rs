@@ -29,6 +29,10 @@ enum Command<'a> {
         job_id: Uuid,
         signature: String,
     },
+    Check {
+        job_id: Uuid,
+        dispatch_id: Uuid,
+    },
     Authorize {
         job_id: Uuid,
         dispatch_id: Uuid,
@@ -70,6 +74,8 @@ enum Outcome {
     Offer(Offer),
     Lease(Lease),
     Authorized,
+    Current,
+    CancelRequested,
     Completion(Completion),
     Rejected,
 }
@@ -280,6 +286,13 @@ impl ManagedMutationSession {
                 self.usable = false;
                 Err(Error::Authentication)
             }
+        }
+    }
+    pub async fn check(&mut self, job_id: Uuid, dispatch_id: Uuid) -> Result<bool> {
+        match self.request(Command::Check { job_id, dispatch_id }).await? {
+            Outcome::Current => Ok(true),
+            Outcome::CancelRequested => Ok(false),
+            _ => Err(Error::Authentication),
         }
     }
     pub async fn authorize(&mut self, job_id: Uuid, dispatch_id: Uuid) -> Result<()> {

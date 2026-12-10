@@ -3197,6 +3197,7 @@ async fn authenticated_mutation_fixture(
     let offer = session.offer(id).await.unwrap();
     let (lease, _) = session.claim(owner.store(), &offer).await.unwrap();
     cancel_intent::execute(a.id, org, project, &id.to_string()).await?;
+    assert!(!session.check(id, lease.dispatch_id).await.unwrap());
     assert!(session.authorize(id, lease.dispatch_id).await.is_err());
     session.cancel_ack(id, lease.dispatch_id).await.unwrap();
     assert!(!root.join("cancel.txt").exists());
@@ -3255,6 +3256,355 @@ async fn authenticated_mutation_fixture(
     drop(owner);
     println!(
         "Managed mutation QA: actual MCP write/edit, signed consent, mTLS commit, native worker, receipt replay, pre-commit cancel and authority revalidation passed"
+    );
+    Box::pin(mixed_mutation_fixture(
+        roxi_agent::profiles::Store::open(state).unwrap(),
+        state,
+        &binary,
+        aid,
+        bid,
+        access_a,
+        access_b,
+        tls_a,
+        tls_b,
+        a,
+        org,
+        project,
+        workspace,
+        root,
+        other_root,
+    ))
+    .await
+}
+
+#[cfg(feature = "mcp-for-laravel-rust")]
+async fn mixed_mutation_fixture(
+    store: roxi_agent::profiles::Store,
+    state: &std::path::Path,
+    binary: &std::path::Path,
+    aid: Uuid,
+    bid: Uuid,
+    access_a: &roxi_agent::connections::credentials::Access,
+    access_b: &roxi_agent::connections::credentials::Access,
+    tls_a: Arc<rustls::ClientConfig>,
+    tls_b: Arc<rustls::ClientConfig>,
+    a: &User,
+    org: &str,
+    project: &str,
+    workspace: &str,
+    root: &std::path::Path,
+    other_root: &std::path::Path,
+) -> laravel::Result<roxi_agent::profiles::Store> {
+    use app::domains::{
+        jobs::{
+            actions::{create_intent, create_project_intent, get_project_job},
+            dto::intent::{CreateIntent, Operation},
+        },
+        projects::{
+            actions::{create_workspace, manage_binding, manage_grant},
+            dto::context::TargetSelector,
+        },
+    };
+    use roxi_agent::{
+        connections::{managed_mutation::ManagedMutationSession, managed_read::ManagedReadSession},
+        daemon::{control, mutation_pilot::Request as M, read_pilot::Request as R},
+        jobs::supervisor::ReadSupervisor,
+        scheduler::Scope,
+    };
+    use std::{fs, path::Path};
+    let actor_b = access_b.principal.user_id as u64;
+    let device_b = access_b.principal.device_id.to_string();
+    let other_root_text = other_root.to_str().unwrap();
+    let other_project=db::query!("SELECT project_id::text FROM workspace_device_bindings WHERE device_id=CAST({device_b} AS uuid) AND requested_root={other_root_text}").scalar::<String>().await?.unwrap();
+    let other_binding=db::query!("SELECT id::text FROM workspace_device_bindings WHERE device_id=CAST({device_b} AS uuid) AND project_id=CAST({other_project} AS uuid) AND requested_root={other_root_text}").scalar::<String>().await?.unwrap();
+    let nested = create_workspace::execute(a.id, org, &other_project, "Shared root").await?;
+    let overlapping =
+        manage_binding::create(a.id, org, &other_project, &nested, &device_b, root.to_str().unwrap()).await?;
+    manage_grant::set(a.id, org, &other_project, &overlapping, &actor_b.to_string(), "read").await?;
+    let write = async |name: &str| {
+        create_project_intent::execute(
+            a.id,
+            org,
+            project,
+            TargetSelector {
+                machine: "app".into(),
+                workspace: Some(workspace.into()),
+            },
+            Uuid::new_v4().to_string(),
+            Operation::WriteFile {
+                path: name.into(),
+                expected_revision: None,
+                content: "mixed worker".into(),
+            },
+        )
+        .await
+    };
+    let read = async |binding: &str| {
+        create_intent::execute(
+            actor_b,
+            org,
+            &other_project,
+            CreateIntent {
+                binding_id: binding.into(),
+                request_id: Uuid::new_v4().to_string(),
+                operation: Operation::ReadFile {
+                    path: "read.txt".into(),
+                },
+            },
+        )
+        .await
+    };
+    let mut execution = ReadSupervisor::isolated_local(store, binary).unwrap();
+    execution.enable_mutations(binary).unwrap();
+    for (read_binding, read_root, parallel, name) in [
+        (&other_binding, other_root, true, "mixed-parallel.txt"),
+        (&overlapping, root, false, "mixed-overlap.txt"),
+    ] {
+        let mut rs = ManagedReadSession::connect(execution.store(), bid, access_b, tls_b.clone())
+            .await
+            .unwrap();
+        let r = read(read_binding).await?;
+        let rid = Uuid::parse_str(&r.id).unwrap();
+        let offer = rs.offer(rid).await.unwrap();
+        execution.register(bid, rs.principal(), &offer, read_root).unwrap();
+        let (lease, started) = rs.claim(execution.store(), &offer).await.unwrap();
+        let identity = offer.identity();
+        let digest = offer.supervised_digest(lease.dispatch_id);
+        let scope = Scope {
+            profile: bid,
+            project: offer.project_id,
+        };
+        execution
+            .submit(bid, rs.principal(), offer, lease.clone(), started)
+            .await
+            .unwrap();
+        let mut ms = ManagedMutationSession::connect(execution.store(), aid, access_a, tls_a.clone())
+            .await
+            .unwrap();
+        let w = write(name).await?;
+        let wid = Uuid::parse_str(&w.intent.id).unwrap();
+        let offer = ms.offer(wid).await.unwrap();
+        let ws = Scope {
+            profile: aid,
+            project: offer.project_id,
+        };
+        execution.queue_mutation(ms, offer, root).await.unwrap();
+        assert_eq!(execution.counts(), (2, 0));
+        assert!(execution.cancel(scope, wid).is_err());
+        let admission = execution.local_admission().unwrap();
+        execution.pump(admission).await.unwrap();
+        assert_eq!(execution.counts(), if parallel { (0, 2) } else { (1, 1) });
+        if !parallel {
+            assert!(!root.join(name).exists());
+            assert_eq!(
+                get_project_job::status(a.id, org, project, &w.intent.id).await?.state,
+                "pending_approval"
+            );
+        }
+        timeout(Duration::from_secs(20), async {
+            while execution.counts() != (0, 0) {
+                execution.pump(admission).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let receipt = execution.receipt(scope, identity, &digest).await.unwrap().unwrap();
+        rs.complete(rid, lease.dispatch_id, &roxi_agent::jobs::read::wire(&receipt).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(root.join(name)).unwrap(), "mixed worker");
+        assert_eq!(
+            get_project_job::status(a.id, org, project, &w.intent.id).await?.state,
+            "succeeded"
+        );
+        assert_eq!(
+            serde_json::to_value(execution.mutation_status(ws, wid)).unwrap(),
+            "succeeded"
+        );
+    }
+    // Local cancel while still queued: no claim, no write, no false Hub receipt.
+    let mut ms = ManagedMutationSession::connect(execution.store(), aid, access_a, tls_a.clone())
+        .await
+        .unwrap();
+    let w = write("mixed-cancel.txt").await?;
+    let wid = Uuid::parse_str(&w.intent.id).unwrap();
+    let offer = ms.offer(wid).await.unwrap();
+    let scope = Scope {
+        profile: aid,
+        project: offer.project_id,
+    };
+    execution.queue_mutation(ms, offer, root).await.unwrap();
+    execution.cancel(scope, wid).unwrap();
+    execution.pump(execution.local_admission().unwrap()).await.unwrap();
+    assert_eq!(execution.counts(), (0, 0));
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &w.intent.id).await?.state,
+        "pending_approval"
+    );
+    assert!(!root.join("mixed-cancel.txt").exists());
+    execution.shutdown().await.unwrap();
+    drop(execution);
+    // Real same-UID daemon, with the write lane explicitly selected.
+    let daemon_root = state.to_path_buf();
+    let native = binary.to_path_buf();
+    let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = laravel::task::spawn(async move {
+        roxi_agent::daemon::run_isolated_mutation_pilot(&daemon_root, &native, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    timeout(Duration::from_secs(8), async {
+        while !state.join("control.sock").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    async fn local(state: &Path, request: M) -> control::Reply {
+        control::request(state, &control::Request::MutationPilot { request })
+            .await
+            .unwrap()
+    }
+    async fn wait(state: &Path, profile_id: Uuid, predicate: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let r = local(state, M::Status { profile_id }).await;
+                if let Some(data) = r.data {
+                    if predicate(&data) {
+                        return data;
+                    }
+                    assert_ne!(data["state"], "reconnect_required");
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap()
+    }
+
+    assert!(local(state, M::Open { profile_id: aid }).await.ok);
+    wait(state, aid, |s| s["state"] == "ready" && s["online"] == true).await;
+    let job = write("daemon-write.txt").await?;
+    let id = Uuid::parse_str(&job.intent.id).unwrap();
+    assert!(
+        local(
+            state,
+            M::Inspect {
+                profile_id: aid,
+                job_id: id
+            }
+        )
+        .await
+        .ok
+    );
+    let status = wait(state, aid, |s| s["state"] == "awaiting_consent").await;
+    let consent = Uuid::parse_str(status["consent"]["id"].as_str().unwrap()).unwrap();
+    assert!(
+        !control::request(
+            state,
+            &control::Request::ReadPilot {
+                request: R::Open { profile_id: aid }
+            }
+        )
+        .await
+        .unwrap()
+        .ok
+    );
+    assert!(!root.join("daemon-write.txt").exists());
+    assert!(
+        local(
+            state,
+            M::Approve {
+                profile_id: aid,
+                consent_id: consent,
+                root: root.to_str().unwrap().into()
+            }
+        )
+        .await
+        .ok
+    );
+    assert!(
+        !local(
+            state,
+            M::Approve {
+                profile_id: aid,
+                consent_id: consent,
+                root: root.to_str().unwrap().into()
+            }
+        )
+        .await
+        .ok
+    );
+    wait(state, aid, |s| {
+        s["job"]["state"] == "succeeded" && s["state"] == "ready" && s["online"] == true
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(root.join("daemon-write.txt")).unwrap(),
+        "mixed worker"
+    );
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &job.intent.id).await?.state,
+        "succeeded"
+    );
+    assert!(
+        local(
+            state,
+            M::Reconcile {
+                profile_id: aid,
+                job_id: id
+            }
+        )
+        .await
+        .ok
+    );
+    wait(state, aid, |s| s["state"] == "reconciled").await;
+    let next = write("daemon-second.txt").await?;
+    let second = Uuid::parse_str(&next.intent.id).unwrap();
+    assert!(
+        local(
+            state,
+            M::Inspect {
+                profile_id: aid,
+                job_id: second
+            }
+        )
+        .await
+        .ok
+    );
+    let status = wait(state, aid, |s| s["state"] == "awaiting_consent").await;
+    let consent = Uuid::parse_str(status["consent"]["id"].as_str().unwrap()).unwrap();
+    assert!(
+        local(
+            state,
+            M::Approve {
+                profile_id: aid,
+                consent_id: consent,
+                root: root.to_str().unwrap().into()
+            }
+        )
+        .await
+        .ok
+    );
+    wait(state, aid, |s| {
+        s["job"]["state"] == "succeeded" && s["state"] == "ready"
+    })
+    .await;
+    assert_eq!(
+        fs::read_to_string(root.join("daemon-second.txt")).unwrap(),
+        "mixed worker"
+    );
+    assert!(local(state, M::Close { profile_id: aid }).await.ok);
+    stop.send(()).unwrap();
+    timeout(Duration::from_secs(15), daemon)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    println!(
+        "Shared managed mutation QA: distinct roots overlap in time, same root serialized, scoped cancellation, local daemon one-use consent and receipt replay passed"
     );
     Ok(roxi_agent::profiles::Store::open(state).unwrap())
 }

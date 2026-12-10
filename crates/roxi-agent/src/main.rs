@@ -160,6 +160,96 @@ async fn run() -> Result<()> {
             let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
             s.set_enabled(id, cmd == "enable")?;
         }
+        [cmd, dir] if cmd == "daemon-mutation-pilot-isolated" => {
+            roxi_agent::daemon::run_isolated_mutation_pilot(
+                Path::new(dir),
+                &std::env::current_exe()?,
+                std::future::pending(),
+            )
+            .await?;
+        }
+        [cmd, dir, id]
+            if matches!(
+                cmd.as_str(),
+                "mutation-pilot-open" | "mutation-pilot-status" | "mutation-pilot-close"
+            ) =>
+        {
+            use roxi_agent::daemon::mutation_pilot::Request;
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            mutation_pilot_request(
+                Path::new(dir),
+                match cmd.as_str() {
+                    "mutation-pilot-open" => Request::Open { profile_id },
+                    "mutation-pilot-close" => Request::Close { profile_id },
+                    _ => Request::Status { profile_id },
+                },
+            )
+            .await?;
+        }
+        [cmd, dir, id, job] if matches!(cmd.as_str(), "mutation-pilot-inspect" | "mutation-pilot-reconcile") => {
+            use roxi_agent::daemon::mutation_pilot::Request;
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let job_id = Uuid::parse_str(job).map_err(|_| Error::Invalid)?;
+            mutation_pilot_request(
+                Path::new(dir),
+                if cmd == "mutation-pilot-inspect" {
+                    Request::Inspect { profile_id, job_id }
+                } else {
+                    Request::Reconcile { profile_id, job_id }
+                },
+            )
+            .await?;
+        }
+        [cmd, dir, id, consent, root] if cmd == "mutation-pilot-approve" => {
+            use roxi_agent::daemon::{control, mutation_pilot::Request};
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(Error::Authentication);
+            }
+            let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let consent_id = Uuid::parse_str(consent).map_err(|_| Error::Invalid)?;
+            let reply = control::request(
+                Path::new(dir),
+                &control::Request::MutationPilot {
+                    request: Request::Status { profile_id },
+                },
+            )
+            .await?;
+            let data = reply.data.filter(|_| reply.ok).ok_or(Error::Authentication)?;
+            let offer = data
+                .get("consent")
+                .filter(|c| c["id"].as_str() == Some(consent))
+                .ok_or(Error::Authentication)?;
+            println!(
+                "{}\nLocal workspace: {root:?}\nApprove this exact mutation? Type YES.",
+                serde_json::to_string_pretty(&offer["offer"]).map_err(|_| Error::Invalid)?
+            );
+            let mut answer = String::new();
+            std::io::stdin().read_line(&mut answer)?;
+            if answer.trim() != "YES" {
+                return Err(Error::Authentication);
+            }
+            mutation_pilot_request(
+                Path::new(dir),
+                Request::Approve {
+                    profile_id,
+                    consent_id,
+                    root: root.clone(),
+                },
+            )
+            .await?;
+        }
+        [cmd, dir, id, project, job] if cmd == "mutation-pilot-cancel" => {
+            mutation_pilot_request(
+                Path::new(dir),
+                roxi_agent::daemon::mutation_pilot::Request::Cancel {
+                    profile_id: Uuid::parse_str(id).map_err(|_| Error::Invalid)?,
+                    project_id: Uuid::parse_str(project).map_err(|_| Error::Invalid)?,
+                    job_id: Uuid::parse_str(job).map_err(|_| Error::Invalid)?,
+                },
+            )
+            .await?;
+        }
         [cmd, dir] if cmd == "daemon-read-pilot-isolated" => {
             roxi_agent::daemon::run_isolated_read_pilot(
                 Path::new(dir),
@@ -680,7 +770,7 @@ async fn run() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | daemon-read-pilot[-isolated] DIR (loopback testing only) | read-pilot-open/status/close/reconcile DIR PROFILE_ID | read-pilot-inspect DIR PROFILE_ID JOB_ID | read-pilot-approve DIR PROFILE_ID CONSENT_ID ROOT | read-pilot-cancel DIR PROFILE_ID PROJECT_ID JOB_ID | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | mutate-file-isolated-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR ROOT (typed JSON stdin, local operator only) | mutate-file-local ROOT (typed JSON stdin, local operator only) | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | sandbox-status | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-managed-mutation DIR PROFILE_ID JOB_ID ROOT (interactive local loopback pilot) | reconcile-managed-mutation DIR PROFILE_ID JOB_ID | run-read-intent[-isolated] DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | reconcile-read-receipts DIR PROFILE_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
+                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | daemon-read-pilot[-isolated] DIR (loopback testing only) | daemon-mutation-pilot-isolated DIR | mutation-pilot-inspect/reconcile DIR PROFILE JOB | mutation-pilot-open/status/close DIR PROFILE | mutation-pilot-approve DIR PROFILE CONSENT ROOT | mutation-pilot-cancel DIR PROFILE PROJECT JOB | read-pilot-open/status/close/reconcile DIR PROFILE_ID | read-pilot-inspect DIR PROFILE_ID JOB_ID | read-pilot-approve DIR PROFILE_ID CONSENT_ID ROOT | read-pilot-cancel DIR PROFILE_ID PROJECT_ID JOB_ID | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | mutate-file-isolated-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR ROOT (typed JSON stdin, local operator only) | mutate-file-local ROOT (typed JSON stdin, local operator only) | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | sandbox-status | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-managed-mutation DIR PROFILE_ID JOB_ID ROOT (interactive local loopback pilot) | reconcile-managed-mutation DIR PROFILE_ID JOB_ID | run-read-intent[-isolated] DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | reconcile-read-receipts DIR PROFILE_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
             );
             return Err(Error::Invalid);
         }
@@ -758,4 +848,11 @@ async fn read_pilot_request(root: &Path, request: roxi_agent::daemon::read_pilot
         return Err(Error::Authentication);
     }
     Ok(())
+}
+
+async fn mutation_pilot_request(root: &Path, request: roxi_agent::daemon::mutation_pilot::Request) -> Result<()> {
+    use roxi_agent::daemon::control;
+    let reply = control::request(root, &control::Request::MutationPilot { request }).await?;
+    println!("{}", serde_json::to_string_pretty(&reply).map_err(|_| Error::Invalid)?);
+    if reply.ok { Ok(()) } else { Err(Error::Authentication) }
 }

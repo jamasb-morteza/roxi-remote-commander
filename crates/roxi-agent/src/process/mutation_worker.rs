@@ -38,6 +38,9 @@ impl MutationControl {
             Err(_) => Err(Error::Conflict),
         }
     }
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled()
+    }
     fn cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire) == 1
     }
@@ -101,7 +104,15 @@ impl PreparedMutation {
             mount,
         })
     }
-    fn revalidate(&self) -> Result<()> {
+    pub(crate) fn matches_workspace(&self, workspace: &Workspace) -> Result<()> {
+        if self.root.lease_identity()? != workspace.lease_identity()?
+            || self.root.lease_mount_id()? != workspace.lease_mount_id()?
+        {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub(crate) fn revalidate(&self) -> Result<()> {
         if self.root_path.canonicalize()? != self.root_path {
             return Err(Error::Conflict);
         }
@@ -201,6 +212,12 @@ impl NativeMutationBackend {
             binary,
             fenced: AtomicBool::new(false),
         })
+    }
+    pub(crate) fn fence(&self) {
+        self.fenced.store(true, Ordering::Release);
+    }
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
     }
     pub(crate) fn prepare(&self, root: &Path, op: Mutation, store: &Store) -> Result<PreparedMutation> {
         if self.fenced.load(Ordering::Acquire) {

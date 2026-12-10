@@ -26,6 +26,9 @@ pub enum Request {
     ReadPilot {
         request: super::read_pilot::Request,
     },
+    MutationPilot {
+        request: super::mutation_pilot::Request,
+    },
     EnrollmentCreate {
         origin: String,
         label: String,

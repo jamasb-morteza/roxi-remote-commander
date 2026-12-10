@@ -69,6 +69,14 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                 audit(tx,&id,"claimed").await?;
                 Ok(Outcome::Lease(Lease{dispatch_id,expires_in:120}))
             },
+            Command::Check{dispatch_id,..}=>{
+                let dispatch=dispatch_id.to_string();
+                let cancelled=db::query!(tx,"SELECT cancel_requested_at IS NOT NULL FROM remote_job_intents
+                    WHERE id=CAST({id} AS uuid) AND state='claimed' AND mutation_managed
+                    AND dispatch_id=CAST({dispatch} AS uuid) AND managed_session_id=CAST({session} AS uuid)
+                    AND lease_expires_at>clock_timestamp() AND mutation_commit_at IS NULL").scalar::<bool>().await?.or_abort(409)?;
+                Ok(if cancelled{Outcome::CancelRequested}else{Outcome::Current})
+            },
             Command::Authorize{dispatch_id,..}=>{
                 let dispatch=dispatch_id.to_string();
                 let n=db::query!(tx,"UPDATE remote_job_intents SET mutation_commit_at=statement_timestamp()

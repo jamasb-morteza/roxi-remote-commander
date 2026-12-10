@@ -118,6 +118,10 @@ pub enum Command {
         job_id: Uuid,
         signature: String,
     },
+    Check {
+        job_id: Uuid,
+        dispatch_id: Uuid,
+    },
     Authorize {
         job_id: Uuid,
         dispatch_id: Uuid,
@@ -141,6 +145,7 @@ impl Command {
         match self {
             Self::Offer { job_id }
             | Self::Claim { job_id, .. }
+            | Self::Check { job_id, .. }
             | Self::Authorize { job_id, .. }
             | Self::CancelAck { job_id, .. }
             | Self::Unknown { job_id, .. }
@@ -162,6 +167,8 @@ pub enum Outcome {
     Offer(MutationOffer),
     Lease(Lease),
     Authorized,
+    Current,
+    CancelRequested,
     Completion(Completion),
     Rejected,
 }

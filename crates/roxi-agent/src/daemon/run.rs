@@ -18,26 +18,35 @@ use tokio::{
 };
 use uuid::Uuid;
 pub async fn run(root: &Path) -> Result<()> {
-    run_inner(root, false, None, std::future::pending()).await
+    run_inner(root, false, None, false, std::future::pending()).await
 }
 /// Explicit development pilot. Normal daemon never enables this lane.
 pub async fn run_read_pilot(root: &Path) -> Result<()> {
     run_read_pilot_until(root, std::future::pending()).await
 }
 pub async fn run_read_pilot_until(root: &Path, shutdown: impl std::future::Future<Output = ()>) -> Result<()> {
-    run_inner(root, true, None, shutdown).await
+    run_inner(root, true, None, false, shutdown).await
 }
 pub async fn run_isolated_read_pilot(
     root: &Path,
     binary: &Path,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
-    run_inner(root, true, Some(binary), shutdown).await
+    run_inner(root, true, Some(binary), false, shutdown).await
+}
+/// Explicit isolated read/write daemon, never the ordinary production service.
+pub async fn run_isolated_mutation_pilot(
+    root: &Path,
+    binary: &Path,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<()> {
+    run_inner(root, true, Some(binary), true, shutdown).await
 }
 async fn run_inner(
     root: &Path,
     pilot_enabled: bool,
     native_binary: Option<&Path>,
+    mutation_enabled: bool,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<()> {
     tokio::pin!(shutdown);
@@ -46,10 +55,14 @@ async fn run_inner(
     let control = super::control::Control::bind(&store)?;
     let mut supervisor = Supervisor::default();
     let mut pilot = super::read_pilot::Pilot::default();
+    let mut mutations = super::mutation_pilot::Pilot::default();
     let mut enrollments = super::enrollment::Tasks::default();
     let mut execution = crate::jobs::supervisor::ReadSupervisor::daemon_owner(store.clone())?;
     if let Some(binary) = native_binary {
         execution.enable_native(binary)?;
+        if mutation_enabled {
+            execution.enable_mutations(binary)?;
+        }
     }
     for id in execution.recover_existing().await? {
         eprintln!(
@@ -87,11 +100,15 @@ async fn run_inner(
                     Err(_)=>continue,
                 };
                 let outcome=match request {
-                    super::control::Request::ReadPilot{request} if pilot_enabled && supervisor.state(request.profile()).is_none() && !enrollments.busy(request.profile())=>{
+                    super::control::Request::ReadPilot{request} if pilot_enabled && supervisor.state(request.profile()).is_none() && !enrollments.busy(request.profile()) && !mutations.owns(request.profile())=>{
                         pilot.control(&store,&mut execution,request).await.map(Some)
                     },
                     super::control::Request::ReadPilot{..}=>Err(Error::Authentication),
-                    request=>apply_control(&store,&mut supervisor,&mut enrollments,&mut execution,&pilot,request).await,
+                    super::control::Request::MutationPilot{request} if mutation_enabled && supervisor.state(request.profile()).is_none() && !enrollments.busy(request.profile()) && !pilot.owns(request.profile())=>{
+                        mutations.control(&store,&mut execution,request).await.map(Some)
+                    },
+                    super::control::Request::MutationPilot{..}=>Err(Error::Authentication),
+                    request=>apply_control(&store,&mut supervisor,&mut enrollments,&mut execution,&pilot,&mutations,request).await,
                 };
                 let profiles=super::control::snapshot(&store,&supervisor).unwrap_or_default();
                 let reply=match outcome {
@@ -101,6 +118,7 @@ async fn run_inner(
                 let _=super::control::respond(&mut stream,&reply).await;
             },
             _=pilot_tick.tick(), if pilot_enabled=>{
+                mutations.tick(&mut execution).await;
                 if pilot.tick(&mut execution).await.is_err(){
                     eprintln!("{}",serde_json::json!({"event":"read_pilot_fenced"}));
                     pilot.stop(&mut execution).await;
@@ -129,6 +147,7 @@ async fn run_inner(
         }
     }
     pilot.stop(&mut execution).await;
+    mutations.stop(&execution).await;
     enrollments.stop().await;
     execution.shutdown().await?;
     for id in store.profile_ids()? {
@@ -194,25 +213,30 @@ async fn apply_control(
     enrollments: &mut super::enrollment::Tasks,
     execution: &mut crate::jobs::supervisor::ReadSupervisor,
     pilot: &super::read_pilot::Pilot,
+    mutations: &super::mutation_pilot::Pilot,
     request: super::control::Request,
 ) -> Result<Option<serde_json::Value>> {
     use super::control::Request;
     match request {
         Request::Status => Ok(None),
-        Request::ReadPilot { .. } => Err(Error::Authentication),
+        Request::ReadPilot { .. } | Request::MutationPilot { .. } => Err(Error::Authentication),
         Request::EnrollmentCreate { origin, label } => {
             let p = store.create(&origin, &label)?;
             Ok(Some(serde_json::json!({"profile_id":p.id})))
         }
         Request::EnrollmentStep { profile_id, cancel } => {
-            if pilot.owns(profile_id) || sup.state(profile_id).is_some() || store.enabled(profile_id)? {
+            if pilot.owns(profile_id)
+                || mutations.owns(profile_id)
+                || sup.state(profile_id).is_some()
+                || store.enabled(profile_id)?
+            {
                 return Err(Error::Conflict);
             }
             let step = enrollments.step(store, profile_id, cancel).await?;
             Ok(Some(serde_json::to_value(step).map_err(|_| Error::Invalid)?))
         }
         Request::Connect { profile_id: id } => {
-            if pilot.owns(id) || sup.state(id).is_some() || enrollments.busy(id) {
+            if pilot.owns(id) || mutations.owns(id) || sup.state(id).is_some() || enrollments.busy(id) {
                 return Err(Error::Conflict);
             }
             store.set_enabled(id, true)?;
@@ -223,7 +247,7 @@ async fn apply_control(
             Ok(None)
         }
         Request::Disconnect { profile_id: id } => {
-            if pilot.owns(id) {
+            if pilot.owns(id) || mutations.owns(id) {
                 return Err(Error::Conflict);
             }
             store.set_enabled(id, false)?;
@@ -234,7 +258,7 @@ async fn apply_control(
             Ok(None)
         }
         Request::Retry { profile_id: id } => {
-            if pilot.owns(id) {
+            if pilot.owns(id) || mutations.owns(id) {
                 return Err(Error::Conflict);
             }
             if !store.enabled(id)? {
@@ -247,7 +271,10 @@ async fn apply_control(
             Ok(None)
         }
         Request::Certificate { request } => {
-            if pilot.owns(request.profile_id()) || enrollments.busy(request.profile_id()) {
+            if pilot.owns(request.profile_id())
+                || mutations.owns(request.profile_id())
+                || enrollments.busy(request.profile_id())
+            {
                 return Err(Error::Conflict);
             }
             // Validate and durably activate first. Failure must not stop a working connection.

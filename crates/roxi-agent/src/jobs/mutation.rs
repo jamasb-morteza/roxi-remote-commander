@@ -158,7 +158,7 @@ impl ManagedOffer {
             actor_id: self.actor_id,
         }
     }
-    fn lease_digest(&self, dispatch: Uuid) -> String {
+    pub(crate) fn lease_digest(&self, dispatch: Uuid) -> String {
         digest(format!("roxi-managed-mutation-v1\n{}\n{dispatch}", self.proof_message()).as_bytes())
     }
 }
@@ -173,14 +173,13 @@ impl LocalMutationOwner {
         root: &Path,
         control: Arc<MutationControl>,
     ) -> Result<Receipt> {
-        self.execute_managed_with_approval(session, offer, root, control, |_| Ok(()))
-            .await
+        Box::pin(self.execute_managed_with_approval(session, offer, root, control, |_| Ok(()))).await
     }
     /// Approval callback runs after the exact local workspace is pinned, and
     /// before the signed claim or any mutation side effect.
     pub async fn execute_managed_with_approval(
         &self,
-        mut session: crate::connections::managed_mutation::ManagedMutationSession,
+        session: crate::connections::managed_mutation::ManagedMutationSession,
         offer: ManagedOffer,
         root: &Path,
         control: Arc<MutationControl>,
@@ -203,52 +202,20 @@ impl LocalMutationOwner {
         }
         let prepared = self.backend.prepare(root, offer.operation.clone(), &self.store)?;
         approve(&offer)?;
-        let identity = offer.identity();
         let journal = Journal::open_mutation(&self.store.profile_dir(profile), profile).await?;
         journal.recover_after_process_restart().await?;
-        let (lease, started) = session.claim(&self.store, &offer).await?;
-        let dispatch = lease.dispatch_id;
-        let digest = offer.lease_digest(dispatch);
-        journal.accept_new(identity, &digest).await?;
-        journal.mark_running(identity).await?;
-        let store = self.store.clone();
-        let backend = self.backend.clone();
-        let runtime = tokio::runtime::Handle::current();
-        tokio::task::spawn_blocking(move || {
-            let _slot = slot;
-            let outcome = backend.run(prepared, &store, &control, started + Duration::from_secs(10), |_| {
-                runtime.block_on(async {
-                    journal.authorize_mutation(identity, &digest).await?;
-                    // Live Hub revalidation of session, lease, grant, target,
-                    // cancellation and the single-use commit authorization.
-                    session.authorize(identity.id, dispatch).await
-                })
-            });
-            runtime.block_on(async {
-                let receipt = match outcome {
-                    Ok(r) => r,
-                    Err(Error::MutationOutcomeUnknown) => {
-                        let _ = journal.mark_unknown(identity).await;
-                        let _ = session.unknown(identity.id, dispatch).await;
-                        return Err(Error::MutationOutcomeUnknown);
-                    }
-                    Err(_) => rejected("Native mutation refused before execution"),
-                };
-                if journal.complete(identity, &receipt).await.is_err() {
-                    let _ = journal.mark_unknown(identity).await;
-                    let _ = session.unknown(identity.id, dispatch).await;
-                    return Err(Error::MutationOutcomeUnknown);
-                }
-                let result = deliver(&mut session, identity.id, dispatch, &receipt).await;
-                if result.is_err() {
-                    return Err(Error::MutationOutcomeUnknown);
-                }
-                journal.mark_reconciled(identity.id).await?;
-                Ok(receipt)
-            })
-        })
+        Box::pin(execute_prepared(
+            self.store.clone(),
+            self.backend.clone(),
+            Arc::new(journal),
+            Box::new(session),
+            offer,
+            prepared,
+            control,
+            slot,
+        ))
         .await
-        .map_err(|_| Error::MutationOutcomeUnknown)?
+        .map(|(_, receipt)| receipt)
     }
 
     /// Replay only a durable matching receipt on a new authenticated session.
@@ -282,7 +249,88 @@ impl LocalMutationOwner {
         &self.store
     }
 }
-async fn deliver(
+/// The ownership guard travels into the blocking task, including when a
+/// waiting future is dropped. A scheduler releases its slot only after join.
+pub(crate) async fn execute_prepared(
+    store: Arc<Store>,
+    backend: Arc<NativeMutationBackend>,
+    journal: Arc<Journal>,
+    mut session: Box<crate::connections::managed_mutation::ManagedMutationSession>,
+    offer: ManagedOffer,
+    prepared: crate::process::mutation_worker::PreparedMutation,
+    control: Arc<MutationControl>,
+    ownership: impl Send + 'static,
+) -> Result<(
+    Box<crate::connections::managed_mutation::ManagedMutationSession>,
+    Receipt,
+)> {
+    let identity = offer.identity();
+    let (lease, started) = session.claim(&store, &offer).await?;
+    let dispatch = lease.dispatch_id;
+    let digest = offer.lease_digest(dispatch);
+    journal.accept_new(identity, &digest).await?;
+    journal.mark_running(identity).await?;
+    // Claim and GO are distinct. A revoked or cancelled claim never starts a worker.
+    match session.check(identity.id, dispatch).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = control.cancel();
+        }
+        Err(e) => {
+            journal.mark_unknown(identity).await?;
+            return Err(e);
+        }
+    }
+    let runtime = tokio::runtime::Handle::current();
+    let panic_fence = backend.clone();
+    tokio::task::spawn_blocking(move || {
+        let _ownership = ownership;
+        let outcome = backend.run(prepared, &store, &control, started + Duration::from_secs(10), |_| {
+            runtime.block_on(async {
+                journal.authorize_mutation(identity, &digest).await?;
+                // Live Hub revalidation of session, lease, grant, target,
+                // cancellation and the single-use commit authorization.
+                session.authorize(identity.id, dispatch).await
+            })
+        });
+        runtime.block_on(async {
+            let mut receipt = match outcome {
+                Ok(r) => r,
+                Err(Error::MutationOutcomeUnknown) => {
+                    let _ = journal.mark_unknown(identity).await;
+                    let _ = session.unknown(identity.id, dispatch).await;
+                    return Err(Error::MutationOutcomeUnknown);
+                }
+                Err(_) => rejected("Native mutation refused before execution"),
+            };
+            // A Hub cancellation racing with CommitReady is acknowledged
+            // only after the backend has stopped; Check rejects after commit.
+            if receipt.state == crate::journal::TerminalState::Failed
+                && matches!(session.check(identity.id, dispatch).await, Ok(false))
+            {
+                receipt = crate::process::mutation_worker::cancelled();
+            }
+            if journal.complete(identity, &receipt).await.is_err() {
+                let _ = journal.mark_unknown(identity).await;
+                let _ = session.unknown(identity.id, dispatch).await;
+                return Err(Error::MutationOutcomeUnknown);
+            }
+            let result = deliver(&mut session, identity.id, dispatch, &receipt).await;
+            if result.is_err() {
+                return Err(Error::MutationOutcomeUnknown);
+            }
+            journal.mark_reconciled(identity.id).await?;
+            Ok((session, receipt))
+        })
+    })
+    .await
+    .map_err(|_| {
+        panic_fence.fence();
+        Error::MutationOutcomeUnknown
+    })?
+}
+
+pub(crate) async fn deliver(
     session: &mut crate::connections::managed_mutation::ManagedMutationSession,
     job: Uuid,
     dispatch: Uuid,
