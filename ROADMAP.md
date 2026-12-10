@@ -1,6 +1,6 @@
 # Roxi Remote Commander — Roadmap
 
-Primary P0 product gate: concurrent independent developers/AI clients/projects on one shared host with scoped resource observability, capacity management and request-count quota. See ADR-0004, ADR-0005 and ADR-0006.
+Primary P0 product gate: replace Remote Desktop Commander with real project-centric MCP remote file and process execution across authorized machines. Hub/Runner architecture, independent concurrent accounts, scoped audit, safety and request-count quota support this goal. See ADR-0007 (product direction), ADR-0004/0005/0006 (isolation, monitoring and quota).
 
 ## Internal Alpha — v0.1.0-alpha.1 (P0 release train)
 
@@ -38,6 +38,14 @@ Status reconciliation (2026-12-10, source `dd7212c`): checked items denote compl
   - [x] First real Agent restart and reconnect on LAN, same profile and verified heartbeat ACK (ALPHA-03C).
   - [ ] Verify genuine off-LAN Agent connection, live certificate renewal/revocation, server restart, host reboot, independent multi-profile reconnect and sustained soak.
 
+### Current implementation priority (2026-12-10)
+Next: **ALPHA-03D — Project Context & Multi-machine Routing (P0)**. Reuse existing domain work; establish the project-first contract before extending operational tools. Then deliver a real authenticated MCP read/search vertical slice through the existing Hub/Runner (ALPHA-06B.3/07/05 and applicable ALPHA-10 gates), extend to authorized file mutation and terminal/process management (ALPHA-05/04), verify independent concurrency, audit, quota and deployable pilot. Continue ALPHA-01/02/03 acceptance where needed. Operation-specific safety and transport gates remain mandatory; do not enable production dispatch by changing flags alone. Advanced capacity forecasts, benchmark optimization and TOOL-01 are not prerequisites for this vertical slice. See ADR-0007.
+
+- [ ] ALPHA-03D (P0): Project Context & Multi-machine Routing.
+  - [ ] Audit existing project/workspace/binding/profile model and reuse it; add missing explicit project-machine membership, stable alias/role, environment, description and approved workspace context only where needed.
+  - [ ] Provide authorized project discovery/context/machine listing through shared domain actions and MCP adapters; project-first selection, deterministic target resolution and fail-closed ambiguity/offline/unauthorized behavior.
+  - [ ] Verify one project with at least two distinct authorized machines, a machine shared by projects, scoped grants, tenant isolation and explicit resolved-target audit. Development fixtures first; real Runner/MCP acceptance under ALPHA-07/10.
+
 ### Phase 2 — Useful remote operations (security prerequisites apply)
 
 - [ ] ALPHA-04 (P0): Remote Terminal and Process Management (RC-07/07A/09).
@@ -64,6 +72,7 @@ Status reconciliation (2026-12-10, source `dd7212c`): checked items denote compl
   - [ ] Native MCP with real OAuth/identity provider and external eligible client (ChatGPT where supported); explicit device/project selection and per-tool scopes.
   - [ ] Verify concurrent independent clients, revocation and cross-tenant denial; publish only tools whose operation and security gates have passed.
   - [ ] Extend ALPHA-08C request-count admission to every newly exposed operational MCP tool, including direct operations without remote_job_intents; verify external client replay, quota and isolation. Internal lifecycle/telemetry stay unmetered.
+  - [ ] Project-first discovery: list_projects, get_project_context, list_project_machines (ALPHA-03D); use project + explicit target selectors and scoped handles for operational tools.
   - [ ] Initial 16-tool target: list_devices, get_system_info, start_process, read_process_output, interact_with_process, kill_process, list_processes, read_file, write_file, edit_file, list_directory, create_directory, move_file, start_search, get_search_results, stop_search. Names are target contracts, not a claim of implemented compatibility.
 - [ ] ALPHA-08 (P0): Resource Limits and Worker Isolation (RC-06B/C/D, RC-07B).
   - [x] ALPHA-08A: bounded rootless local sandbox lifecycle, two cross-process per-UID slots, crash fences, disk/memory reserve, exact local image identity, runtime cleanup checks and bounded capture; real cgroup v2 CPU throttling, PID denial, memory OOM counter, tmpfs capacity, timeout and independent cancellation acceptance. Historical pilot full-isolation check rejects missing I/O delegation and persistent storage quotas; this is not the revised product quota requirement (ADR-0006). No network dispatch enabled.
@@ -72,7 +81,7 @@ Status reconciliation (2026-12-10, source `dd7212c`): checked items denote compl
     - [x] Account-in-organization policy, configurable request allowance and UTC daily/weekly/monthly window, unlimited default, exact scoped replay, atomic PostgreSQL admission and durable intent ledger. Independent connection contention, rollback and account independence verified.
     - [x] Used/remaining/reset/exhaustion UI, trusted operator CLI and separate quota/capacity denial codes; scope, UTC boundaries, retry/replay and authorization verified. 26 targeted Rust tests passed, isolated PostgreSQL concurrency acceptance and frontend checks passed.
     - [x] CPU/RAM/disk/I/O measurements independent from quota; no filesystem quotas or delegated I/O throttling in request accounting.
-  - [ ] ALPHA-08D: measured concurrent workload fairness, host/client capacity estimates, resource monitoring overhead and stalled-worker/revocation acceptance; close ALPHA-06B.3 dependencies only with evidence.
+  - [ ] ALPHA-08D: separate mandatory bounded concurrent-workload fairness, minimum monitoring overhead and stalled-worker/revocation acceptance (P0, operation-specific ALPHA-06B.3 dependency) from advanced capacity forecasts and performance optimization (Post-Alpha P1/P2). Do not require advanced capacity estimates to build the core MCP vertical slice.
   - [x] Native Rust read/search workers and local rootless sandbox pilot: OS-backed CPU/RAM/swap/PID/runtime limits, bounded output, network restrictions, host admission and disk reserve; real cgroup enforcement evidence for Podman, native kernel readback and confinement probes (ALPHA-08A/B).
   - [ ] Complete writable workspace confinement and safe execution policy, native bounded workload evidence and production acceptance (ALPHA-05/08D/10). Hardware limits are separate operator-selected safeguards, not request quota or mandatory filesystem-quota provisioning.
   - [ ] Prove operation-specific isolation, safe lifecycle, configured safety controls and fair concurrency under bounded measured workloads before enabling remote writes and terminal execution. Do not equate missing optional I/O/storage limits with request-quota exhaustion.
@@ -103,9 +112,24 @@ Status reconciliation (2026-12-10, source `dd7212c`): checked items denote compl
 
 ### Execution policy and release criteria
 
-Start with ALPHA-01, then ALPHA-02 and ALPHA-03. Phase 2 work may proceed in parallel but ALPHA-06/08 and operation-specific ALPHA-10 security gates must precede activation of ALPHA-04/05/07 capabilities. Do not bypass disabled production execution or exposure gates. Each milestone records actual tests, limitations and commit evidence; commit/push scoped changes on main without creating worktrees unless explicitly requested. Release requires working HTTPS panel, browser enrollment, external mTLS, approved remote operations, real MCP, independent accounts/workers, enforced resource limits, durable recovery, audit, request-count quota acceptance, and tested installer/rollback. ALPHA-12 records pilot acceptance after controlled release; any failure can stop rollout.
+Follow the current implementation priority above; ALPHA-01/02/03 remain open where deployment acceptance is incomplete. ALPHA-03D and the scoped operational MCP vertical slice take precedence over nonessential feature expansion. Phase 2 work may proceed in parallel but ALPHA-06/08 and operation-specific ALPHA-10 security gates must precede activation of ALPHA-04/05/07 capabilities. Do not bypass disabled production execution or exposure gates. Each milestone records actual tests, limitations and commit evidence; commit/push scoped changes on main without creating worktrees unless explicitly requested. Release requires working HTTPS panel, browser enrollment, external mTLS, approved remote operations, real MCP, independent accounts/workers, enforced resource limits, durable recovery, audit, request-count quota acceptance, and tested installer/rollback. ALPHA-12 records pilot acceptance after controlled release; any failure can stop rollout.
 
-Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing, public signup, HA/multi-region, marketplace, full 33-tool compatibility and advanced autoscaling. Do not defer security or isolation requirements to post-Alpha.
+Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing, public signup, HA/multi-region, full 33-tool compatibility, advanced capacity forecasting and autoscaling. Do not defer operation-specific security or isolation requirements to Post-Alpha.
+
+### TOOL-01 — Managed Tools & Token-efficient MCP (Post-Alpha; ADR-0008)
+
+- [ ] TOOL-01A: Tool registry, schema and scoped lifecycle.
+- [ ] TOOL-01B: Custom project/organization tools and machine targeting.
+- [ ] TOOL-01C: Approved script, HTTP and database adapters.
+- [ ] TOOL-01D: Selective discovery and client compatibility.
+- [ ] TOOL-01E: Composite tools/workflows, durable outcomes and nested request accounting.
+- [ ] TOOL-01F: Structured bounded output, filtering, paging, result references and diffs.
+- [ ] TOOL-01G: Permission, review, immutable versioning and revocation acceptance (security from first implementation).
+- [ ] TOOL-01H: External MCP aggregation.
+- [ ] TOOL-01I: Measured token, round-trip and latency analytics.
+- [ ] TOOL-01J: Tool sharing/marketplace (optional later).
+
+Do not implement TOOL-01 before the usable Alpha; current built-in tools and shared domain actions should remain clean and extensible without speculative abstractions.
 
 ## Original implementation roadmap (RC milestones)
 
