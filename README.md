@@ -19,6 +19,24 @@ Laravel for Rust is a full-stack web framework built for ambitious applications.
 
 Laravel is accessible, powerful, and provides tools required for large, robust applications.
 
+## Local testing
+
+The application integration tests require the isolated local PostgreSQL cluster on `127.0.0.1:16432`, database `roxi_remote_commander_testing`, and login role `roxi_test`. Do not point `.env.testing` at the application or production database on port `5432`.
+
+Create `.env.testing` from `.env.testing.example` and set `DATABASE_URL` to the password configured for the local `roxi_test` role. Then run:
+
+```bash
+scripts/test.sh
+```
+
+A focused test can be run with the same guard, for example `scripts/test.sh --test project_workspaces`. Native agent tests do not require PostgreSQL:
+
+```bash
+cargo test --manifest-path crates/roxi-agent/Cargo.toml --locked -j 2
+```
+
+The test runner verifies the database name, role, and port before invoking Cargo, and refuses database routing overrides.
+
 ## Learning Laravel
 
 Laravel for Rust has extensive and thorough [documentation](https://laravel.com/rust/docs), making it a breeze to get started with the framework. If you're new to Laravel for Rust, start with the [installation guide](https://laravel.com/rust/docs/installation).

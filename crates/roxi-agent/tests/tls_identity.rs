@@ -86,6 +86,54 @@ fn issue(dir: &Path, request: &CsrRequest, issuer: &str, tag: &str, usage: &str,
     );
     fs::read(dir.join(cert)).unwrap()
 }
+
+// OpenSSL 4 rejects `-days 0`. Use explicit historical validity dates instead,
+// which keeps the expired-certificate fixture deterministic across OpenSSL versions.
+fn issue_expired(dir: &Path, request: &CsrRequest, issuer: &str, tag: &str, usage: &str) -> Vec<u8> {
+    let csr = format!("{tag}.csr");
+    let csr_pem = format!("{tag}.csr.pem");
+    let config = format!("{tag}.ca.cnf");
+    let index = format!("{tag}.index");
+    let serial = format!("{tag}.serial");
+    let pem = format!("{tag}.pem");
+    let cert = format!("{tag}.der");
+
+    fs::write(dir.join(&csr), hex::decode(&request.csr_hex).unwrap()).unwrap();
+    run(dir, &["req", "-inform", "DER", "-in", &csr, "-verify", "-noout"]);
+    run(dir, &["req", "-inform", "DER", "-in", &csr, "-out", &csr_pem]);
+    fs::write(dir.join(&index), b"").unwrap();
+    fs::write(dir.join(&serial), b"01\n").unwrap();
+    fs::write(
+        dir.join(&config),
+        format!(
+            "[ ca ]\ndefault_ca = CA_default\n[ CA_default ]\ndir = .\ndatabase = $dir/{index}\nnew_certs_dir = $dir\ncertificate = $dir/{issuer}.pem\nprivate_key = $dir/{issuer}.key\nserial = $dir/{serial}\ndefault_md = sha256\npolicy = policy_any\nunique_subject = no\n[ policy_any ]\ncommonName = optional\n[ leaf_ext ]\nbasicConstraints = critical,CA:FALSE\nkeyUsage = critical,digitalSignature\nextendedKeyUsage = {usage}\n"
+        ),
+    )
+    .unwrap();
+
+    run(
+        dir,
+        &[
+            "ca",
+            "-batch",
+            "-config",
+            &config,
+            "-in",
+            &csr_pem,
+            "-out",
+            &pem,
+            "-startdate",
+            "20000101000000Z",
+            "-enddate",
+            "20000102000000Z",
+            "-extensions",
+            "leaf_ext",
+        ],
+    );
+    run(dir, &["x509", "-in", &pem, "-outform", "DER", "-out", &cert]);
+    fs::read(dir.join(cert)).unwrap()
+}
+
 #[test]
 fn csr_import_rotation_and_key_isolation() {
     let tmp = tempfile::tempdir().unwrap();
@@ -117,8 +165,7 @@ fn csr_import_rotation_and_key_isolation() {
     let next = issue(d, &second, "ca", "second", "clientAuth", "1");
     let wrong_ca = issue(d, &second, "other", "badca", "clientAuth", "1");
     let wrong_eku = issue(d, &second, "ca", "badeku", "serverAuth", "1");
-    let expired = issue(d, &second, "ca", "expired", "clientAuth", "0");
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    let expired = issue_expired(d, &second, "ca", "expired", "clientAuth");
     assert!(s.import_tls_certificate(a.id, second.generation, &expired).is_err());
     assert!(s.import_tls_certificate(a.id, second.generation, &wrong_ca).is_err());
     assert!(s.import_tls_certificate(a.id, second.generation, &wrong_eku).is_err());
