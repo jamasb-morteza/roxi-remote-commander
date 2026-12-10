@@ -30,7 +30,7 @@ export default function Show({ consent }: { consent: Consent }) {
                     <div className="space-y-1 text-sm">
                         <p>Organization: <strong>{localMcpOrganization?.organization_name ?? 'Unavailable'}</strong></p>
                         <p className="break-all">Return to: {consent.redirect_host}</p>
-                        <p className="text-muted-foreground">Existing project grants and Runner approval still apply. No filesystem writes or terminal access.</p>
+                        <p className="text-muted-foreground">Existing project grants and explicit Runner approval still apply. File creation and editing require the separate write permission. Terminal access is not available.</p>
                     </div>
                     {consent.scopes.map(s => <label key={s.name} className="flex items-start gap-2 text-sm">
                         <input type="checkbox" checked={form.data.scopes.includes(s.name)} disabled={!s.available}

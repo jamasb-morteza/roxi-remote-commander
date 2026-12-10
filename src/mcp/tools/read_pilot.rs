@@ -39,7 +39,13 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
 
 async fn principal(ability: &str) -> laravel::Result<Principal> {
     if super::oauth::selected() {
-        laravel::abort_unless(ability != "files.write", 403)?;
+        if ability == "files.write" {
+            #[cfg(feature = "local-mcp-oauth")]
+            if crate::mcp::local_oauth::enabled() {
+                return super::oauth::principal(ability).await;
+            }
+            return Err(laravel::abort(403));
+        }
         return super::oauth::principal(ability).await;
     }
     laravel::abort_unless(allowed(), 404)?;
@@ -172,13 +178,20 @@ fn job_base(name: &str, description: &str) -> ::mcp::Tool {
 }
 pub fn register() {
     ::mcp::authenticate_with(authenticate);
-    register_tools();
+    register_tools(false);
 }
 pub fn register_oauth() {
     ::mcp::authenticate_with(super::oauth::authenticate);
-    register_tools();
+    #[cfg(feature = "local-mcp-oauth")]
+    let mutation = crate::mcp::local_oauth::enabled();
+    #[cfg(not(feature = "local-mcp-oauth"))]
+    let mutation = false;
+    register_tools(mutation);
+    if mutation {
+        super::mutation_pilot::register_tools();
+    }
 }
-fn register_tools() {
+fn register_tools(mutation: bool) {
     ::mcp::register(
         base(
             "list_projects",
@@ -305,21 +318,22 @@ fn register_tools() {
             .await
         }),
     );
-    ::mcp::endpoint(
-        ::mcp::Endpoint::new("projects")
-            .only([
-                "list_projects",
-                "get_project_context",
-                "list_project_machines",
-                "read_file",
-                "start_search",
-                "get_job_status",
-                "get_job_result",
-                "cancel_job",
-            ])
-            .requires("projects.read")
-            .instructions(
-                "Isolated project read/search pilot. Local consent is mandatory. No filesystem mutation or terminal.",
-            ),
-    );
+    let mut tools = vec![
+        "list_projects",
+        "get_project_context",
+        "list_project_machines",
+        "read_file",
+        "start_search",
+        "get_job_status",
+        "get_job_result",
+        "cancel_job",
+    ];
+    if mutation {
+        tools.extend(["write_file", "edit_file"]);
+    }
+    ::mcp::endpoint(::mcp::Endpoint::new("projects")
+        .only(tools)
+        .requires("projects.read")
+        .instructions(if mutation{"Isolated project pilot; explicit write scope and local consent required. No production execution or terminal."}
+            else{"Isolated project read/search pilot. Local consent is mandatory. No filesystem mutation or terminal."}));
 }

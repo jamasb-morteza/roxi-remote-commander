@@ -160,3 +160,35 @@ async fn isolated_mutation_has_durable_separate_receipts_and_no_replay() {
     assert_eq!(journal.audit(job).await.unwrap().last().unwrap().1, "succeeded");
     assert_eq!(fs::read_dir(&sub).unwrap().count(), 3);
 }
+
+#[test]
+fn managed_mutation_cli_requires_local_interactive_approval() {
+    use roxi_agent::connections::managed_mutation::local_origin;
+    use std::process::{Command, Stdio};
+    assert!(local_origin("https://127.0.0.1:49191"));
+    assert!(local_origin("https://localhost:49191"));
+    for origin in [
+        "https://example.test:49191",
+        "https://localhost",
+        "http://localhost:49191",
+        "https://localhost:49191/path",
+        "https://user@localhost:49191",
+    ] {
+        assert!(!local_origin(origin));
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("not-created");
+    let output = Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+        .arg("run-managed-mutation")
+        .arg(&state)
+        .arg(Uuid::new_v4().to_string())
+        .arg(Uuid::new_v4().to_string())
+        .arg(tmp.path())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(!state.exists());
+}

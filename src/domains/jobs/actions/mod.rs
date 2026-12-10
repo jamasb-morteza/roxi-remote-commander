@@ -10,3 +10,5 @@ pub mod show_receipt;
 pub mod create_project_intent;
 
 pub mod get_project_job;
+
+pub mod managed_mutation;

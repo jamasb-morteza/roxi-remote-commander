@@ -10,3 +10,5 @@ pub mod managed_tls;
 pub mod bootstrap;
 
 pub mod managed_read;
+
+pub mod managed_mutation;

@@ -54,7 +54,7 @@ fn refusal(status: StatusCode) -> ErrorResponse {
 
 /// Only an ephemeral loopback Testing listener may serve this transport prototype.
 pub async fn serve(listener: TcpListener, tls: TlsAcceptor) -> io::Result<()> {
-    serve_inner(listener, tls, false, false).await
+    serve_inner(listener, tls, false, false, false).await
 }
 
 /// Mutual TLS is mandatory here. Construct the verifier ourselves, so a caller cannot
@@ -66,7 +66,7 @@ pub async fn serve_mtls(
     server_chain: Vec<CertificateDer<'static>>,
     server_key: PrivateKeyDer<'static>,
 ) -> io::Result<()> {
-    serve_mtls_inner(listener, roots, server_chain, server_key, false).await
+    serve_mtls_inner(listener, roots, server_chain, server_key, false, false).await
 }
 
 /// Explicit test-only listener. Production does not advertise the read lane.
@@ -79,7 +79,22 @@ pub async fn serve_mtls_read_pilot(
     if laravel::config().app.env.as_str() != "testing" {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read pilot disabled"));
     }
-    serve_mtls_inner(listener, roots, server_chain, server_key, true).await
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, false).await
+}
+/// Explicit isolated mutation acceptance listener; never selected by production CLI.
+pub async fn serve_mtls_mutation_pilot(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+) -> io::Result<()> {
+    if laravel::config().app.env.as_str() != "testing" {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "mutation pilot disabled",
+        ));
+    }
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, true).await
 }
 #[allow(deprecated)]
 async fn serve_mtls_inner(
@@ -88,6 +103,7 @@ async fn serve_mtls_inner(
     server_chain: Vec<CertificateDer<'static>>,
     server_key: PrivateKeyDer<'static>,
     read_pilot: bool,
+    mutation_pilot: bool,
 ) -> io::Result<()> {
     let invalid = |_| io::Error::new(io::ErrorKind::InvalidInput, "invalid mTLS configuration");
     let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -102,7 +118,14 @@ async fn serve_mtls_inner(
         .map_err(invalid)?;
     config.send_tls13_tickets = 0;
     config.max_early_data_size = 0;
-    serve_inner(listener, TlsAcceptor::from(Arc::new(config)), true, read_pilot).await
+    serve_inner(
+        listener,
+        TlsAcceptor::from(Arc::new(config)),
+        true,
+        read_pilot,
+        mutation_pilot,
+    )
+    .await
 }
 
 async fn serve_inner(
@@ -110,6 +133,7 @@ async fn serve_inner(
     tls: TlsAcceptor,
     require_certificate: bool,
     read_pilot: bool,
+    mutation_pilot: bool,
 ) -> io::Result<()> {
     if !(laravel::config().app.env.as_str() == "testing"
         || (require_certificate && crate::config::managed_transport::production_enabled()))
@@ -125,13 +149,19 @@ async fn serve_inner(
         tokio::select! {
          accepted=listener.accept(), if connections.len()<MAX_CONNECTIONS=>{
           let (stream,peer)=accepted?;
-          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone(),require_certificate,read_pilot));}
+          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone(),require_certificate,read_pilot,mutation_pilot));}
          },
          _=connections.next(), if !connections.is_empty()=>{},
         }
     }
 }
-async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certificate: bool, read_pilot: bool) {
+async fn handle_connection(
+    stream: TcpStream,
+    tls: TlsAcceptor,
+    require_certificate: bool,
+    read_pilot: bool,
+    mutation_pilot: bool,
+) {
     let Ok(Ok(stream)) = timeout(IO_TIMEOUT, tls.accept(stream)).await else {
         return;
     };
@@ -150,6 +180,7 @@ async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certific
     };
     let mut token = None;
     let mut negotiated_read = false;
+    let mut negotiated_mutation = false;
     let config = WebSocketConfig::default()
         .read_buffer_size(4096)
         .write_buffer_size(4096)
@@ -169,7 +200,9 @@ async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certific
                 .get("sec-websocket-protocol")
                 .and_then(|v| v.to_str().ok());
             negotiated_read = read_pilot && fingerprint.is_some() && protocol == Some("roxi.device.read.v1");
-            if protocol != Some(SUBPROTOCOL) && !negotiated_read {
+            negotiated_mutation =
+                mutation_pilot && fingerprint.is_some() && protocol == Some("roxi.device.mutation.v1");
+            if protocol != Some(SUBPROTOCOL) && !negotiated_read && !negotiated_mutation {
                 return Err(refusal(StatusCode::BAD_REQUEST));
             }
             let Some(value) = req
@@ -189,7 +222,9 @@ async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certific
             token = Some(value.to_owned());
             resp.headers_mut().insert(
                 "sec-websocket-protocol",
-                HeaderValue::from_static(if negotiated_read {
+                HeaderValue::from_static(if negotiated_mutation {
+                    "roxi.device.mutation.v1"
+                } else if negotiated_read {
                     "roxi.device.read.v1"
                 } else {
                     SUBPROTOCOL
@@ -220,13 +255,23 @@ async fn handle_connection(stream: TcpStream, tls: TlsAcceptor, require_certific
         &mut socket,
         &session,
         if negotiated_read { fingerprint.as_deref() } else { None },
+        if negotiated_mutation {
+            fingerprint.as_deref()
+        } else {
+            None
+        },
     )
     .await;
     let _ = timeout(IO_TIMEOUT, session_liveness::close(&session, reason)).await;
     let _ = timeout(IO_TIMEOUT, socket.close(None)).await;
     tracing::info!(target:"roxi::connection",device_id=%session.device_id,session_id=%session.session_id,reason,"device_session_closed");
 }
-async fn run_session(socket: &mut Socket, s: &SessionIdentity, read_peer: Option<&str>) -> &'static str {
+async fn run_session(
+    socket: &mut Socket,
+    s: &SessionIdentity,
+    read_peer: Option<&str>,
+    mutation_peer: Option<&str>,
+) -> &'static str {
     let Ok(session_id) = Uuid::parse_str(&s.session_id) else {
         return "protocol_error";
     };
@@ -271,6 +316,25 @@ async fn run_session(socket: &mut Socket, s: &SessionIdentity, read_peer: Option
           match incoming {
            Some(Ok(Message::Text(text)))=>{
             if !fence.is_online(Instant::now()){return "timeout";}
+            if let Some(peer)=mutation_peer {
+                use crate::domains::jobs::dto::managed_mutation::{Request,Reply,Outcome};
+                if let Ok(req)=serde_json::from_str::<Request>(&text) {
+                    if req.session_id!=session_id || req.generation!=generation || req.request_id.is_nil()
+                        || read_sequence.checked_add(1)!=Some(req.sequence) || fence.last_sequence()==0 {
+                        return "protocol_error";
+                    }
+                    read_sequence=req.sequence;
+                    let result=match timeout(IO_TIMEOUT,crate::domains::jobs::actions::managed_mutation::execute(s,peer,req.command)).await {
+                        Ok(Ok(outcome))=>outcome,
+                        Ok(Err(_))=>Outcome::Rejected,
+                        Err(_)=>return "transport_error",
+                    };
+                    let reply=Reply{session_id,generation,sequence:read_sequence,request_id:req.request_id,result};
+                    let Ok(reply)=serde_json::to_string(&reply) else{return "protocol_error"};
+                    if reply.len()>MAX_FRAME_BYTES || !matches!(timeout(IO_TIMEOUT,socket.send(Message::Text(reply.into()))).await,Ok(Ok(()))){return "transport_error";}
+                    continue;
+                }
+            }
             if let Some(peer)=read_peer {
                 use crate::domains::jobs::dto::managed_read::{Request,Reply,Outcome};
                 if let Ok(req)=serde_json::from_str::<Request>(&text) {

@@ -1862,12 +1862,22 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         server_chain(),
         server_key(),
     ));
-    let relay = laravel::task::spawn(gateway::serve_mtls_read_pilot(
-        wss,
-        signer.roots(),
-        server_chain(),
-        server_key(),
-    ));
+    let mutation_qa = std::env::var_os("ROXI_QA_MANAGED_MUTATION").is_some();
+    let relay = if mutation_qa {
+        laravel::task::spawn(gateway::serve_mtls_mutation_pilot(
+            wss,
+            signer.roots(),
+            server_chain(),
+            server_key(),
+        ))
+    } else {
+        laravel::task::spawn(gateway::serve_mtls_read_pilot(
+            wss,
+            signer.roots(),
+            server_chain(),
+            server_key(),
+        ))
+    };
     let store = Store::open(&dir.0.join("state")).unwrap();
     let a = User::factory().create().await?;
     let b = User::factory().create().await?;
@@ -2196,6 +2206,33 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         &bind_b,
     ))
     .await?;
+    #[cfg(feature = "mcp-for-laravel-rust")]
+    let store = if mutation_qa {
+        let access_a = client_a.refresh_managed(&store, aid).await.unwrap();
+        let access_b = client_b.refresh_managed(&store, bid).await.unwrap();
+        Box::pin(authenticated_mutation_fixture(
+            &app,
+            store,
+            &dir.0.join("state"),
+            aid,
+            bid,
+            &access_a,
+            &access_b,
+            tls_a.clone(),
+            tls_b.clone(),
+            &a,
+            &org,
+            &pa,
+            &work_a,
+            &bind_a,
+            da,
+            &root_a,
+            &root_b,
+        ))
+        .await?
+    } else {
+        store
+    };
     // The daemon refreshed the credentials; use a fresh pair for existing heartbeat/renewal tests.
     let access_a = client_a.refresh_managed(&store, aid).await.unwrap();
     let access_b = client_b.refresh_managed(&store, bid).await.unwrap();
@@ -2978,4 +3015,246 @@ async fn authenticated_mcp_runner_fixture(
         "Authenticated MCP pilot: actual HTTP router, credential lookup, project read/search, managed mTLS Runner receipt, quota, cancellation, revocation and expiry passed"
     );
     Ok(())
+}
+
+#[cfg(feature = "mcp-for-laravel-rust")]
+async fn authenticated_mutation_fixture(
+    app: &Application,
+    store: roxi_agent::profiles::Store,
+    state: &std::path::Path,
+    aid: Uuid,
+    bid: Uuid,
+    access_a: &roxi_agent::connections::credentials::Access,
+    access_b: &roxi_agent::connections::credentials::Access,
+    tls_a: Arc<rustls::ClientConfig>,
+    tls_b: Arc<rustls::ClientConfig>,
+    a: &User,
+    org: &str,
+    project: &str,
+    workspace: &str,
+    binding: &str,
+    device: &str,
+    root: &std::path::Path,
+    other_root: &std::path::Path,
+) -> laravel::Result<roxi_agent::profiles::Store> {
+    use app::domains::{
+        identity::actions::mcp_pilot,
+        jobs::actions::{cancel_intent, get_project_job},
+        projects::{
+            actions::{manage_grant, manage_machine},
+            dto::context::MachineContextInput,
+        },
+        quota::actions::request_quota,
+    };
+    use laravel::testing::MakesHttpRequests;
+    use roxi_agent::{
+        connections::managed_mutation::ManagedMutationSession, filesystem::Workspace,
+        jobs::mutation::LocalMutationOwner, journal::TerminalState, process::mutation_worker::MutationControl,
+    };
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let binary =
+        std::path::PathBuf::from(std::env::var_os("ROXI_NATIVE_QA_BINARY").expect("explicit native QA binary"));
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    manage_grant::set(a.id, org, project, binding, &a.id.to_string(), "write").await?;
+    let token = mcp_pilot::issue_mutation(a.id, org, 600).await?;
+    app::mcp::tools::mutation_pilot::register();
+    let owner = LocalMutationOwner::new(store, &binary).unwrap();
+    let connect = async || {
+        ManagedMutationSession::connect(owner.store(), aid, access_a, tls_a.clone())
+            .await
+            .unwrap()
+    };
+    let mut session = connect().await;
+    let endpoint = "/api/mcp/filesystem-mutations";
+    let call = async |name: &str, args: Value| -> Value {
+        let r = app
+            .post(endpoint)
+            .header("authorization", format!("Bearer {token}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))
+            .await;
+        r.assert_ok();
+        let body = r.json();
+        assert!(
+            body.get("error").is_none() && body["result"]["isError"] != true,
+            "MCP mutation request rejected"
+        );
+        body["result"]["structuredContent"].clone()
+    };
+    let args = json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,
+        "request_id":Uuid::new_v4().to_string(),"path":"created.txt","content":"سلام Roxi"});
+    let before = request_quota::own_usage(a.id, org).await?.used;
+    let created = call("write_file", args.clone()).await;
+    let job = Uuid::parse_str(created["intent"]["id"].as_str().unwrap()).unwrap();
+    let jid = job.to_string();
+    assert_eq!(created["intent"]["state"], "pending_approval");
+    assert_eq!(call("write_file", args.clone()).await["intent"]["id"], jid);
+    assert!(!root.join("created.txt").exists());
+    let mut foreign = ManagedMutationSession::connect(owner.store(), bid, access_b, tls_b.clone())
+        .await
+        .unwrap();
+    assert!(foreign.offer(job).await.is_err());
+    drop(foreign);
+    let offer = session.offer(job).await.unwrap();
+    assert!(
+        owner
+            .execute_managed(session, offer.clone(), other_root, Arc::new(MutationControl::default()))
+            .await
+            .is_err()
+    );
+    session = connect().await;
+    let offer = session.offer(job).await.unwrap();
+    assert!(
+        owner
+            .execute_managed_with_approval(session, offer, root, Arc::new(MutationControl::default()), |_| Err(
+                roxi_agent::Error::Authentication
+            ))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &jid).await?.state,
+        "pending_approval"
+    );
+    assert!(!root.join("created.txt").exists());
+    session = connect().await;
+    let offer = session.offer(job).await.unwrap();
+    let result = owner
+        .execute_managed(session, offer, root, Arc::new(MutationControl::default()))
+        .await
+        .unwrap();
+    assert_eq!(result.state, TerminalState::Succeeded, "{result:?}");
+    assert_eq!(fs::read_to_string(root.join("created.txt")).unwrap(), "سلام Roxi");
+    let events = db::query!(
+        "SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({jid} AS uuid)"
+    )
+    .scalar::<String>()
+    .await?
+    .unwrap();
+    assert_eq!(events, "created,claimed,mutation_commit_authorized,succeeded");
+
+    let status_args = json!({"organization_id":org,"project_id":project,"job_id":jid});
+    let result = call("get_job_result", status_args.clone()).await;
+    assert_eq!(result["status"]["state"], "succeeded");
+    assert!(!result.to_string().contains("سلام Roxi"));
+    let meta: Value = serde_json::from_str(result["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(meta["path"], "created.txt");
+    assert_eq!(meta["bytes"], "سلام Roxi".len());
+    assert_eq!(request_quota::own_usage(a.id, org).await?.used, before + 1);
+    // Duplicate receipt on a new authenticated session does not execute.
+    owner.reconcile_managed(connect().await, job).await.unwrap();
+    assert_eq!(fs::read_to_string(root.join("created.txt")).unwrap(), "سلام Roxi");
+    let revision = Workspace::open(root).unwrap().read("created.txt").unwrap().revision;
+    assert_eq!(meta["revision"], revision);
+    let mut session = connect().await;
+    let edit = call(
+        "edit_file",
+        json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,
+        "request_id":Uuid::new_v4().to_string(),"path":"created.txt","expected_revision":revision,
+        "old_text":"Roxi","new_text":"Commander"}),
+    )
+    .await;
+    let edit_job = Uuid::parse_str(edit["intent"]["id"].as_str().unwrap()).unwrap();
+    let offer = session.offer(edit_job).await.unwrap();
+    assert_eq!(
+        owner
+            .execute_managed(session, offer, root, Arc::new(MutationControl::default()))
+            .await
+            .unwrap()
+            .state,
+        TerminalState::Succeeded
+    );
+    assert_eq!(fs::read_to_string(root.join("created.txt")).unwrap(), "سلام Commander");
+    let mut session = connect().await;
+    let mut next = args.clone();
+    next["request_id"] = json!(Uuid::new_v4().to_string());
+    next["path"] = json!("cancel.txt");
+    let cancelled = call("write_file", next.clone()).await;
+    let cancel_id = Uuid::parse_str(cancelled["intent"]["id"].as_str().unwrap()).unwrap();
+    let offer = session.offer(cancel_id).await.unwrap();
+    let control = Arc::new(MutationControl::default());
+    control.cancel().unwrap();
+    assert_eq!(
+        owner
+            .execute_managed(session, offer, root, control)
+            .await
+            .unwrap()
+            .state,
+        TerminalState::Cancelled
+    );
+    assert!(!root.join("cancel.txt").exists());
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &cancel_id.to_string())
+            .await?
+            .state,
+        "cancelled"
+    );
+    // A real claim, then server cancellation must win before authorization.
+    let mut session = connect().await;
+    next["request_id"] = json!(Uuid::new_v4().to_string());
+    let pending = call("write_file", next.clone()).await;
+    let id = Uuid::parse_str(pending["intent"]["id"].as_str().unwrap()).unwrap();
+    let offer = session.offer(id).await.unwrap();
+    let (lease, _) = session.claim(owner.store(), &offer).await.unwrap();
+    cancel_intent::execute(a.id, org, project, &id.to_string()).await?;
+    assert!(session.authorize(id, lease.dispatch_id).await.is_err());
+    session.cancel_ack(id, lease.dispatch_id).await.unwrap();
+    assert!(!root.join("cancel.txt").exists());
+    drop(session);
+    // A changed target environment and grant must be revalidated after claim.
+    let mut session = connect().await;
+    next["request_id"] = json!(Uuid::new_v4().to_string());
+    let pending = call("write_file", next.clone()).await;
+    let id = Uuid::parse_str(pending["intent"]["id"].as_str().unwrap()).unwrap();
+    let offer = session.offer(id).await.unwrap();
+    let (lease, _) = session.claim(owner.store(), &offer).await.unwrap();
+    let set_environment = async |environment: &str| {
+        manage_machine::set(
+            a.id,
+            org,
+            project,
+            MachineContextInput {
+                device_id: device.into(),
+                alias: "app".into(),
+                machine_role: "application".into(),
+                environment: environment.into(),
+                description: None,
+            },
+        )
+        .await
+    };
+    set_environment("production").await?;
+    assert!(session.authorize(id, lease.dispatch_id).await.is_err());
+    set_environment("testing").await?;
+    manage_grant::set(a.id, org, project, binding, &a.id.to_string(), "read").await?;
+    assert!(session.authorize(id, lease.dispatch_id).await.is_err());
+    manage_grant::set(a.id, org, project, binding, &a.id.to_string(), "write").await?;
+    // One-use commit authorization and cancel fence. This direct protocol
+    // scenario intentionally performs no write and reports unknown.
+    session.authorize(id, lease.dispatch_id).await.unwrap();
+    assert!(session.authorize(id, lease.dispatch_id).await.is_err());
+    assert!(
+        cancel_intent::execute(a.id, org, project, &id.to_string())
+            .await
+            .is_err()
+    );
+    assert!(session.cancel_ack(id, lease.dispatch_id).await.is_err());
+    // cancel_ack rejection fences the client; reconnect only to report unknown.
+    drop(session);
+    let mut session = connect().await;
+    session.unknown(id, lease.dispatch_id).await.unwrap();
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &id.to_string())
+            .await?
+            .state,
+        "unknown"
+    );
+    assert!(!root.join("cancel.txt").exists());
+    assert_eq!(request_quota::own_usage(a.id, org).await?.used, before + 5);
+    drop(session);
+    drop(owner);
+    println!(
+        "Managed mutation QA: actual MCP write/edit, signed consent, mTLS commit, native worker, receipt replay, pre-commit cancel and authority revalidation passed"
+    );
+    Ok(roxi_agent::profiles::Store::open(state).unwrap())
 }

@@ -1,4 +1,4 @@
-//! Explicit testing-only admission adapter. No OAuth or Runner write dispatch.
+//! Explicit testing-only mutation admission adapter.
 use super::read_pilot::{self, scope, scoped};
 use crate::domains::{
     jobs::{actions::create_project_intent, dto::intent::Operation},
@@ -43,6 +43,7 @@ fn base(name: &str, description: &str) -> ::mcp::Tool {
         )
         .text("path", "Relative file path in the granted workspace")
         .requires("files.write")
+        .meta(crate::mcp::oauth_http::tool_metadata("files.write"))
         .destructive()
         .idempotent()
         .closed_world()
@@ -52,7 +53,14 @@ pub fn register() {
         return;
     }
     read_pilot::register();
-    ::mcp::register(base("write_file","Submit a pending UTF-8 create or revision-guarded replacement. This pilot does not dispatch or change remote files. Local consent and isolated mutation worker are required for future execution.")
+    register_tools();
+    ::mcp::endpoint(::mcp::Endpoint::new("filesystem-mutations")
+        .only(["write_file","edit_file","get_job_status","get_job_result","cancel_job"])
+        .requires("files.write")
+        .instructions("Isolated mutation intent pilot. Production execution disabled. Requires dedicated test credential, explicit workspace write grant and independent local consent."));
+}
+pub(super) fn register_tools() {
+    ::mcp::register(base("write_file","Submit a pending UTF-8 create or revision-guarded replacement. Requires explicit local consent and the opt-in isolated managed mutation lane for execution.")
         .optional_text("expected_revision","Omit for create-only; lowercase SHA-256 from read_file for replace-only")
         .text("content","New UTF-8 contents; full operation payload at most 16 KiB")
         .handle_with(|i:WriteInput|async move{
@@ -62,7 +70,7 @@ pub fn register() {
                     Operation::WriteFile{path:i.path,expected_revision:i.expected_revision,content:i.content}).await
             }).await
         }));
-    ::mcp::register(base("edit_file","Submit a pending revision-guarded exact literal edit. Repeated or missing matches are conflicts in the local mutation implementation; remote execution is disabled.")
+    ::mcp::register(base("edit_file","Submit a pending revision-guarded exact literal edit. Repeated or missing matches are conflicts. Execution requires explicit local consent and the isolated managed lane.")
         .text("expected_revision","Expected lowercase SHA-256 of existing file")
         .text("old_text","Exactly one literal occurrence")
         .text("new_text","Replacement UTF-8 text")
@@ -73,8 +81,4 @@ pub fn register() {
                     Operation::EditFile{path:i.path,expected_revision:i.expected_revision,old_text:i.old_text,new_text:i.new_text}).await
             }).await
         }));
-    ::mcp::endpoint(::mcp::Endpoint::new("filesystem-mutations")
-        .only(["write_file","edit_file","get_job_status","cancel_job"])
-        .requires("files.write")
-        .instructions("Isolated pending mutation admission only. No remote file change or execution. Requires dedicated test credential and explicit workspace write grant."));
 }

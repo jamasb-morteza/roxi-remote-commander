@@ -7,11 +7,12 @@ use crate::{
 use laravel::{db, prelude::*};
 use laravel_rust_api_tokens::{Ability, ApiToken, HasApiTokens};
 
-pub const SCOPES: [Ability; 4] = [
+pub const SCOPES: [Ability; 5] = [
     Ability::new("projects.read", "Discover authorized projects").preselected(),
     Ability::new("jobs.read", "Read authorized job status and results").preselected(),
     Ability::new("jobs.submit", "Request read and search jobs"),
     Ability::new("jobs.cancel", "Cancel your jobs"),
+    Ability::new("files.write", "Request revision-guarded file creation and editing"),
 ];
 #[derive(db::FromRow, serde::Serialize)]
 pub struct AccountBinding {
@@ -20,23 +21,31 @@ pub struct AccountBinding {
     pub organization_name: String,
     pub actor_id: i64,
     pub can_submit: bool,
+    pub can_mutate: bool,
 }
 pub async fn binding(actor: u64) -> laravel::Result<Option<AccountBinding>> {
     if !crate::mcp::local_oauth::enabled() {
         return Ok(None);
     }
-    Ok(db::query!("SELECT b.id::text AS id,b.organization_id::text AS organization_id,o.name AS organization_name,b.actor_id,b.can_submit
+    Ok(db::query!("SELECT b.id::text AS id,b.organization_id::text AS organization_id,o.name AS organization_name,b.actor_id,b.can_submit,b.can_mutate
         FROM mcp_local_account_bindings b JOIN organization_memberships m ON m.organization_id=b.organization_id AND m.user_id=b.actor_id
         JOIN organizations o ON o.id=b.organization_id JOIN users u ON u.id=b.actor_id
         WHERE b.actor_id={actor} AND b.revoked_at IS NULL AND u.email_verified_at IS NOT NULL").select_one_as().await?)
 }
 /// Trusted pilot provisioning, not a publicly accessible operation.
 pub async fn admit(actor: u64, org: &str, can_submit: bool) -> laravel::Result<String> {
+    admit_scoped(actor, org, can_submit, false).await
+}
+/// Explicit first-party write pilot admission; no implicit upgrade of old bindings.
+pub async fn admit_mutation(actor: u64, org: &str) -> laravel::Result<String> {
+    admit_scoped(actor, org, true, true).await
+}
+async fn admit_scoped(actor: u64, org: &str, can_submit: bool, can_mutate: bool) -> laravel::Result<String> {
     laravel::abort_unless(crate::mcp::local_oauth::enabled(), 404)?;
     validate_id(org)?;
     db::query!(
-        "INSERT INTO mcp_local_account_bindings(actor_id,organization_id,can_submit)
-        SELECT m.user_id,m.organization_id,{can_submit} FROM organization_memberships m JOIN users u ON u.id=m.user_id
+        "INSERT INTO mcp_local_account_bindings(actor_id,organization_id,can_submit,can_mutate)
+        SELECT m.user_id,m.organization_id,{can_submit},{can_mutate} FROM organization_memberships m JOIN users u ON u.id=m.user_id
         WHERE m.user_id={actor} AND m.organization_id=CAST({org} AS uuid) AND u.email_verified_at IS NOT NULL
         ON CONFLICT(actor_id) DO NOTHING RETURNING id::text"
     )
@@ -123,7 +132,8 @@ pub async fn current(token_id: i64, ability: &str, resource: &str) -> laravel::R
         AND b.revoked_at IS NULL AND u.email_verified_at IS NOT NULL
         AND t.abilities @> jsonb_build_array(CAST({ability} AS text))
         AND t.abilities @> jsonb_build_array('projects.read'::text)
-        AND (b.can_submit OR {ability} NOT IN ('jobs.submit','jobs.cancel'))
+        AND (b.can_submit OR {ability} NOT IN ('jobs.submit','jobs.cancel','files.write'))
+        AND (b.can_mutate OR {ability}<>'files.write')
         FOR SHARE OF g,t,c,b,m,u"
     )
     .select_one_as()
@@ -136,11 +146,13 @@ pub async fn authenticate(token: &str, resource: &str) -> Option<(i64, Vec<&'sta
     }
     let token = ApiToken::find_token(token).await.ok()??;
     let p = current(token.id, "projects.read", resource).await.ok()?;
+    let may_mutate = current(token.id, "files.write", resource).await.is_ok();
     let scopes = SCOPES
         .into_iter()
         .filter(|a| {
             token.abilities.0.iter().any(|s| s == a.name())
-                && (p.can_submit || !matches!(a.name(), "jobs.submit" | "jobs.cancel"))
+                && (p.can_submit || !matches!(a.name(), "jobs.submit" | "jobs.cancel" | "files.write"))
+                && (a.name() != "files.write" || may_mutate)
         })
         .map(|a| a.name())
         .collect();
@@ -164,6 +176,8 @@ impl HasApiTokens for User {
         let Some(b) = binding(self.id).await? else {
             return Ok(false);
         };
-        Ok(SCOPES.contains(ability) && (b.can_submit || !matches!(ability.name(), "jobs.submit" | "jobs.cancel")))
+        Ok(SCOPES.contains(ability)
+            && (b.can_submit || !matches!(ability.name(), "jobs.submit" | "jobs.cancel" | "files.write"))
+            && (ability.name() != "files.write" || b.can_mutate))
     }
 }

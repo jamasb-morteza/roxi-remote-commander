@@ -45,6 +45,16 @@ pub(crate) fn configured_resource() -> Option<String> {
     }
     Some(resource.clone())
 }
+fn supported_abilities() -> Vec<&'static str> {
+    #[cfg(feature = "local-mcp-oauth")]
+    if crate::mcp::local_oauth::enabled() {
+        return crate::domains::identity::actions::local_mcp::SCOPES
+            .iter()
+            .map(|a| a.name())
+            .collect();
+    }
+    ABILITIES.to_vec()
+}
 pub(crate) fn scopes(ability: &str) -> Vec<&str> {
     if ability == "projects.read" {
         vec!["projects.read"]
@@ -60,7 +70,7 @@ pub(crate) fn invalid_token_reply(ability: &str) -> Option<::mcp::Reply> {
     let origin = resource.strip_suffix(PATH)?;
     // All dynamic data is operator configuration validated as an exact URL.
     // Scope values originate only from the fixed registered tool abilities.
-    if !ABILITIES.contains(&ability) || origin.contains(['"', '\\']) {
+    if !supported_abilities().contains(&ability) || origin.contains(['"', '\\']) {
         return None;
     }
     let scope = scopes(ability).join(" ");
@@ -106,7 +116,7 @@ pub async fn project_oauth_resource(request: Request, next: Next) -> Response {
         let oauth = config.section::<McpOAuth>();
         return Response::new(laravel::http::Json(json!({
             "resource":resource,"authorization_servers":[oauth.issuer],"bearer_methods_supported":["header"],
-            "scopes_supported":ABILITIES
+            "scopes_supported":supported_abilities()
         })))
         .with_header("cache-control", "no-store");
     }

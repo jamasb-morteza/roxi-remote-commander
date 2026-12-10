@@ -399,6 +399,11 @@ impl NativeMutationBackend {
         }
         match result {
             Err(_) if released_gate => Err(Error::MutationOutcomeUnknown),
+            // Once commit authorization was reserved, even a late pre-GO
+            // deadline must not claim a cancellation accepted by the Hub.
+            Err(_) if control.0.load(Ordering::Acquire) == 2 && Instant::now() >= deadline => {
+                Err(Error::MutationOutcomeUnknown)
+            }
             Err(_) if control.cancelled() || Instant::now() >= deadline => Ok(cancelled()),
             other => other,
         }

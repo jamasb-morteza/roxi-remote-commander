@@ -88,3 +88,215 @@ impl LocalMutationOwner {
         journal.receipt(job).await
     }
 }
+
+/// Dedicated wire offer; a read offer cannot be decoded into this type.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedOffer {
+    pub id: Uuid,
+    pub organization_id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub binding_id: Uuid,
+    pub device_id: Uuid,
+    pub actor_id: u64,
+    pub requested_root: String,
+    pub operation_digest: String,
+    pub operation: Mutation,
+    pub state: String,
+    pub dispatch_id: Option<Uuid>,
+}
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes))
+}
+impl ManagedOffer {
+    pub fn validate(&self, binding: &crate::profiles::ServerBinding) -> Result<()> {
+        if [
+            self.id,
+            self.organization_id,
+            self.project_id,
+            self.workspace_id,
+            self.binding_id,
+            self.device_id,
+        ]
+        .iter()
+        .any(Uuid::is_nil)
+            || self.device_id != binding.device_id
+            || self.actor_id == 0
+            || self.actor_id > i64::MAX as u64
+            || self.requested_root.len() > 4096
+            || !Path::new(&self.requested_root).is_absolute()
+            || self.requested_root.chars().any(char::is_control)
+        {
+            return Err(Error::Authentication);
+        }
+        let body = serde_json::to_vec(&self.operation).map_err(|_| Error::Invalid)?;
+        if body.len() > 16384 || digest(&body) != self.operation_digest {
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+    pub fn proof_message(&self) -> String {
+        format!(
+            "roxi-mutation-intent-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            self.id,
+            self.organization_id,
+            self.project_id,
+            self.workspace_id,
+            self.binding_id,
+            self.device_id,
+            self.actor_id,
+            self.operation_digest,
+            digest(self.requested_root.as_bytes())
+        )
+    }
+    pub fn identity(&self) -> JobIdentity {
+        JobIdentity {
+            id: self.id,
+            project_id: self.project_id,
+            workspace_id: self.workspace_id,
+            actor_id: self.actor_id,
+        }
+    }
+    fn lease_digest(&self, dispatch: Uuid) -> String {
+        digest(format!("roxi-managed-mutation-v1\n{}\n{dispatch}", self.proof_message()).as_bytes())
+    }
+}
+impl LocalMutationOwner {
+    /// Explicit operator-owned pilot. The whole Store is exclusive against
+    /// the read daemon. A single managed mutation runs per owner at a time.
+    /// No remote-selected root and no automatic execution on receiving offers.
+    pub async fn execute_managed(
+        &self,
+        session: crate::connections::managed_mutation::ManagedMutationSession,
+        offer: ManagedOffer,
+        root: &Path,
+        control: Arc<MutationControl>,
+    ) -> Result<Receipt> {
+        self.execute_managed_with_approval(session, offer, root, control, |_| Ok(()))
+            .await
+    }
+    /// Approval callback runs after the exact local workspace is pinned, and
+    /// before the signed claim or any mutation side effect.
+    pub async fn execute_managed_with_approval(
+        &self,
+        mut session: crate::connections::managed_mutation::ManagedMutationSession,
+        offer: ManagedOffer,
+        root: &Path,
+        control: Arc<MutationControl>,
+        approve: impl FnOnce(&ManagedOffer) -> Result<()>,
+    ) -> Result<Receipt> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_many_owned(2)
+            .map_err(|_| Error::Capacity)?;
+        let profile = session.profile();
+        let binding = self.store.binding(profile)?.ok_or(Error::Authentication)?;
+        offer.validate(&binding)?;
+        if offer.organization_id != session.principal().organization_id
+            || offer.state != "pending_approval"
+            || offer.dispatch_id.is_some()
+            || root.to_str() != Some(offer.requested_root.as_str())
+        {
+            return Err(Error::Authentication);
+        }
+        let prepared = self.backend.prepare(root, offer.operation.clone(), &self.store)?;
+        approve(&offer)?;
+        let identity = offer.identity();
+        let journal = Journal::open_mutation(&self.store.profile_dir(profile), profile).await?;
+        journal.recover_after_process_restart().await?;
+        let (lease, started) = session.claim(&self.store, &offer).await?;
+        let dispatch = lease.dispatch_id;
+        let digest = offer.lease_digest(dispatch);
+        journal.accept_new(identity, &digest).await?;
+        journal.mark_running(identity).await?;
+        let store = self.store.clone();
+        let backend = self.backend.clone();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let outcome = backend.run(prepared, &store, &control, started + Duration::from_secs(10), |_| {
+                runtime.block_on(async {
+                    journal.authorize_mutation(identity, &digest).await?;
+                    // Live Hub revalidation of session, lease, grant, target,
+                    // cancellation and the single-use commit authorization.
+                    session.authorize(identity.id, dispatch).await
+                })
+            });
+            runtime.block_on(async {
+                let receipt = match outcome {
+                    Ok(r) => r,
+                    Err(Error::MutationOutcomeUnknown) => {
+                        let _ = journal.mark_unknown(identity).await;
+                        let _ = session.unknown(identity.id, dispatch).await;
+                        return Err(Error::MutationOutcomeUnknown);
+                    }
+                    Err(_) => rejected("Native mutation refused before execution"),
+                };
+                if journal.complete(identity, &receipt).await.is_err() {
+                    let _ = journal.mark_unknown(identity).await;
+                    let _ = session.unknown(identity.id, dispatch).await;
+                    return Err(Error::MutationOutcomeUnknown);
+                }
+                let result = deliver(&mut session, identity.id, dispatch, &receipt).await;
+                if result.is_err() {
+                    return Err(Error::MutationOutcomeUnknown);
+                }
+                journal.mark_reconciled(identity.id).await?;
+                Ok(receipt)
+            })
+        })
+        .await
+        .map_err(|_| Error::MutationOutcomeUnknown)?
+    }
+
+    /// Replay only a durable matching receipt on a new authenticated session.
+    /// Never calls the execution backend. Unknown jobs stay unknown.
+    pub async fn reconcile_managed(
+        &self,
+        mut session: crate::connections::managed_mutation::ManagedMutationSession,
+        job: Uuid,
+    ) -> Result<()> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_many_owned(2)
+            .map_err(|_| Error::Capacity)?;
+        let profile = session.profile();
+        let journal = Journal::open_mutation(&self.store.profile_dir(profile), profile).await?;
+        journal.recover_after_process_restart().await?;
+        let offer = session.offer(job).await?;
+        let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
+        let identity = offer.identity();
+        let receipt = journal
+            .receipt_bound(identity, &offer.lease_digest(dispatch))
+            .await?
+            .ok_or(Error::Conflict)?;
+        deliver(&mut session, job, dispatch, &receipt).await?;
+        journal.mark_reconciled(job).await?;
+        drop(slot);
+        Ok(())
+    }
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+}
+async fn deliver(
+    session: &mut crate::connections::managed_mutation::ManagedMutationSession,
+    job: Uuid,
+    dispatch: Uuid,
+    receipt: &Receipt,
+) -> Result<()> {
+    use crate::journal::TerminalState;
+    if receipt.state == TerminalState::Cancelled {
+        session.cancel_ack(job, dispatch).await?;
+    } else {
+        let mut wire = crate::jobs::read::wire(receipt)?;
+        if receipt.state == TerminalState::Failed {
+            wire.stderr = "Mutation failed".into();
+        }
+        session.complete(job, dispatch, &wire).await?;
+    }
+    Ok(())
+}

@@ -415,21 +415,6 @@ async fn reviewed_client_provisioning_and_revocation(app: Application) -> larave
     Ok(())
 }
 
-#[laravel::test]
-async fn ordinary_application_has_no_local_oauth_endpoints_or_schema(app: Application) -> laravel::Result<()> {
-    app.get("/.well-known/oauth-authorization-server")
-        .await
-        .assert_status(404);
-    app.get("/oauth/authorize").await.assert_status(404);
-    app.post("/oauth/token").await.assert_status(404);
-    let present = laravel::db::query!("SELECT to_regclass('public.mcp_local_account_bindings') IS NOT NULL")
-        .scalar::<bool>()
-        .await?
-        .unwrap();
-    assert!(!present);
-    Ok(())
-}
-
 struct WireMaterial(std::path::PathBuf);
 impl Drop for WireMaterial {
     fn drop(&mut self) {
@@ -458,4 +443,180 @@ impl WireMaterial {
         }
         material
     }
+}
+
+#[laravel::test(app=pilot)]
+async fn local_oauth_mutation_requires_explicit_account_scope_and_workspace_grant(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::domains::{projects::actions::manage_grant, quota::actions::request_quota};
+    let origin = laravel::config().app.url.clone();
+    let resource = format!("{origin}/api/mcp/projects");
+    let user = User::factory().create().await?;
+    let normal = User::factory().create().await?;
+    let org = create_organization::execute(
+        user.id,
+        CreateOrganization {
+            name: "OAuth mutation QA".into(),
+        },
+    )
+    .await?;
+    let normal_org = create_organization::execute(
+        normal.id,
+        CreateOrganization {
+            name: "Ordinary OAuth QA".into(),
+        },
+    )
+    .await?;
+    let project = create_project::execute(user.id, &org, "Write source").await?;
+    let workspace = fixture_project::workspace(&user, &org, &project).await?;
+    let binding = laravel::db::query!(
+        "SELECT id::text FROM workspace_device_bindings WHERE workspace_id=CAST({workspace} AS uuid)"
+    )
+    .scalar::<String>()
+    .await?
+    .unwrap();
+    local_mcp::admit_mutation(user.id, &org).await?;
+    local_mcp::admit(normal.id, &normal_org, true).await?;
+    assert!(local_mcp::admit_mutation(normal.id, &normal_org).await.is_err());
+    let client = local_mcp::register_public_client("Mutation consent fixture", &[REDIRECT.into()]).await?;
+    app::mcp::tools::read_pilot::register_oauth();
+    let metadata = app.get("/.well-known/oauth-protected-resource/api/mcp/projects").await;
+    metadata.assert_ok();
+    assert!(
+        metadata.json()["scopes_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "files.write")
+    );
+    let verifier = "w".repeat(64);
+    let url = authorize_url(&origin, &resource, &client, &verifier).replace("jobs.cancel", "jobs.cancel+files.write");
+    let issue = async |actor: &User, scopes: &[&str]| -> String {
+        let consent = app
+            .get(&url)
+            .acting_as(actor)
+            .header("accept", "application/json")
+            .await;
+        consent.assert_ok();
+        let page = consent.json();
+        let approval = app
+            .post("/oauth/authorize")
+            .acting_as(actor)
+            .with_cookies_from(&consent)
+            .json(json!({"authorization":page["authorization"],"scopes":scopes}))
+            .await;
+        approval.assert_ok();
+        let callback = reqwest::Url::parse(approval.json()["redirect_to"].as_str().unwrap()).unwrap();
+        let code = callback
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let token = app
+            .post("/oauth/token")
+            .form([
+                ("client_id", client.as_str()),
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", REDIRECT),
+                ("resource", resource.as_str()),
+                ("code", code.as_str()),
+                ("code_verifier", verifier.as_str()),
+            ])
+            .await;
+        token.assert_ok();
+        token.json()["access_token"].as_str().unwrap().to_owned()
+    };
+    let ordinary = issue(
+        &normal,
+        &[
+            "projects.read",
+            "jobs.read",
+            "jobs.submit",
+            "jobs.cancel",
+            "files.write",
+        ],
+    )
+    .await;
+    let without_scope = issue(&user, &["projects.read", "jobs.read", "jobs.submit", "jobs.cancel"]).await;
+    let with_scope = issue(
+        &user,
+        &[
+            "projects.read",
+            "jobs.read",
+            "jobs.submit",
+            "jobs.cancel",
+            "files.write",
+        ],
+    )
+    .await;
+    let tools = async |token: &str| {
+        let r = app
+            .post("/api/mcp/projects")
+            .header("authorization", format!("Bearer {token}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+            .await;
+        r.assert_ok();
+        r.json()["result"]["tools"].clone()
+    };
+    for token in [&ordinary, &without_scope] {
+        assert!(
+            !tools(token)
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "write_file")
+        );
+    }
+    let available = tools(&with_scope).await;
+    assert_eq!(available.as_array().unwrap().len(), 10);
+    assert!(available.as_array().unwrap().iter().any(|t| {
+        t["name"] == "edit_file"
+            && t["securitySchemes"][0]["scopes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s == "files.write")
+    }));
+    let args = json!({"organization_id":org,"project":project,"machine":"dev","workspace":workspace,"request_id":uuid::Uuid::new_v4().to_string(),"path":"source.txt","content":"isolated OAuth mutation"});
+    let call = async |token: &str| {
+        let response = app
+            .post("/api/mcp/projects")
+            .header("authorization", format!("Bearer {token}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":args}}))
+            .await;
+        response.assert_ok();
+        response.json()
+    };
+    let denied = |body: serde_json::Value| assert!(body.get("error").is_some() || body["result"]["isError"] == true);
+    let before = request_quota::own_usage(user.id, &org).await?.used;
+    denied(call(&with_scope).await);
+    manage_grant::set(user.id, &org, &project, &binding, &user.id.to_string(), "write").await?;
+    denied(call(&without_scope).await);
+    denied(call(&ordinary).await);
+    let accepted = call(&with_scope).await;
+    assert_eq!(
+        accepted["result"]["structuredContent"]["intent"]["state"],
+        "pending_approval"
+    );
+    assert!(!accepted.to_string().contains("isolated OAuth mutation"));
+    assert_eq!(
+        call(&with_scope).await["result"]["structuredContent"]["intent"]["id"],
+        accepted["result"]["structuredContent"]["intent"]["id"]
+    );
+    assert_eq!(request_quota::own_usage(user.id, &org).await?.used, before + 1);
+    app.post("/api/mcp/filesystem-mutations")
+        .header("authorization", format!("Bearer {with_scope}"))
+        .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .await
+        .assert_status(404);
+    local_mcp::revoke_binding(user.id, &org).await?;
+    app.post("/api/mcp/projects")
+        .header("authorization", format!("Bearer {with_scope}"))
+        .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .await
+        .assert_status(401);
+    Ok(())
 }
