@@ -4,7 +4,7 @@ use crate::{
     Error, Result,
     filesystem::Mutation,
     journal::{JobIdentity, Journal, Receipt},
-    process::mutation_worker::{MutationControl, NativeMutationBackend, rejected},
+    process::mutation_worker::{MutationControl, NativeMutationBackend, StageProgress, rejected},
     profiles::Store,
 };
 use std::{
@@ -39,12 +39,17 @@ impl LocalMutationOwner {
         operation: Mutation,
         control: Arc<MutationControl>,
     ) -> Result<Receipt> {
-        let slot = self.slots.clone().try_acquire_owned().map_err(|_| Error::Capacity)?;
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_many_owned(2)
+            .map_err(|_| Error::Capacity)?;
         self.store.load(profile)?;
         let prepared = self.backend.prepare(root, operation, &self.store)?;
         let digest = prepared.digest(profile, job)?;
         let journal = Journal::open_mutation(&self.store.profile_dir(profile), profile).await?;
         journal.recover_after_process_restart().await?;
+        journal.recover_staging().await?;
         journal.accept_new(job, &digest).await?;
         journal.mark_running(job).await?;
         let store = self.store.clone();
@@ -52,12 +57,22 @@ impl LocalMutationOwner {
         let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let outcome = backend.run(
+            let outcome = backend.run_checked(
                 prepared,
                 &store,
                 &control,
                 Instant::now() + Duration::from_secs(10),
+                || Ok(()),
                 |_| runtime.block_on(journal.authorize_mutation(job, &digest)),
+                |record, phase| {
+                    runtime.block_on(async {
+                        match phase {
+                            StageProgress::Reserved => journal.record_stage(job, record).await,
+                            StageProgress::Linked => Ok(()),
+                            StageProgress::Cleared => journal.clear_stage(job, record).await,
+                        }
+                    })
+                },
             );
             runtime.block_on(async {
                 let receipt = match outcome {
@@ -82,9 +97,15 @@ impl LocalMutationOwner {
     /// Operator inspection only; unknown/accepted/running jobs have no
     /// terminal receipt. Recover under the exclusive Store lock on startup.
     pub async fn receipt(&self, profile: Uuid, job: JobIdentity) -> Result<Option<Receipt>> {
+        let _slot = self
+            .slots
+            .clone()
+            .try_acquire_many_owned(2)
+            .map_err(|_| Error::Capacity)?;
         self.store.load(profile)?;
         let journal = Journal::open_mutation(&self.store.profile_dir(profile), profile).await?;
         journal.recover_after_process_restart().await?;
+        journal.recover_staging().await?;
         journal.receipt(job).await
     }
 }
@@ -204,6 +225,7 @@ impl LocalMutationOwner {
         approve(&offer)?;
         let journal = Journal::open_mutation(&self.store.profile_dir(profile), profile).await?;
         journal.recover_after_process_restart().await?;
+        journal.recover_staging().await?;
         Box::pin(execute_prepared(
             self.store.clone(),
             self.backend.clone(),
@@ -233,6 +255,7 @@ impl LocalMutationOwner {
         let profile = session.profile();
         let journal = Journal::open_mutation(&self.store.profile_dir(profile), profile).await?;
         journal.recover_after_process_restart().await?;
+        journal.recover_staging().await?;
         reconcile(&journal, &mut session, job).await?;
         drop(slot);
         Ok(())
@@ -323,6 +346,15 @@ pub(crate) async fn execute_prepared(
                     Ok(())
                 })
             },
+            |record, phase| {
+                runtime.block_on(async {
+                    match phase {
+                        StageProgress::Reserved => journal.record_stage(identity, record).await,
+                        StageProgress::Linked => Ok(()),
+                        StageProgress::Cleared => journal.clear_stage(identity, record).await,
+                    }
+                })
+            },
         );
         let mut session = session_cell.into_inner();
         runtime.block_on(async {
@@ -357,12 +389,18 @@ pub(crate) async fn execute_prepared(
                 let _ = session.unknown(identity.id, dispatch).await;
                 return Err(Error::MutationOutcomeUnknown);
             }
-            let result = deliver(&mut session, identity.id, dispatch, &receipt).await;
-            if result.is_err() {
-                return Err(Error::MutationOutcomeUnknown);
-            }
+            let state = deliver(&mut session, identity.id, dispatch, &receipt)
+                .await
+                .map_err(|_| Error::MutationOutcomeUnknown)?;
             journal.mark_reconciled(identity.id).await?;
-            Ok((session, receipt))
+            // Preserve the immutable local failure receipt for replay. Report
+            // the authoritative Hub cancellation to the scheduler/status UI.
+            let reported = if state == crate::journal::TerminalState::Cancelled {
+                crate::process::mutation_worker::cancelled()
+            } else {
+                receipt
+            };
+            Ok((session, reported))
         })
     })
     .await
@@ -402,16 +440,21 @@ pub(crate) async fn deliver(
     job: Uuid,
     dispatch: Uuid,
     receipt: &Receipt,
-) -> Result<()> {
+) -> Result<crate::journal::TerminalState> {
     use crate::journal::TerminalState;
     if receipt.state == TerminalState::Cancelled {
         session.cancel_ack(job, dispatch).await?;
+        Ok(TerminalState::Cancelled)
     } else {
         let mut wire = crate::jobs::read::wire(receipt)?;
         if receipt.state == TerminalState::Failed {
             wire.stderr = "Mutation failed".into();
         }
-        session.complete(job, dispatch, &wire).await?;
+        let ack = session.complete(job, dispatch, &wire).await?;
+        Ok(if ack.state == "cancelled" {
+            TerminalState::Cancelled
+        } else {
+            receipt.state
+        })
     }
-    Ok(())
 }

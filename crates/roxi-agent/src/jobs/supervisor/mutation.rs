@@ -87,6 +87,7 @@ impl Mutations {
         }
         let journal = Arc::new(Journal::open_mutation(&store.profile_dir(profile), profile).await?);
         journal.recover_after_process_restart().await?;
+        journal.recover_staging().await?;
         self.journals.insert(profile, journal.clone());
         Ok(journal)
     }

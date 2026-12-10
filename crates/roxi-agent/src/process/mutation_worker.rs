@@ -6,7 +6,10 @@ use super::read_worker::{
 };
 use crate::{
     Error, Result,
-    filesystem::{EditReceipt, Mutation, Workspace},
+    filesystem::{
+        EditReceipt, Mutation, Workspace,
+        staging::{InodeIdentity, StageEvent, StageInode, StageRecord},
+    },
     journal::{Receipt, TerminalState},
     profiles::Store,
     resources,
@@ -50,6 +53,13 @@ impl MutationControl {
             .map(|_| ())
             .map_err(|_| Error::Conflict)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StageProgress {
+    Reserved,
+    Linked,
+    Cleared,
 }
 
 pub struct NativeMutationBackend {
@@ -159,6 +169,8 @@ struct MutationEvidence {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Reply {
     CommitReady,
+    StagePrepared { inode: StageInode },
+    StageLinked,
     Applied { receipt: EditReceipt },
     Rejected { reason: Failure },
     Unknown,
@@ -234,6 +246,7 @@ impl NativeMutationBackend {
         }
         PreparedMutation::new(root, op, store, &self.binary)
     }
+    #[cfg(test)]
     pub(crate) fn run(
         &self,
         prepared: PreparedMutation,
@@ -242,7 +255,7 @@ impl NativeMutationBackend {
         deadline: Instant,
         authorize: impl FnOnce(&Evidence) -> Result<()>,
     ) -> Result<Receipt> {
-        self.run_checked(prepared, owner, control, deadline, || Ok(()), authorize)
+        self.run_checked(prepared, owner, control, deadline, || Ok(()), authorize, |_, _| Ok(()))
     }
     pub(crate) fn run_checked(
         &self,
@@ -252,8 +265,18 @@ impl NativeMutationBackend {
         deadline: Instant,
         check: impl FnMut() -> Result<()>,
         authorize: impl FnOnce(&Evidence) -> Result<()>,
+        staging: impl FnMut(&StageRecord, StageProgress) -> Result<()>,
     ) -> Result<Receipt> {
-        self.run_guarded(prepared, owner, control, deadline, check, authorize, |_| Ok(()))
+        self.run_guarded(
+            prepared,
+            owner,
+            control,
+            deadline,
+            check,
+            authorize,
+            |_| Ok(()),
+            staging,
+        )
     }
     #[cfg(test)]
     fn run_inner(
@@ -265,7 +288,16 @@ impl NativeMutationBackend {
         authorize: impl FnOnce(&Evidence) -> Result<()>,
         released: impl FnOnce(&Evidence) -> Result<()>,
     ) -> Result<Receipt> {
-        self.run_guarded(prepared, owner, control, deadline, || Ok(()), authorize, released)
+        self.run_guarded(
+            prepared,
+            owner,
+            control,
+            deadline,
+            || Ok(()),
+            authorize,
+            released,
+            |_, _| Ok(()),
+        )
     }
     fn run_guarded(
         &self,
@@ -276,6 +308,7 @@ impl NativeMutationBackend {
         mut authority: impl FnMut() -> Result<()>,
         authorize: impl FnOnce(&Evidence) -> Result<()>,
         released: impl FnOnce(&Evidence) -> Result<()>,
+        mut staging: impl FnMut(&StageRecord, StageProgress) -> Result<()>,
     ) -> Result<Receipt> {
         if self.fenced.load(Ordering::Acquire) {
             return Err(Error::Isolation);
@@ -365,6 +398,7 @@ impl NativeMutationBackend {
         }
         let mut child = cmd.spawn()?;
         let mut released_gate = false;
+        let mut stage: Option<StageRecord> = None;
         let result = (|| -> Result<Receipt> {
             channel::send_fds(&socket, [prepared.parent.pinned_fd(), owner.worker_lock_fd()])?;
             channel::write_frame(&mut socket, &input, channel::REQUEST_MAX)?;
@@ -389,8 +423,38 @@ impl NativeMutationBackend {
                     // A partial/failed socket write may still have released GO.
                     released_gate = true;
                     socket.write_all(&[1])?;
-                    released(&evidence.common)?;
-                    channel::read_frame(&mut socket, channel::RESPONSE_MAX, postcheck)?
+                    let first: Reply = channel::read_frame(&mut socket, channel::RESPONSE_MAX, postcheck)?;
+                    if let Reply::StagePrepared { inode } = first {
+                        prepared.revalidate()?;
+                        let record = StageRecord {
+                            root: prepared.root_path.clone(),
+                            target: prepared.operation.path().into(),
+                            root_identity: InodeIdentity::fd(prepared.root.pinned_fd())?,
+                            parent_identity: InodeIdentity::fd(prepared.parent.pinned_fd())?,
+                            inode,
+                        };
+                        record.inode.validate(&record.parent_identity)?;
+                        // No name exists until this proof is durably recorded.
+                        staging(&record, StageProgress::Reserved)?;
+                        stage = Some(record);
+                        postcheck()?;
+                        socket.write_all(&[1])?;
+                        let linked: Reply = channel::read_frame(&mut socket, channel::RESPONSE_MAX, postcheck)?;
+                        match linked {
+                            Reply::StageLinked => {
+                                prepared.revalidate()?;
+                                staging(stage.as_ref().unwrap(), StageProgress::Linked)?;
+                                postcheck()?;
+                                socket.write_all(&[1])?;
+                                released(&evidence.common)?;
+                                channel::read_frame(&mut socket, channel::RESPONSE_MAX, postcheck)?
+                            }
+                            Reply::Rejected { .. } | Reply::Unknown => linked,
+                            _ => return Err(Error::Isolation),
+                        }
+                    } else {
+                        first
+                    }
                 }
                 Reply::Rejected { .. } => first,
                 _ => return Err(Error::Isolation),
@@ -446,6 +510,16 @@ impl NativeMutationBackend {
         if empty_scope(&scope_path).is_err() {
             self.fenced.store(true, Ordering::Release);
             return Err(Error::MutationOutcomeUnknown);
+        }
+        if let Some(record) = stage {
+            if record
+                .cleanup()
+                .and_then(|_| staging(&record, StageProgress::Cleared))
+                .is_err()
+            {
+                self.fence();
+                return Err(Error::MutationOutcomeUnknown);
+            }
         }
         match result {
             Err(_) if released_gate => Err(Error::MutationOutcomeUnknown),
@@ -552,13 +626,20 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
         return Err(Error::Authentication);
     }
     let mut authorized = false;
-    let result = input.operation.apply_guarded(&root, || {
-        channel::write_frame(&mut socket, &Reply::CommitReady, channel::RESPONSE_MAX)?;
+    let result = input.operation.apply_guarded(&root, |event| {
+        let reply = match event {
+            StageEvent::Authorize => Reply::CommitReady,
+            StageEvent::Prepared(inode) => Reply::StagePrepared { inode: inode.clone() },
+            StageEvent::Linked => Reply::StageLinked,
+        };
+        channel::write_frame(&mut socket, &reply, channel::RESPONSE_MAX)?;
         socket.read_exact(&mut go)?;
         if go != [1] {
             return Err(Error::Authentication);
         }
-        authorized = true;
+        if matches!(event, StageEvent::Authorize) {
+            authorized = true;
+        }
         Ok(())
     });
     let reply = match result {
@@ -762,17 +843,32 @@ mod tests {
             journal.accept_new(job, &digest).await.unwrap();
             journal.mark_running(job).await.unwrap();
         });
-        let _ = backend.run(
+        let after_link = std::env::var_os("ROXI_MUTATION_CRASH_LINKED").is_some();
+        let evidence = std::cell::RefCell::new(None::<Evidence>);
+        let ready = |e: &Evidence, stage: Option<&StageRecord>| -> Result<()> {
+            fs::write(base.join("ready.tmp"), serde_json::to_vec(&(e, stage)).unwrap())?;
+            fs::rename(base.join("ready.tmp"), base.join("ready"))?;
+            std::thread::sleep(Duration::from_secs(8));
+            Err(Error::Transport)
+        };
+        let _ = backend.run_checked(
             prepared,
             &store,
             &MutationControl::default(),
             Instant::now() + WALL,
+            || Ok(()),
             |e| {
                 runtime.block_on(journal.authorize_mutation(job, &digest))?;
-                fs::write(base.join("ready.tmp"), serde_json::to_vec(e).unwrap())?;
-                fs::rename(base.join("ready.tmp"), base.join("ready"))?;
-                std::thread::sleep(Duration::from_secs(8));
-                Err(Error::Transport)
+                if !after_link {
+                    return ready(e, None);
+                }
+                *evidence.borrow_mut() = Some(serde_json::from_slice(&serde_json::to_vec(e).unwrap()).unwrap());
+                Ok(())
+            },
+            |record, phase| match phase {
+                StageProgress::Reserved => runtime.block_on(journal.record_stage(job, record)),
+                StageProgress::Linked => ready(evidence.borrow().as_ref().unwrap(), Some(record)),
+                StageProgress::Cleared => runtime.block_on(journal.clear_stage(job, record)),
             },
         );
     }
@@ -780,6 +876,16 @@ mod tests {
     #[test]
     #[ignore = "requires real delegated systemd and Landlock"]
     fn native_mutation_parent_crash() {
+        crash_case("before_go");
+    }
+    #[test]
+    #[ignore = "requires real delegated systemd and Landlock"]
+    fn native_mutation_linked_stage_crash_recovers_exact_inode() {
+        crash_case("linked");
+        crash_case("replaced_name");
+        crash_case("replaced_root");
+    }
+    fn crash_case(mode: &str) {
         let (tmp, store, root, _backend) = setup();
         let profile = store
             .create("https://example.test", "Mutation crash fixture")
@@ -792,7 +898,13 @@ mod tests {
         )
         .unwrap();
         drop(store);
-        let mut parent = Command::new(std::env::current_exe().unwrap())
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        if mode != "before_go" {
+            command.env("ROXI_MUTATION_CRASH_LINKED", "1");
+        } else {
+            command.env_remove("ROXI_MUTATION_CRASH_LINKED");
+        }
+        let mut parent = command
             .args([
                 "--ignored",
                 "--exact",
@@ -804,7 +916,7 @@ mod tests {
             .spawn()
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(6);
-        let evidence: Evidence = loop {
+        let (evidence, stage): (Evidence, Option<StageRecord>) = loop {
             if let Ok(data) = fs::read(tmp.path().join("ready")) {
                 break serde_json::from_slice(&data).unwrap();
             }
@@ -830,13 +942,61 @@ mod tests {
         };
         empty_scope(Path::new(&evidence.limits.cgroup_path)).unwrap();
         assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "original");
-        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        let decoy = root.join(".roxi-edit-unrelated");
+        fs::write(&decoy, "unrelated").unwrap();
+        let named = stage
+            .as_ref()
+            .map(|record| root.join(record.inode.filename().to_str().unwrap()));
+        if let Some(path) = &named {
+            assert_eq!(fs::read_to_string(path).unwrap(), "changed");
+            if mode == "replaced_name" {
+                fs::rename(path, root.join("moved-original-stage")).unwrap();
+                fs::write(path, "replacement").unwrap();
+            }
+            if mode == "replaced_root" {
+                fs::rename(&root, root.with_extension("old")).unwrap();
+                fs::create_dir(&root).unwrap();
+                fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+                fs::write(path, "replacement root").unwrap();
+            }
+        } else {
+            assert_eq!(mode, "before_go");
+        }
         let runtime = rt();
         runtime.block_on(async {
             let journal = Journal::open_mutation(&recovered.profile_dir(profile), profile)
                 .await
                 .unwrap();
             assert_eq!(journal.recover_after_process_restart().await.unwrap(), 1);
+            if mode == "replaced_name" || mode == "replaced_root" {
+                assert!(journal.recover_staging().await.is_err());
+                assert_eq!(
+                    fs::read_to_string(named.as_ref().unwrap()).unwrap(),
+                    if mode == "replaced_name" {
+                        "replacement"
+                    } else {
+                        "replacement root"
+                    }
+                );
+                if mode == "replaced_root" {
+                    let old = root.with_extension("old");
+                    assert_eq!(
+                        fs::read_to_string(old.join(named.as_ref().unwrap().file_name().unwrap())).unwrap(),
+                        "changed"
+                    );
+                }
+            } else {
+                assert_eq!(
+                    journal.recover_staging().await.unwrap(),
+                    if mode == "linked" { 1 } else { 0 }
+                );
+                assert_eq!(journal.recover_staging().await.unwrap(), 0);
+                if let Some(path) = &named {
+                    assert!(!path.exists());
+                }
+                assert_eq!(fs::read_to_string(&decoy).unwrap(), "unrelated");
+                assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "original");
+            }
             assert!(journal.mutation_authorized(job).await.unwrap());
             assert_eq!(journal.unknown_jobs().await.unwrap(), vec![job]);
             assert!(journal.receipt(job).await.unwrap().is_none());

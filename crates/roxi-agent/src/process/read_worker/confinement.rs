@@ -157,6 +157,7 @@ fn seccomp(owner_lock: Option<RawFd>) -> Result<()> {
         for nr in [
             libc::SYS_flistxattr,
             libc::SYS_renameat2,
+            libc::SYS_linkat,
             libc::SYS_unlinkat,
             libc::SYS_geteuid,
         ] {

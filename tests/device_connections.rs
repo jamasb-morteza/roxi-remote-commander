@@ -2263,7 +2263,7 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     let store = if mutation_qa {
         let access_a = client_a.refresh_managed(&store, aid).await.unwrap();
         let access_b = client_b.refresh_managed(&store, bid).await.unwrap();
-        Box::pin(authenticated_mutation_fixture(
+        let store = Box::pin(authenticated_mutation_fixture(
             &app,
             store,
             &dir.0.join("state"),
@@ -2281,9 +2281,46 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
             da,
             &root_a,
             &root_b,
-            faults.clone(),
         ))
-        .await?
+        .await?;
+        // A separate application-context task owns the mixed-lane fixture.
+        // Its large future is not nested inside the OAuth/owner fixture.
+        let (state, binary, actor, org, project, workspace, root, other_root, ta, tb, faults) = (
+            dir.0.join("state"),
+            std::path::PathBuf::from(std::env::var_os("ROXI_NATIVE_QA_BINARY").unwrap()),
+            a.id,
+            org.clone(),
+            pa.clone(),
+            work_a.clone(),
+            root_a.clone(),
+            root_b.clone(),
+            tls_a.clone(),
+            tls_b.clone(),
+            faults.clone(),
+        );
+        laravel::task::spawn(async move {
+            Box::pin(mixed_mutation_fixture(
+                store,
+                &state,
+                &binary,
+                aid,
+                bid,
+                &access_a,
+                &access_b,
+                ta,
+                tb,
+                actor,
+                &org,
+                &project,
+                &workspace,
+                &root,
+                &other_root,
+                faults,
+            ))
+            .await
+        })
+        .await
+        .unwrap()?
     } else {
         store
     };
@@ -3106,7 +3143,6 @@ async fn authenticated_mutation_fixture(
     device: &str,
     root: &std::path::Path,
     other_root: &std::path::Path,
-    faults: Arc<gateway::MutationFaults>,
 ) -> laravel::Result<roxi_agent::profiles::Store> {
     use app::domains::{
         identity::actions::mcp_pilot,
@@ -3148,17 +3184,23 @@ async fn authenticated_mutation_fixture(
     };
     let owner = LocalMutationOwner::new(store, &binary).unwrap();
     let connect = async || {
-        ManagedMutationSession::connect(owner.store(), aid, access_a, tls_a.clone())
-            .await
-            .unwrap()
+        Box::pin(ManagedMutationSession::connect(
+            owner.store(),
+            aid,
+            access_a,
+            tls_a.clone(),
+        ))
+        .await
+        .unwrap()
     };
     let mut session = connect().await;
     let call = async |name: &str, args: Value| -> Value {
-        let r = app
-            .post(endpoint)
-            .header("authorization", format!("Bearer {token}"))
-            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))
-            .await;
+        let r = qa_http(
+            app.post(endpoint)
+                .header("authorization", format!("Bearer {token}"))
+                .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})),
+        )
+        .await;
         r.assert_ok();
         let body = r.json();
         assert!(
@@ -3170,33 +3212,40 @@ async fn authenticated_mutation_fixture(
     let args = json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,
         "request_id":Uuid::new_v4().to_string(),"path":"created.txt","content":"سلام Roxi"});
     let before = request_quota::own_usage(a.id, org).await?.used;
-    let created = call("write_file", args.clone()).await;
+    let created = Box::pin(call("write_file", args.clone())).await;
     let job = Uuid::parse_str(created["intent"]["id"].as_str().unwrap()).unwrap();
     let jid = job.to_string();
     assert_eq!(created["intent"]["state"], "pending_approval");
     assert_eq!(call("write_file", args.clone()).await["intent"]["id"], jid);
     assert!(!root.join("created.txt").exists());
-    let mut foreign = ManagedMutationSession::connect(owner.store(), bid, access_b, tls_b.clone())
-        .await
-        .unwrap();
+    let mut foreign = Box::pin(ManagedMutationSession::connect(
+        owner.store(),
+        bid,
+        access_b,
+        tls_b.clone(),
+    ))
+    .await
+    .unwrap();
     assert!(foreign.offer(job).await.is_err());
     drop(foreign);
     let offer = session.offer(job).await.unwrap();
     assert!(
-        owner
-            .execute_managed(session, offer.clone(), other_root, Arc::new(MutationControl::default()))
+        Box::pin(owner.execute_managed(session, offer.clone(), other_root, Arc::new(MutationControl::default())))
             .await
             .is_err()
     );
     session = connect().await;
     let offer = session.offer(job).await.unwrap();
     assert!(
-        owner
-            .execute_managed_with_approval(session, offer, root, Arc::new(MutationControl::default()), |_| Err(
-                roxi_agent::Error::Authentication
-            ))
-            .await
-            .is_err()
+        Box::pin(owner.execute_managed_with_approval(
+            session,
+            offer,
+            root,
+            Arc::new(MutationControl::default()),
+            |_| Err(roxi_agent::Error::Authentication)
+        ))
+        .await
+        .is_err()
     );
     assert_eq!(
         get_project_job::status(a.id, org, project, &jid).await?.state,
@@ -3205,8 +3254,7 @@ async fn authenticated_mutation_fixture(
     assert!(!root.join("created.txt").exists());
     session = connect().await;
     let offer = session.offer(job).await.unwrap();
-    let result = owner
-        .execute_managed(session, offer, root, Arc::new(MutationControl::default()))
+    let result = Box::pin(owner.execute_managed(session, offer, root, Arc::new(MutationControl::default())))
         .await
         .unwrap();
     assert_eq!(result.state, TerminalState::Succeeded, "{result:?}");
@@ -3228,7 +3276,7 @@ async fn authenticated_mutation_fixture(
     assert_eq!(meta["bytes"], "سلام Roxi".len());
     assert_eq!(request_quota::own_usage(a.id, org).await?.used, before + 1);
     // Duplicate receipt on a new authenticated session does not execute.
-    owner.reconcile_managed(connect().await, job).await.unwrap();
+    Box::pin(owner.reconcile_managed(connect().await, job)).await.unwrap();
     assert_eq!(fs::read_to_string(root.join("created.txt")).unwrap(), "سلام Roxi");
     let revision = Workspace::open(root).unwrap().read("created.txt").unwrap().revision;
     assert_eq!(meta["revision"], revision);
@@ -3243,8 +3291,7 @@ async fn authenticated_mutation_fixture(
     let edit_job = Uuid::parse_str(edit["intent"]["id"].as_str().unwrap()).unwrap();
     let offer = session.offer(edit_job).await.unwrap();
     assert_eq!(
-        owner
-            .execute_managed(session, offer, root, Arc::new(MutationControl::default()))
+        Box::pin(owner.execute_managed(session, offer, root, Arc::new(MutationControl::default())))
             .await
             .unwrap()
             .state,
@@ -3261,8 +3308,7 @@ async fn authenticated_mutation_fixture(
     let control = Arc::new(MutationControl::default());
     control.cancel().unwrap();
     assert_eq!(
-        owner
-            .execute_managed(session, offer, root, control)
+        Box::pin(owner.execute_managed(session, offer, root, control))
             .await
             .unwrap()
             .state,
@@ -3343,25 +3389,7 @@ async fn authenticated_mutation_fixture(
     println!(
         "Managed mutation QA: actual MCP write/edit, signed consent, mTLS commit, native worker, receipt replay, pre-commit cancel and authority revalidation passed"
     );
-    Box::pin(mixed_mutation_fixture(
-        roxi_agent::profiles::Store::open(state).unwrap(),
-        state,
-        &binary,
-        aid,
-        bid,
-        access_a,
-        access_b,
-        tls_a,
-        tls_b,
-        a,
-        org,
-        project,
-        workspace,
-        root,
-        other_root,
-        faults,
-    ))
-    .await
+    Ok(roxi_agent::profiles::Store::open(state).unwrap())
 }
 
 #[cfg(feature = "mcp-for-laravel-rust")]
@@ -3375,7 +3403,7 @@ async fn mixed_mutation_fixture(
     access_b: &roxi_agent::connections::credentials::Access,
     tls_a: Arc<rustls::ClientConfig>,
     tls_b: Arc<rustls::ClientConfig>,
-    a: &User,
+    actor: u64,
     org: &str,
     project: &str,
     workspace: &str,
@@ -3405,13 +3433,13 @@ async fn mixed_mutation_fixture(
     let other_root_text = other_root.to_str().unwrap();
     let other_project=db::query!("SELECT project_id::text FROM workspace_device_bindings WHERE device_id=CAST({device_b} AS uuid) AND requested_root={other_root_text}").scalar::<String>().await?.unwrap();
     let other_binding=db::query!("SELECT id::text FROM workspace_device_bindings WHERE device_id=CAST({device_b} AS uuid) AND project_id=CAST({other_project} AS uuid) AND requested_root={other_root_text}").scalar::<String>().await?.unwrap();
-    let nested = create_workspace::execute(a.id, org, &other_project, "Shared root").await?;
+    let nested = create_workspace::execute(actor, org, &other_project, "Shared root").await?;
     let overlapping =
-        manage_binding::create(a.id, org, &other_project, &nested, &device_b, root.to_str().unwrap()).await?;
-    manage_grant::set(a.id, org, &other_project, &overlapping, &actor_b.to_string(), "read").await?;
+        manage_binding::create(actor, org, &other_project, &nested, &device_b, root.to_str().unwrap()).await?;
+    manage_grant::set(actor, org, &other_project, &overlapping, &actor_b.to_string(), "read").await?;
     let write = async |name: &str| {
         create_project_intent::execute(
-            a.id,
+            actor,
             org,
             project,
             TargetSelector {
@@ -3485,7 +3513,7 @@ async fn mixed_mutation_fixture(
         if !parallel {
             assert!(!root.join(name).exists());
             assert_eq!(
-                get_project_job::status(a.id, org, project, &w.intent.id).await?.state,
+                get_project_job::status(actor, org, project, &w.intent.id).await?.state,
                 "pending_approval"
             );
         }
@@ -3503,7 +3531,7 @@ async fn mixed_mutation_fixture(
             .unwrap();
         assert_eq!(fs::read_to_string(root.join(name)).unwrap(), "mixed worker");
         assert_eq!(
-            get_project_job::status(a.id, org, project, &w.intent.id).await?.state,
+            get_project_job::status(actor, org, project, &w.intent.id).await?.state,
             "succeeded"
         );
         assert_eq!(
@@ -3527,7 +3555,7 @@ async fn mixed_mutation_fixture(
     execution.pump(execution.local_admission().unwrap()).await.unwrap();
     assert_eq!(execution.counts(), (0, 0));
     assert_eq!(
-        get_project_job::status(a.id, org, project, &w.intent.id).await?.state,
+        get_project_job::status(actor, org, project, &w.intent.id).await?.state,
         "pending_approval"
     );
     assert!(!root.join("mixed-cancel.txt").exists());
@@ -3646,7 +3674,9 @@ async fn mixed_mutation_fixture(
         "mixed worker"
     );
     assert_eq!(
-        get_project_job::status(a.id, org, project, &job.intent.id).await?.state,
+        get_project_job::status(actor, org, project, &job.intent.id)
+            .await?
+            .state,
         "succeeded"
     );
     assert!(
@@ -3740,7 +3770,7 @@ async fn mixed_mutation_fixture(
         assert!(new_generation > old_generation);
         let bind=db::query!("SELECT id::text FROM workspace_device_bindings WHERE device_id=CAST({device_a} AS uuid) AND project_id=CAST({project} AS uuid) AND workspace_id=CAST({workspace} AS uuid)").scalar::<String>().await?.unwrap();
         let readback = create_intent::execute(
-            a.id,
+            actor,
             org,
             project,
             CreateIntent {
@@ -3787,7 +3817,7 @@ async fn mixed_mutation_fixture(
         );
         read_ready(state, aid, "ready").await;
         assert!(
-            app::domains::jobs::actions::show_receipt::execute(a.id, org, project, &readback.id)
+            app::domains::jobs::actions::show_receipt::execute(actor, org, project, &readback.id)
                 .await?
                 .stdout
                 .contains("mixed worker")
@@ -3848,7 +3878,7 @@ async fn mixed_mutation_fixture(
     #[cfg(feature = "qa-mutation-faults")]
     if local_oauth_qa() {
         Box::pin(mutation_fault_fixture(
-            state, aid, a, org, project, workspace, root, &_faults,
+            state, aid, actor, org, project, workspace, root, &_faults,
         ))
         .await?;
     }
@@ -3863,6 +3893,16 @@ async fn mixed_mutation_fixture(
         "Shared managed mutation QA: distinct roots overlap in time, same root serialized, scoped cancellation, local daemon one-use consent and receipt replay passed"
     );
     Ok(roxi_agent::profiles::Store::open(state).unwrap())
+}
+
+// A request runs as its own application-context task, like a server
+// request. Avoid nesting the router's debug stack in a large integration
+// fixture's poll stack; no custom thread stack size or test runtime.
+#[cfg(feature = "mcp-for-laravel-rust")]
+async fn qa_http(request: laravel::testing::TestRequest) -> laravel::testing::TestResponse {
+    laravel::task::spawn(std::future::IntoFuture::into_future(request))
+        .await
+        .unwrap()
 }
 
 #[cfg(feature = "local-mcp-oauth")]
@@ -3897,18 +3937,20 @@ async fn issue_local_mutation_token(app: &Application, user: &User, org: &str) -
         ("code_challenge_method", "S256"),
         ("code_challenge", challenge.as_str()),
     ]);
-    let consent = app
-        .get(url.as_str())
-        .acting_as(user)
-        .header("accept", "application/json")
-        .await;
+    let consent = qa_http(
+        app.get(url.as_str())
+            .acting_as(user)
+            .header("accept", "application/json"),
+    )
+    .await;
     consent.assert_ok();
-    let approval = app
-        .post("/oauth/authorize")
-        .acting_as(user)
-        .with_cookies_from(&consent)
-        .json(json!({"authorization":consent.json()["authorization"],"scopes":scopes}))
-        .await;
+    let approval = qa_http(
+        app.post("/oauth/authorize")
+            .acting_as(user)
+            .with_cookies_from(&consent)
+            .json(json!({"authorization":consent.json()["authorization"],"scopes":scopes})),
+    )
+    .await;
     approval.assert_ok();
     let callback = reqwest::Url::parse(approval.json()["redirect_to"].as_str().unwrap()).unwrap();
     assert_eq!(callback.query_pairs().find(|(k, _)| k == "state").unwrap().1, state);
@@ -3918,17 +3960,15 @@ async fn issue_local_mutation_token(app: &Application, user: &User, org: &str) -
         .unwrap()
         .1
         .into_owned();
-    let token = app
-        .post("/oauth/token")
-        .form([
-            ("client_id", client.as_str()),
-            ("grant_type", "authorization_code"),
-            ("redirect_uri", redirect),
-            ("resource", resource.as_str()),
-            ("code", code.as_str()),
-            ("code_verifier", verifier.as_str()),
-        ])
-        .await;
+    let token = qa_http(app.post("/oauth/token").form([
+        ("client_id", client.as_str()),
+        ("grant_type", "authorization_code"),
+        ("redirect_uri", redirect),
+        ("resource", resource.as_str()),
+        ("code", code.as_str()),
+        ("code_verifier", verifier.as_str()),
+    ]))
+    .await;
     token.assert_ok();
     Ok(token.json()["access_token"].as_str().unwrap().to_owned())
 }
@@ -3937,7 +3977,7 @@ async fn issue_local_mutation_token(app: &Application, user: &User, org: &str) -
 async fn mutation_fault_fixture(
     state: &std::path::Path,
     profile: Uuid,
-    a: &User,
+    actor: u64,
     org: &str,
     project: &str,
     workspace: &str,
@@ -3960,10 +4000,12 @@ async fn mutation_fault_fixture(
             .unwrap()
     }
     async fn wait(state: &Path, profile: Uuid, predicate: impl Fn(&serde_json::Value) -> bool) -> serde_json::Value {
-        timeout(Duration::from_secs(20), async {
+        let mut last = serde_json::Value::Null;
+        let result=timeout(Duration::from_secs(20), async {
             loop {
                 let r = local(state, M::Status { profile_id: profile }).await;
                 if let Some(data) = r.data {
+                    last=serde_json::json!({"state":data["state"],"job":data["job"]["state"],"online":data["online"],"busy":data["busy"]});
                     if predicate(&data) {
                         return data;
                     }
@@ -3971,12 +4013,13 @@ async fn mutation_fault_fixture(
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }
         })
-        .await
-        .expect("fault test state")
+        .await;
+        result.unwrap_or_else(|_| panic!("fault test state timeout: {last}"))
     }
     let submit = async |name: &str, fault: MutationFault| -> laravel::Result<Uuid> {
+        eprintln!("fault QA: {name}");
         let job = create_project_intent::execute(
-            a.id,
+            actor,
             org,
             project,
             TargetSelector {
@@ -3986,7 +4029,11 @@ async fn mutation_fault_fixture(
             Uuid::new_v4().to_string(),
             Operation::WriteFile {
                 path: name.into(),
-                expected_revision: None,
+                expected_revision: if matches!(&fault, MutationFault::PauseFailedCompletion(_)) {
+                    Some("0".repeat(64))
+                } else {
+                    None
+                },
                 content: "fault fixture content".into(),
             },
         )
@@ -4021,6 +4068,7 @@ async fn mutation_fault_fixture(
         Ok(id)
     };
     let reconcile = async |job_id| {
+        eprintln!("fault QA: reconcile {job_id}");
         assert!(
             local(
                 state,
@@ -4038,7 +4086,7 @@ async fn mutation_fault_fixture(
     let cancel = submit("fault-cancel.txt", MutationFault::PauseAuthorize(gate.clone())).await?;
     timeout(Duration::from_secs(8), gate.entered()).await.unwrap();
     let cancel_id = cancel.to_string();
-    cancel_intent::execute(a.id, org, project, &cancel_id).await?;
+    cancel_intent::execute(actor, org, project, &cancel_id).await?;
     gate.release();
     wait(state, profile, |s| {
         s["state"] == "ready" && s["job"]["state"] == "cancelled"
@@ -4046,10 +4094,48 @@ async fn mutation_fault_fixture(
     .await;
     assert!(!root.join("fault-cancel.txt").exists());
     assert_eq!(
-        get_project_job::status(a.id, org, project, &cancel_id).await?.state,
+        get_project_job::status(actor, org, project, &cancel_id).await?.state,
         "cancelled"
     );
     assert_eq!(db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({cancel_id} AS uuid) AND event='mutation_commit_authorized'").scalar::<i64>().await?,Some(0));
+
+    // The full fault suite already approaches the production credential
+    // exchange rate limit. Run this additional disconnect case in a fresh
+    // isolated fixture, not by weakening the rate limiter.
+    if std::env::var_os("ROXI_QA_LATE_CANCEL_ONLY").is_some() {
+        // A deliberately stale revision fails before the commit gate. Pause
+        // its durable failed receipt, accept cancellation, then drop the ACK.
+        let late_path = root.join("fault-late-cancel.txt");
+        fs::write(&late_path, "existing target").unwrap();
+        let gate = Arc::new(MutationGate::default());
+        let late = submit(
+            "fault-late-cancel.txt",
+            MutationFault::PauseFailedCompletion(gate.clone()),
+        )
+        .await?;
+        timeout(Duration::from_secs(8), gate.entered()).await.unwrap();
+        let late_id = late.to_string();
+        cancel_intent::execute(actor, org, project, &late_id).await?;
+        gate.release();
+        wait(state, profile, |s| {
+            s["state"] == "reconnect_required" && s["job"]["state"] == "unknown"
+        })
+        .await;
+        assert_eq!(
+            get_project_job::status(actor, org, project, &late_id).await?.state,
+            "cancelled"
+        );
+        assert_eq!(fs::read_to_string(&late_path).unwrap(), "existing target");
+        reconcile(late).await;
+        reconcile(late).await;
+        let events=db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({late_id} AS uuid)").scalar::<String>().await?.unwrap();
+        assert_eq!(events, "created,claimed,cancel_requested,cancelled");
+        assert_eq!(db::query!("SELECT mutation_cancelled_failure_digest IS NOT NULL AND receipt IS NULL AND mutation_commit_at IS NULL FROM remote_job_intents WHERE id=CAST({late_id} AS uuid)").scalar::<bool>().await?,Some(true));
+        assert_eq!(fs::read_to_string(&late_path).unwrap(), "existing target");
+
+        println!("Late cancellation / durable failed receipt / lost ACK / exact replay passed");
+        return Ok(());
+    }
 
     let complete = submit("fault-receipt.txt", MutationFault::LoseCompletionReply).await?;
     wait(state, profile, |s| {
@@ -4058,7 +4144,7 @@ async fn mutation_fault_fixture(
     .await;
     let complete_id = complete.to_string();
     assert_eq!(
-        get_project_job::status(a.id, org, project, &complete_id).await?.state,
+        get_project_job::status(actor, org, project, &complete_id).await?.state,
         "succeeded"
     );
     assert_eq!(
@@ -4090,7 +4176,7 @@ async fn mutation_fault_fixture(
     );
     reconcile(authorize).await;
     assert_eq!(
-        get_project_job::status(a.id, org, project, &authorize_id).await?.state,
+        get_project_job::status(actor, org, project, &authorize_id).await?.state,
         "unknown"
     );
     assert!(!root.join("fault-authorize.txt").exists());
@@ -4104,7 +4190,7 @@ async fn mutation_fault_fixture(
     assert!(!root.join("fault-stalled.txt").exists());
     reconcile(stalled).await;
     assert_eq!(
-        get_project_job::status(a.id, org, project, &stalled_id).await?.state,
+        get_project_job::status(actor, org, project, &stalled_id).await?.state,
         "unknown"
     );
     assert_eq!(db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({stalled_id} AS uuid) AND event='mutation_commit_authorized'").scalar::<i64>().await?,Some(0));
@@ -4118,7 +4204,8 @@ async fn mutation_fault_fixture(
         .scalar::<String>()
         .await?
         .unwrap();
-    app::domains::projects::actions::manage_grant::set(a.id, org, project, &binding, &a.id.to_string(), "read").await?;
+    app::domains::projects::actions::manage_grant::set(actor, org, project, &binding, &actor.to_string(), "read")
+        .await?;
     gate.release();
     wait(state, profile, |s| {
         s["state"] == "reconnect_required" && s["job"]["state"] == "unknown"
@@ -4127,11 +4214,11 @@ async fn mutation_fault_fixture(
     assert!(!root.join("fault-revoked.txt").exists());
     assert_eq!(db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({revoked_id} AS uuid) AND event='mutation_commit_authorized'").scalar::<i64>().await?,Some(0));
     // Reconciliation is still subject to the current grant. Restore it only in this isolated fixture.
-    app::domains::projects::actions::manage_grant::set(a.id, org, project, &binding, &a.id.to_string(), "write")
+    app::domains::projects::actions::manage_grant::set(actor, org, project, &binding, &actor.to_string(), "write")
         .await?;
     reconcile(revoked).await;
     assert_eq!(
-        get_project_job::status(a.id, org, project, &revoked_id).await?.state,
+        get_project_job::status(actor, org, project, &revoked_id).await?.state,
         "unknown"
     );
     println!(

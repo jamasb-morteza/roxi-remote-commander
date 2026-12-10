@@ -84,7 +84,69 @@ impl Journal {
         let journal = Self::open_named(dir, profile, "mutation-journal.sqlite").await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS mutation_commit_grants (job_id TEXT PRIMARY KEY REFERENCES jobs(id),created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
             .execute(&journal.pool).await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS mutation_staging (job_id TEXT PRIMARY KEY REFERENCES jobs(id),body TEXT NOT NULL CHECK(length(body)<=16384))")
+            .execute(&journal.pool).await?;
         Ok(journal)
+    }
+    pub(crate) async fn record_stage(
+        &self,
+        job: JobIdentity,
+        record: &crate::filesystem::staging::StageRecord,
+    ) -> Result<()> {
+        let actor = job.validate()?;
+        let body = serde_json::to_string(record).map_err(|_| Error::Invalid)?;
+        let n=sqlx::query("INSERT INTO mutation_staging(job_id,body) SELECT j.id,? FROM jobs j JOIN mutation_commit_grants g ON g.job_id=j.id WHERE j.id=? AND j.project_id=? AND j.workspace_id=? AND j.actor_id=? AND j.state='running'")
+            .bind(body).bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor)
+            .execute(&self.pool).await?.rows_affected();
+        if n != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub(crate) async fn clear_stage(
+        &self,
+        job: JobIdentity,
+        record: &crate::filesystem::staging::StageRecord,
+    ) -> Result<()> {
+        let body = serde_json::to_string(record).map_err(|_| Error::Invalid)?;
+        let n = sqlx::query("DELETE FROM mutation_staging WHERE job_id=? AND body=?")
+            .bind(job.id.to_string())
+            .bind(body)
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    /// Called only during exclusive profile journal recovery, never during a live worker.
+    pub(crate) async fn recover_staging(&self) -> Result<usize> {
+        let rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT job_id,body FROM mutation_staging ORDER BY job_id LIMIT 33")
+                .fetch_all(&self.pool)
+                .await?;
+        if rows.len() > 32 {
+            return Err(Error::Capacity);
+        }
+        let count = rows.len();
+        for (id, body) in rows {
+            let record: crate::filesystem::staging::StageRecord =
+                serde_json::from_str(&body).map_err(|_| Error::Invalid)?;
+            tokio::task::spawn_blocking(move || record.cleanup())
+                .await
+                .map_err(|_| Error::Isolation)??;
+            let n = sqlx::query("DELETE FROM mutation_staging WHERE job_id=? AND body=?")
+                .bind(id)
+                .bind(body)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+            if n != 1 {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(count)
     }
     async fn open_named(dir: &Path, profile: Uuid, filename: &str) -> Result<Self> {
         let m = std::fs::symlink_metadata(dir)?;

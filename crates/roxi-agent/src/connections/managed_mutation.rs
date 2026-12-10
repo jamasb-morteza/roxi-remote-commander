@@ -349,7 +349,11 @@ impl ManagedMutationSession {
             })
             .await?
         {
-            Outcome::Completion(c) if c.state == receipt.state => Ok(c),
+            Outcome::Completion(c)
+                if c.state == receipt.state || (receipt.state == "failed" && c.state == "cancelled") =>
+            {
+                Ok(c)
+            }
             _ => {
                 self.usable = false;
                 Err(Error::Authentication)

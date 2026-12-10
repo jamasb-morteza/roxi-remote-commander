@@ -113,6 +113,25 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     laravel::abort_unless(prior==digest && offer.state==*state,409)?;
                     return Ok(Outcome::Completion(Completion{state:state.clone(),duplicate:true}));
                 }
+                if offer.state=="cancelled"{
+                    let prior=db::query!(tx,"SELECT mutation_cancelled_failure_digest FROM remote_job_intents WHERE id=CAST({id} AS uuid) AND mutation_cancelled_failure_digest IS NOT NULL").scalar::<String>().await?;
+                    laravel::abort_unless(state=="failed" && prior.as_deref()==Some(digest.as_str()),409)?;
+                    return Ok(Outcome::Completion(Completion{state:"cancelled".into(),duplicate:true}));
+                }
+                // Cancellation and completion serialize on the same row. A
+                // trusted failed receipt proves the worker has stopped. Only
+                // a pre-commit cancellation may win over that failure.
+                if state=="failed"{
+                    let cancelled=db::query!(tx,"UPDATE remote_job_intents SET state='cancelled',
+                        mutation_cancelled_failure_digest={digest},finished_at=clock_timestamp()
+                        WHERE id=CAST({id} AS uuid) AND state='claimed' AND mutation_managed
+                        AND dispatch_id=CAST({dispatch} AS uuid) AND cancel_requested_at IS NOT NULL
+                        AND mutation_commit_at IS NULL AND lease_expires_at>clock_timestamp()").update().await?;
+                    if cancelled==1{
+                        audit(tx,&id,"cancelled").await?;
+                        return Ok(Outcome::Completion(Completion{state:"cancelled".into(),duplicate:false}));
+                    }
+                }
                 let success=state=="succeeded";
                 let n=db::query!(tx,"UPDATE remote_job_intents SET state={state},receipt=CAST({body} AS jsonb),
                     receipt_digest={digest},finished_at=clock_timestamp()

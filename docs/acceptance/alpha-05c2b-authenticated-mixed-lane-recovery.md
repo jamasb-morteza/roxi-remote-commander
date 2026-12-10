@@ -55,6 +55,8 @@ The fault variant exercises real local HTTPS/WSS, PostgreSQL, Unix control socke
 
 ## Remaining, not silently closed
 
+Historical at this checkpoint: staging ownership, default-stack and late-receipt gaps were subsequently completed in alpha-05c2b-final-recovery.md. Other production acceptance gates remain open.
+
 - Crash-safe staging ownership and bounded orphan cleanup. Current random named staging files have normal RAII cleanup but no durable exact inode ownership evidence after SIGKILL during staging. Do not delete arbitrary .roxi-edit-* entries merely from their prefix. Design the durable reservation/creation proof, pinned parent revalidation and safe cleanup; test actual post-GO owner crash during staging and replacement-name races.
 - Default-stack refactor of the large debug acceptance fixture. The opt-in suite uses the previously documented 16 MiB test harness stack; ordinary Runner tests use the default. Do not interpret that workaround as default-stack acceptance.
 - A cancellation racing a failed terminal receipt's delivery can still require explicit reconciliation. Lost claim response before durable local acceptance remains bounded by lease expiry. Broader stalled in-flight OS I/O, recovery under revoked authority, production restricted-role grants/migration/upgrade and resource overhead remain subject to ALPHA-06B.3/08/10. Independent external MCP client linking/real off-host acceptance remains open. No live migrations, production service restart, worktree or laptop changes.

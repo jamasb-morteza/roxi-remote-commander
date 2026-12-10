@@ -1,4 +1,5 @@
 //! Local, operator-selected read-only workspace. Never derive roots from remote input.
+use super::staging::{StageEvent, StageInode};
 use crate::{Error, Result};
 use serde::Serialize;
 use std::{
@@ -257,20 +258,18 @@ pub struct EditReceipt {
 }
 struct Staged<'a> {
     parent: &'a File,
-    name: CString,
+    inode: StageInode,
     armed: bool,
 }
 impl Drop for Staged<'_> {
     fn drop(&mut self) {
         if self.armed {
-            unsafe {
-                libc::unlinkat(self.parent.as_raw_fd(), self.name.as_ptr(), 0);
-            }
+            let _ = self.inode.cleanup(self.parent);
         }
     }
 }
 impl Workspace {
-    fn parent_for_edit(&self, path: &str) -> Result<(File, String)> {
+    pub(crate) fn parent_for_edit(&self, path: &str) -> Result<(File, String)> {
         if path.is_empty()
             || path.len() > 4096
             || path.chars().any(char::is_control)
@@ -319,7 +318,7 @@ impl Workspace {
     /// The supplied content must be UTF-8. Existing nonstandard metadata is rejected rather
     /// than silently lost. This is cooperative CAS; a non-cooperating writer can still race.
     pub fn edit_local(&self, path: &str, expected: Option<&str>, content: &str) -> Result<EditReceipt> {
-        self.edit_guarded(path, expected, content, || Ok(()))
+        self.edit_guarded(path, expected, content, |_| Ok(()))
     }
 
     pub(crate) fn edit_guarded(
@@ -327,7 +326,7 @@ impl Workspace {
         path: &str,
         expected: Option<&str>,
         content: &str,
-        authorize: impl FnOnce() -> Result<()>,
+        mut gate: impl FnMut(StageEvent<'_>) -> Result<()>,
     ) -> Result<EditReceipt> {
         use std::io::Write;
         if content.len() > MAX_FILE {
@@ -360,26 +359,18 @@ impl Workspace {
             mode = m.mode() & 0o777;
             prior = Some((m.ino(), m.dev(), m.uid(), m.gid(), m.mode()));
         }
-        // The isolated worker must receive durable authorization before even
-        // creating a named staging file. Cancellation before this gate is clean.
-        authorize()?;
-        let temp = CString::new(format!(".roxi-edit-{}", uuid::Uuid::new_v4())).map_err(|_| Error::Invalid)?;
+        gate(StageEvent::Authorize)?;
         let fd = unsafe {
             libc::openat(
                 parent.as_raw_fd(),
-                temp.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                c".".as_ptr(),
+                libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC,
                 0o600,
             )
         };
         if fd < 0 {
             return Err(std::io::Error::last_os_error().into());
         }
-        let mut staged = Staged {
-            parent: &parent,
-            name: temp,
-            armed: true,
-        };
         let mut f = unsafe { File::from_raw_fd(fd) };
         f.write_all(content.as_bytes())?;
         if let Some((_, _, _, gid, _)) = prior {
@@ -391,6 +382,33 @@ impl Workspace {
             return Err(std::io::Error::last_os_error().into());
         }
         f.sync_all()?;
+        let inode = StageInode::new(&f)?;
+        gate(StageEvent::Prepared(&inode))?;
+        let proc = CString::new(format!("/proc/self/fd/{}", f.as_raw_fd())).map_err(|_| Error::Invalid)?;
+        if unsafe {
+            libc::linkat(
+                libc::AT_FDCWD,
+                proc.as_ptr(),
+                parent.as_raw_fd(),
+                inode.filename().as_ptr(),
+                libc::AT_SYMLINK_FOLLOW,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut staged = Staged {
+            parent: &parent,
+            inode,
+            armed: true,
+        };
+        if !staged.inode.present(&parent)? {
+            return Err(Error::Conflict);
+        }
+        gate(StageEvent::Linked)?;
+        if !staged.inode.present(&parent)? {
+            return Err(Error::Conflict);
+        }
         if let Some((ino, dev, uid, gid, old_mode)) = prior {
             let old = dir.open_file(&name)?;
             let m = old.metadata()?;
@@ -405,7 +423,7 @@ impl Workspace {
             libc::syscall(
                 libc::SYS_renameat2,
                 parent.as_raw_fd(),
-                staged.name.as_ptr(),
+                staged.inode.filename().as_ptr(),
                 parent.as_raw_fd(),
                 dest.as_ptr(),
                 flags,

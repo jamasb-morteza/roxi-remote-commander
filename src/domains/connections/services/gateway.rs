@@ -50,6 +50,7 @@ type Socket = WebSocketStream<TlsStream<TcpStream>>;
 #[derive(Clone)]
 pub enum MutationFault {
     PauseAuthorize(Arc<MutationGate>),
+    PauseFailedCompletion(Arc<MutationGate>),
     LoseAuthorizeReply,
     LoseCompletionReply,
     StallCheck,
@@ -86,6 +87,7 @@ impl MutationFaults {
                 Command::Authorize { .. }
             ) | (MutationFault::LoseCompletionReply, Command::Complete { .. })
                 | (MutationFault::StallCheck, Command::Check { .. })
+                | (MutationFault::PauseFailedCompletion(_), Command::Complete { .. })
         );
         if matches { jobs.remove(&job) } else { None }
     }
@@ -391,7 +393,7 @@ async fn run_session(
                     read_sequence=req.sequence;
                     let fault=faults.as_ref().and_then(|f|f.take(&req.command));
                     match &fault{
-                        Some(MutationFault::PauseAuthorize(gate))=>{
+                        Some(MutationFault::PauseAuthorize(gate)|MutationFault::PauseFailedCompletion(gate))=>{
                             gate.entered.notify_one();
                             if timeout(Duration::from_secs(4),gate.release.notified()).await.is_err(){return "transport_error";}
                         },
@@ -405,7 +407,7 @@ async fn run_session(
                     };
                     if matches!((&fault,&result),
                         (Some(MutationFault::LoseAuthorizeReply),Outcome::Authorized)
-                        |(Some(MutationFault::LoseCompletionReply),Outcome::Completion(_))){
+                        |(Some(MutationFault::LoseCompletionReply|MutationFault::PauseFailedCompletion(_)),Outcome::Completion(_))){
                         return "transport_error";
                     }
                     let reply=Reply{session_id,generation,sequence:read_sequence,request_id:req.request_id,result};
