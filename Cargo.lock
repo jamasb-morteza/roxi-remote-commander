@@ -3544,6 +3544,7 @@ dependencies = [
  "mcp-for-laravel-rust",
  "mimalloc",
  "rcgen",
+ "reqwest",
  "ring",
  "roxi-agent",
  "serde",

@@ -5,3 +5,6 @@ pub mod register_user;
 pub mod verify_email;
 
 pub mod mcp_pilot;
+
+#[cfg(feature = "mcp-for-laravel-rust")]
+pub mod mcp_oauth;

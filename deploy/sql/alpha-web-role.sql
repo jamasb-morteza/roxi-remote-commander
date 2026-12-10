@@ -27,3 +27,16 @@ BEGIN
     END IF;
 END
 $quota$;
+
+-- Pilot identity tables must remain inaccessible to ordinary deployed roles
+-- until the separate authenticated MCP rollout has been reviewed.
+DO $mcp_identity$
+BEGIN
+    IF to_regclass('public.mcp_pilot_credentials') IS NOT NULL THEN
+        REVOKE ALL ON TABLE public.mcp_pilot_credentials FROM roxi_commander_web;
+    END IF;
+    IF to_regclass('public.mcp_oauth_bindings') IS NOT NULL THEN
+        REVOKE ALL ON TABLE public.mcp_oauth_bindings FROM roxi_commander_web;
+    END IF;
+END
+$mcp_identity$;

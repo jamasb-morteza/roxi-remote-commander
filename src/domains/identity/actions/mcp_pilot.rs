@@ -3,13 +3,7 @@
 use crate::domains::{devices::services::enrollment_crypto as crypto, projects::policies::project::validate_id};
 use laravel::{db, prelude::*};
 
-#[derive(Debug, db::FromRow)]
-pub struct Principal {
-    pub id: String,
-    pub organization_id: String,
-    pub actor_id: i64,
-    pub can_submit: bool,
-}
+pub use crate::domains::identity::dto::mcp_principal::Principal;
 fn testing() -> laravel::Result<()> {
     laravel::abort_unless(laravel::config().app.env.as_str() == "testing", 404)
 }

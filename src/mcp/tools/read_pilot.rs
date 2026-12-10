@@ -15,7 +15,8 @@ use serde_json::{Value, json};
 pub fn allowed() -> bool {
     let config = laravel::config();
     let mcp = config.section::<::mcp::McpConfig>();
-    config.app.env.as_str() == "testing"
+    !super::oauth::selected()
+        && config.app.env.as_str() == "testing"
         && mcp.http == Some(true)
         && mcp.token.as_deref().is_none_or(str::is_empty)
         && mcp.tokens.as_deref().is_none_or(str::is_empty)
@@ -34,6 +35,9 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
 }
 
 async fn principal(ability: &str) -> laravel::Result<Principal> {
+    if super::oauth::selected() {
+        return super::oauth::principal(ability).await;
+    }
     laravel::abort_unless(allowed(), 404)?;
     let caller = ::mcp::caller().or_abort(401)?;
     laravel::abort_unless(caller.can(ability), 403)?;
@@ -152,6 +156,13 @@ fn job_base(name: &str, description: &str) -> ::mcp::Tool {
 }
 pub fn register() {
     ::mcp::authenticate_with(authenticate);
+    register_tools();
+}
+pub fn register_oauth() {
+    ::mcp::authenticate_with(super::oauth::authenticate);
+    register_tools();
+}
+fn register_tools() {
     ::mcp::register(
         base(
             "list_projects",
