@@ -16,7 +16,7 @@ assert.equal(resource.hostname, "127.0.0.1");
 const load = (path) => import(pathToFileURL(join(sdk, "dist/esm/client", path)).href);
 const { Client } = await load("index.js");
 const { StreamableHTTPClientTransport } = await load("streamableHttp.js");
-const { extractWWWAuthenticateParams, discoverOAuthServerInfo, startAuthorization } = await load("auth.js");
+const { extractWWWAuthenticateParams, discoverOAuthServerInfo, startAuthorization, exchangeAuthorization, refreshAuthorization } = await load("auth.js");
 
 const initial = await fetch(resource, {
   method: "POST",
@@ -44,8 +44,36 @@ assert.equal(authorization.authorizationUrl.searchParams.get("code_challenge_met
 assert.equal(authorization.authorizationUrl.searchParams.get("resource"), resource.href);
 assert.equal(authorization.authorizationUrl.searchParams.get("client_id"), clientId);
 
-const access = await readFile(join(root, "access.token"), "utf8");
-const limited = await readFile(join(root, "readonly.token"), "utf8");
+// Optional first-party test mode: exchange independently approved fixture
+// authorization codes using the official client library, over the TLS socket.
+let approved;
+try {
+  approved = JSON.parse(await readFile(join(root, "approved-codes.json"), "utf8"));
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+}
+const exchangeOptions = {
+  metadata: discovery.authorizationServerMetadata,
+  clientInformation: { client_id: clientId, token_endpoint_auth_method: "none" },
+  resource,
+};
+async function exchange(code) {
+  return exchangeAuthorization(discovery.authorizationServerUrl, {
+    ...exchangeOptions,
+    authorizationCode: code,
+    codeVerifier: approved.verifier,
+    redirectUri: "http://127.0.0.1:49191/callback",
+  });
+}
+let fullTokens, limitedTokens;
+if (approved) {
+  fullTokens = await exchange(approved.full);
+  limitedTokens = await exchange(approved.limited);
+  assert.ok(fullTokens.refresh_token && limitedTokens.refresh_token);
+  assert.ok(fullTokens.access_token.startsWith("roximcp_"));
+}
+const access = fullTokens?.access_token ?? await readFile(join(root, "access.token"), "utf8");
+const limited = limitedTokens?.access_token ?? await readFile(join(root, "readonly.token"), "utf8");
 async function connect(token) {
   const client = new Client({ name: "Roxi external SDK QA", version: "1.0.0" });
   const transport = new StreamableHTTPClientTransport(resource, {
@@ -92,6 +120,35 @@ try {
   assert.deepEqual(descriptor.securitySchemes, descriptor._meta.securitySchemes);
   const wrongEndpoint = await fetch(new URL("/api/mcp", resource), { method: "POST", headers: { Authorization: "Bearer " + access, "content-type": "application/json" }, body: JSON.stringify({jsonrpc:"2.0",id:3,method:"tools/list",params:{}}) });
   assert.equal(wrongEndpoint.status, 404);
+  if (approved) {
+    const renewed = await refreshAuthorization(discovery.authorizationServerUrl, {
+      ...exchangeOptions, refreshToken: fullTokens.refresh_token,
+    });
+    assert.notEqual(renewed.access_token, fullTokens.access_token);
+    assert.notEqual(renewed.refresh_token, fullTokens.refresh_token);
+    const fresh = await connect(renewed.access_token);
+    try {
+      assert.equal((await fresh.listTools()).tools.length, 8);
+    } finally { await fresh.close(); }
+    const old = await fetch(resource, {
+      method: "POST",
+      headers: { Authorization: "Bearer " + access, "content-type": "application/json" },
+      body: JSON.stringify({jsonrpc:"2.0",id:4,method:"tools/list",params:{}}),
+    });
+    assert.equal(old.status,401);
+    for (const token of [renewed.access_token,limitedTokens.access_token]) {
+      const revoked = await fetch(discovery.authorizationServerMetadata.revocation_endpoint, {
+        method:"POST",body:new URLSearchParams({client_id:clientId,token}),
+      });
+      assert.equal(revoked.status,200);
+      const denied = await fetch(resource, {
+        method:"POST",headers:{Authorization:"Bearer "+token,"content-type":"application/json"},
+        body: JSON.stringify({jsonrpc:"2.0",id:5,method:"tools/list",params:{}}),
+      });
+      assert.equal(denied.status,401);
+    }
+    console.log("Independent SDK: approved-code PKCE exchange, token refresh, old-token denial and revocation passed.");
+  }
   console.log("External MCP SDK 1.32.2: real HTTPS discovery, initialize, scoped tools, pending read, replay, polling and cancellation passed.");
 } finally {
   await full.close();

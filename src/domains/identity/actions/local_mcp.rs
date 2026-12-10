@@ -44,6 +44,67 @@ pub async fn admit(actor: u64, org: &str, can_submit: bool) -> laravel::Result<S
     .await?
     .or_abort(409)
 }
+/// Trusted registration boundary for reviewed public clients. No network
+/// metadata fetch, dynamic registration, wildcard redirect or secret issuance.
+pub async fn register_public_client(name: &str, redirects: &[String]) -> laravel::Result<String> {
+    laravel::abort_unless(crate::mcp::local_oauth::enabled(), 404)?;
+    laravel::abort_unless(
+        !name.trim().is_empty()
+            && name.len() <= 100
+            && !name.chars().any(char::is_control)
+            && (1..=8).contains(&redirects.len()),
+        422,
+    )?;
+    let mut seen = std::collections::BTreeSet::new();
+    for redirect in redirects {
+        let url = reqwest::Url::parse(redirect).map_err(|_| laravel::abort(422))?;
+        let scheme_ok = url.scheme() == "https"
+            || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some());
+        laravel::abort_unless(
+            scheme_ok
+                && url.host_str().is_some()
+                && url.as_str() == redirect
+                && redirect.len() <= 2048
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.fragment().is_none()
+                && url.query().is_none()
+                && !redirect.contains('*')
+                && !url.path().eq("/")
+                && seen.insert(redirect),
+            422,
+        )?;
+    }
+    let registered = laravel_rust_oauth::Client::public(name, redirects.iter().cloned()).await?;
+    Ok(registered.client.client_id)
+}
+
+/// Explicit trusted pilot removal. Existing access tokens must no longer map
+/// to an active client/grant. Do not mount this action as a public route.
+pub async fn remove_public_client(client_id: &str) -> laravel::Result<()> {
+    use laravel_rust_oauth::{Client, ClientKind};
+    laravel::abort_unless(crate::mcp::local_oauth::enabled(), 404)?;
+    let client = Client::query()
+        .filter(Client::client_id.eq(client_id))
+        .first()
+        .await?
+        .or_abort(404)?;
+    laravel::abort_unless(client.kind == ClientKind::Public, 404)?;
+    client.remove().await
+}
+
+pub async fn revoke_binding(actor: u64, org: &str) -> laravel::Result<()> {
+    laravel::abort_unless(crate::mcp::local_oauth::enabled(), 404)?;
+    validate_id(org)?;
+    let changed = db::query!(
+        "UPDATE mcp_local_account_bindings SET revoked_at=clock_timestamp()
+        WHERE actor_id={actor} AND organization_id=CAST({org} AS uuid) AND revoked_at IS NULL"
+    )
+    .update()
+    .await?;
+    laravel::abort_unless(changed == 1, 404)
+}
+
 pub async fn current(token_id: i64, ability: &str, resource: &str) -> laravel::Result<Principal> {
     laravel::abort_unless(crate::mcp::local_oauth::enabled(), 404)?;
     // Verify a live OAuth grant, not any personal API token, and the same

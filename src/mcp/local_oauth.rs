@@ -40,15 +40,22 @@ pub fn configure(builder: ApplicationBuilder) -> ApplicationBuilder {
                     .access_token_minutes(15)
                     .refresh_token_idle_days(7)
                     .grant_days(30)
+                    // Keep in sync with fence_local_mcp_grant_admission migration.
                     .max_grants_per_holder(5),
             );
         })
         .with_routing(|routing, _| {
             routing
-                .web(|route| route.middleware(require_local_pilot).group(laravel_rust_oauth::routes))
+                .web(|route| {
+                    route
+                        .middleware(require_local_pilot)
+                        .middleware(laravel::http::middleware::Throttle::per_minute(60).bucket("local-oauth-browser"))
+                        .group(laravel_rust_oauth::routes)
+                })
                 .routes(|route| {
                     route
                         .middleware(require_local_pilot)
+                        .middleware(laravel::http::middleware::Throttle::per_minute(120).bucket("local-oauth-protocol"))
                         .group(laravel_rust_oauth::client_routes)
                 });
         })
@@ -106,7 +113,19 @@ pub async fn require_local_pilot(request: Request, next: Next) -> laravel::Resul
         laravel::abort_unless(client.kind == ClientKind::Public, 400)?;
     }
     let metadata = request.path() == "/.well-known/oauth-authorization-server";
-    let response = next.run(request).await;
+    let browser_page =
+        request.path().starts_with("/oauth/authorize") || request.path().starts_with("/oauth/connections");
+    let mut response = next
+        .run(request)
+        .await
+        .with_header("cache-control", "no-store")
+        .with_header("pragma", "no-cache")
+        .with_header("referrer-policy", "no-referrer");
+    if browser_page {
+        response = response
+            .with_header("x-frame-options", "DENY")
+            .with_header("content-security-policy", "frame-ancestors 'none'");
+    }
     if !metadata || response.status().as_u16() != 200 {
         return Ok(response);
     }

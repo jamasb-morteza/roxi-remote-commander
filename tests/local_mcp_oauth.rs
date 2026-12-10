@@ -13,7 +13,6 @@ use app::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use laravel::testing::prelude::*;
-use laravel_rust_oauth::Client;
 use serde_json::json;
 
 const ORIGIN: &str = "https://roxi.example.invalid";
@@ -80,7 +79,7 @@ async fn local_account_consent_code_refresh_and_mcp(app: Application) -> laravel
     .await?;
     let project = create_project::execute(user.id, &org, "Local project").await?;
     local_mcp::admit(user.id, &org, true).await?;
-    let client = Client::public("Local MCP fixture", [REDIRECT]).await?.client.client_id;
+    let client = local_mcp::register_public_client("Local MCP fixture", &[REDIRECT.into()]).await?;
     app::mcp::tools::read_pilot::register_oauth();
     let metadata = app.get("/.well-known/oauth-authorization-server").await;
     metadata.assert_ok();
@@ -110,9 +109,21 @@ async fn local_account_consent_code_refresh_and_mcp(app: Application) -> laravel
             .with_cookies_from(&login)
             .header("accept", "application/json")
             .await;
-        consent.assert_ok();
+        consent
+            .assert_ok()
+            .assert_header("cache-control", "no-store")
+            .assert_header("x-frame-options", "DENY")
+            .assert_header("referrer-policy", "no-referrer");
         let page = consent.json();
         assert_eq!(page["client"]["name"], "Local MCP fixture");
+        app.post("/oauth/authorize")
+            .with_cookies_from(&login)
+            .with_cookies_from(&consent)
+            .header("sec-fetch-site", "cross-site")
+            .header("accept", "application/json")
+            .json(json!({"authorization":page["authorization"],"scopes":scopes}))
+            .await
+            .assert_status(419);
         let approval = app
             .post("/oauth/authorize")
             .with_cookies_from(&login)
@@ -125,6 +136,7 @@ async fn local_account_consent_code_refresh_and_mcp(app: Application) -> laravel
         assert_eq!(callback.path(), "/callback");
         let fields: std::collections::BTreeMap<_, _> = callback.query_pairs().into_owned().collect();
         assert_eq!(fields.get("state").map(String::as_str), Some("fixture-state"));
+        assert_eq!(fields.get("iss").map(String::as_str), Some(origin.as_str()));
         fields.get("code").expect("authorization code").clone()
     };
     let code = get_code(&["projects.read", "jobs.read", "jobs.submit", "jobs.cancel"]).await;
@@ -146,14 +158,9 @@ async fn local_account_consent_code_refresh_and_mcp(app: Application) -> laravel
     let refresh = tokens["refresh_token"].as_str().unwrap();
     if std::env::var_os("ROXI_QA_MCP_SDK_DIR").is_some() {
         fixture_project::workspace(&user, &org, &project).await?;
+        let full_code = get_code(&["projects.read", "jobs.read", "jobs.submit", "jobs.cancel"]).await;
         let limited_code = get_code(&["projects.read", "jobs.read"]).await;
-        let mut limited_exchange = exchange;
-        limited_exchange[4] = ("code", &limited_code);
-        let limited = app.post("/oauth/token").form(limited_exchange).await;
-        limited.assert_ok();
-        let limited = limited.json();
-        let limited_access = limited["access_token"].as_str().unwrap();
-        let material = WireMaterial::new(access, limited_access);
+        let material = WireMaterial::new(&full_code, &limited_code, &verifier);
         let before = app::domains::quota::actions::request_quota::own_usage(user.id, &org)
             .await?
             .used;
@@ -164,10 +171,6 @@ async fn local_account_consent_code_refresh_and_mcp(app: Application) -> laravel
                 .used,
             before + 1
         );
-        app.post("/oauth/revoke")
-            .form([("client_id", client.as_str()), ("token", limited_access)])
-            .await
-            .assert_ok();
     }
 
     let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_projects","arguments":{}}});
@@ -289,6 +292,129 @@ async fn local_account_consent_code_refresh_and_mcp(app: Application) -> laravel
     Ok(())
 }
 
+#[laravel::test(app=pilot)]
+async fn reviewed_client_provisioning_and_revocation(app: Application) -> laravel::Result<()> {
+    let origin = laravel::config().app.url.clone();
+    let resource = format!("{origin}/api/mcp/projects");
+    let user = User::factory().create().await?;
+    let org = create_organization::execute(
+        user.id,
+        CreateOrganization {
+            name: "Provisioning QA".into(),
+        },
+    )
+    .await?;
+    local_mcp::admit(user.id, &org, false).await?;
+    for bad in [
+        "http://client.example.invalid/callback",
+        "https://client.example.invalid/*",
+        "https://client.example.invalid/callback#fragment",
+        "https://client.example.invalid/callback?query=1",
+        "https://user@client.example.invalid/callback",
+        "http://127.0.0.1/callback",
+    ] {
+        assert!(
+            local_mcp::register_public_client("Rejected", &[bad.into()])
+                .await
+                .is_err()
+        );
+    }
+    // Exercise a registered HTTPS callback without making a network request
+    // to that callback; the returned redirect is inspected in the fixture.
+    let https_redirect = "https://client.example.invalid/oauth/callback";
+    let client =
+        local_mcp::register_public_client("Reviewed test client", &[REDIRECT.into(), https_redirect.into()]).await?;
+
+    app::mcp::tools::read_pilot::register_oauth();
+    let verifier = "r".repeat(64);
+    let url = authorize_url(&origin, &resource, &client, &verifier);
+    let mut deny_url = reqwest::Url::parse(&url).unwrap();
+    let mut params: Vec<_> = deny_url.query_pairs().into_owned().collect();
+    params
+        .iter_mut()
+        .filter(|(k, _)| k == "redirect_uri")
+        .for_each(|(_, v)| *v = https_redirect.into());
+    deny_url.set_query(None);
+    deny_url.query_pairs_mut().extend_pairs(params);
+    let consent = app
+        .get(deny_url.as_str())
+        .acting_as(&user)
+        .header("accept", "application/json")
+        .await;
+    consent.assert_ok();
+    let refused = app
+        .delete("/oauth/authorize")
+        .acting_as(&user)
+        .with_cookies_from(&consent)
+        .json(json!({"authorization":consent.json()["authorization"]}))
+        .await;
+    refused.assert_ok();
+    let callback = reqwest::Url::parse(refused.json()["redirect_to"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        callback.origin().ascii_serialization(),
+        "https://client.example.invalid"
+    );
+    assert_eq!(callback.path(), "/oauth/callback");
+    let values: std::collections::BTreeMap<_, _> = callback.query_pairs().into_owned().collect();
+    assert_eq!(values.get("error").map(String::as_str), Some("access_denied"));
+    assert_eq!(values.get("iss").map(String::as_str), Some(origin.as_str()));
+    assert_eq!(values.get("state").map(String::as_str), Some("fixture-state"));
+    assert!(!values.contains_key("code"));
+    let issue = async || -> String {
+        let consent = app
+            .get(&url)
+            .acting_as(&user)
+            .header("accept", "application/json")
+            .await;
+        consent.assert_ok();
+        let page = consent.json();
+        let answer=app.post("/oauth/authorize").acting_as(&user).with_cookies_from(&consent)
+            .json(json!({"authorization":page["authorization"],"scopes":["projects.read","jobs.read","jobs.submit","jobs.cancel"]})).await;
+        answer.assert_ok();
+        let body = answer.json();
+        let callback = reqwest::Url::parse(body["redirect_to"].as_str().unwrap()).unwrap();
+        let code = callback
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let token = app
+            .post("/oauth/token")
+            .form([
+                ("client_id", client.as_str()),
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", REDIRECT),
+                ("resource", resource.as_str()),
+                ("code", code.as_str()),
+                ("code_verifier", verifier.as_str()),
+            ])
+            .await;
+        token.assert_ok();
+        token.json()["access_token"].as_str().unwrap().to_owned()
+    };
+    let token = issue().await;
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+    let response = app
+        .post("/api/mcp/projects")
+        .header("authorization", format!("Bearer {token}"))
+        .json(&list)
+        .await;
+    response.assert_ok();
+    assert_eq!(response.json()["result"]["tools"].as_array().unwrap().len(), 5);
+    local_mcp::remove_public_client(&client).await?;
+    app.post("/api/mcp/projects")
+        .header("authorization", format!("Bearer {token}"))
+        .json(&list)
+        .await
+        .assert_status(401);
+    app.get(&url).acting_as(&user).await.assert_status(400);
+    local_mcp::revoke_binding(user.id, &org).await?;
+    assert!(local_mcp::binding(user.id).await?.is_none());
+    assert!(local_mcp::admit(user.id, &org, true).await.is_err());
+    Ok(())
+}
+
 #[laravel::test]
 async fn ordinary_application_has_no_local_oauth_endpoints_or_schema(app: Application) -> laravel::Result<()> {
     app.get("/.well-known/oauth-authorization-server")
@@ -311,7 +437,7 @@ impl Drop for WireMaterial {
     }
 }
 impl WireMaterial {
-    fn new(access: &str, limited: &str) -> Self {
+    fn new(full: &str, limited: &str, verifier: &str) -> Self {
         use std::os::unix::fs::DirBuilderExt;
         let directory = std::env::temp_dir().join(format!("roxi-local-oauth-wire-{}", uuid::Uuid::new_v4()));
         std::fs::DirBuilder::new().mode(0o700).create(&directory).unwrap();
@@ -321,12 +447,12 @@ impl WireMaterial {
             "-----BEGIN CERTIFICATE-----\n{}\n-----END CERTIFICATE-----\n",
             base64::engine::general_purpose::STANDARD.encode(cert.cert.der().as_ref())
         );
+        let approved = serde_json::to_vec(&json!({"full":full,"limited":limited,"verifier":verifier})).unwrap();
         for (name, bytes) in [
             ("mcp-cert.der", cert.cert.der().as_ref()),
             ("mcp-key.der", cert.signing_key.serialize_der().as_slice()),
             ("ca.pem", pem.as_bytes()),
-            ("access.token", access.as_bytes()),
-            ("readonly.token", limited.as_bytes()),
+            ("approved-codes.json", approved.as_slice()),
         ] {
             std::fs::write(material.0.join(name), bytes).unwrap();
         }
