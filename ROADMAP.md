@@ -1,6 +1,6 @@
 # Roxi Remote Commander — Roadmap
 
-Primary P0 product gate: concurrent independent developers/AI clients/projects on one shared host with resource governance and scoped observability. See ADR-0004 and ADR-0005.
+Primary P0 product gate: concurrent independent developers/AI clients/projects on one shared host with scoped resource observability, capacity management and request-count quota. See ADR-0004, ADR-0005 and ADR-0006.
 
 ## Internal Alpha — v0.1.0-alpha.1 (P0 release train)
 
@@ -65,13 +65,16 @@ Status reconciliation (2026-12-10, source `dd7212c`): checked items denote compl
   - [ ] Verify concurrent independent clients, revocation and cross-tenant denial; publish only tools whose operation and security gates have passed.
   - [ ] Initial 16-tool target: list_devices, get_system_info, start_process, read_process_output, interact_with_process, kill_process, list_processes, read_file, write_file, edit_file, list_directory, create_directory, move_file, start_search, get_search_results, stop_search. Names are target contracts, not a claim of implemented compatibility.
 - [ ] ALPHA-08 (P0): Resource Limits and Worker Isolation (RC-06B/C/D, RC-07B).
-  - [x] ALPHA-08A: bounded rootless local sandbox lifecycle, two cross-process per-UID slots, crash fences, disk/memory reserve, exact local image identity, runtime cleanup checks and bounded capture; real cgroup v2 CPU throttling, PID denial, memory OOM counter, tmpfs capacity, timeout and independent cancellation acceptance. Full isolation gate explicitly rejects missing I/O delegation and persistent storage quotas. No network dispatch enabled.
+  - [x] ALPHA-08A: bounded rootless local sandbox lifecycle, two cross-process per-UID slots, crash fences, disk/memory reserve, exact local image identity, runtime cleanup checks and bounded capture; real cgroup v2 CPU throttling, PID denial, memory OOM counter, tmpfs capacity, timeout and independent cancellation acceptance. Historical pilot full-isolation check rejects missing I/O delegation and persistent storage quotas; this is not the revised product quota requirement (ADR-0006). No network dispatch enabled.
   - [x] ALPHA-08B: opt-in native read/search subprocess backend integrated with the scoped supervisor and loopback managed Daemon pilot; user systemd cgroup v2 limits verified by parent, Landlock ABI 4 and seccomp allowlist before GO, SCM_RIGHTS pinned directory and Store lock handoff, reaping and empty-scope verification, cancellation and real parent-crash/unknown journal acceptance. 54 regular native tests, 3 real fault tests, 1 isolated supervisor test, 1 real managed mTLS integration and 22 server regression tests passed. Production and arbitrary remote operations remain disabled.
-  - [ ] ALPHA-08C: delegated I/O controller and verified device rate limits, persistent project storage quotas and explicit writable workspace policy; no production writes or terminal execution without enforcement.
-  - [ ] ALPHA-08D: measured concurrent workload fairness, resource monitoring overhead and stalled-worker/revocation acceptance; close ALPHA-06B.3 dependencies only with evidence.
+  - [ ] ALPHA-08C: Request-count Quota and Usage Accounting (P0), replacing the earlier disk/I/O quota requirement per product-owner clarification on 2026-12-10; see ADR-0006.
+    - [ ] Define authenticated billable/countable request boundary, configurable scope and time window, exact-once counting for logical retries, atomic concurrent admission and durable usage records.
+    - [ ] Expose used/remaining/reset and request-quota denial separately from host capacity, rate limiting, authorization and worker failures; verify cross-tenant isolation, concurrent requests, reset boundaries and retry/replay.
+    - [ ] Keep CPU/RAM/disk/I/O measurements independent from quota; do not require filesystem quotas or delegated I/O throttling as product-quota acceptance.
+  - [ ] ALPHA-08D: measured concurrent workload fairness, host/client capacity estimates, resource monitoring overhead and stalled-worker/revocation acceptance; close ALPHA-06B.3 dependencies only with evidence.
   - [x] Native Rust read/search workers and local rootless sandbox pilot: OS-backed CPU/RAM/swap/PID/runtime limits, bounded output, network restrictions, host admission and disk reserve; real cgroup enforcement evidence for Podman, native kernel readback and confinement probes (ALPHA-08A/B).
-  - [ ] Complete writable workspace policy, I/O/storage enforcement, native stress evidence and production workload acceptance (ALPHA-08C/D).
-  - [ ] Prove actual enforcement and fair concurrency under bounded measured workloads; no uncontrolled stress on shared hosts. This is a prerequisite for enabling remote writes and terminal execution, not a later cleanup task.
+  - [ ] Complete writable workspace confinement and safe execution policy, native bounded workload evidence and production acceptance (ALPHA-05/08D/10). Hardware limits are separate operator-selected safeguards, not request quota or mandatory filesystem-quota provisioning.
+  - [ ] Prove operation-specific isolation, safe lifecycle, configured safety controls and fair concurrency under bounded measured workloads before enabling remote writes and terminal execution. Do not equate missing optional I/O/storage limits with request-quota exhaustion.
 
 ### Phase 3 — Observability and acceptance
 
@@ -79,6 +82,7 @@ Status reconciliation (2026-12-10, source `dd7212c`): checked items denote compl
   - [x] Local host/cgroup sampler and bounded history/alerts, diagnostic per-worker samples, scoped central monitoring and job result pages, scheduled retention and 24h rollups (RC-06D.1/2a, RC-09A.1, RC-11A.1–3). Production per-worker telemetry and live history acceptance remain open.
   - [ ] Production telemetry with authenticated profile scope, per-worker CPU/RAM/disk/I/O, active process/job views, request/result history, latency/error details, redaction, retention and audit attribution.
   - [ ] Verify history, reconnect gaps, tenant isolation and monitoring overhead with real workload measurements.
+  - [ ] Show host total/free resources, per-client/profile/worker consumption, active/queued workload and measured capacity estimates (confidence and workload assumptions visible); distinguish connected clients from concurrent executing jobs. Never derive request quota from these metrics.
 - [ ] ALPHA-10 (P0): Security and Integration Acceptance (cross-cutting RC gates).
   - [x] Isolated PostgreSQL test runner and OpenSSL 4-compatible expired TLS certificate fixture (dd7212c); full current regression remains open.
   - [x] Recorded scoped read/search pilot security and fault acceptance: session/grant fencing, explicit consent, replay, independent cancellation, confinement and crash-to-Unknown recovery (ALPHA-06B.2/08B). In-flight revocation, writable/terminal policy and production acceptance remain open.
@@ -97,7 +101,7 @@ Status reconciliation (2026-12-10, source `dd7212c`): checked items denote compl
 
 ### Execution policy and release criteria
 
-Start with ALPHA-01, then ALPHA-02 and ALPHA-03. Phase 2 work may proceed in parallel but ALPHA-06/08 and operation-specific ALPHA-10 security gates must precede activation of ALPHA-04/05/07 capabilities. Do not bypass disabled production execution or exposure gates. Each milestone records actual tests, limitations and commit evidence; commit/push scoped changes on main without creating worktrees unless explicitly requested. Release requires working HTTPS panel, browser enrollment, external mTLS, approved remote operations, real MCP, independent accounts/workers, enforced resource limits, durable recovery, audit, and tested installer/rollback. ALPHA-12 records pilot acceptance after controlled release; any failure can stop rollout.
+Start with ALPHA-01, then ALPHA-02 and ALPHA-03. Phase 2 work may proceed in parallel but ALPHA-06/08 and operation-specific ALPHA-10 security gates must precede activation of ALPHA-04/05/07 capabilities. Do not bypass disabled production execution or exposure gates. Each milestone records actual tests, limitations and commit evidence; commit/push scoped changes on main without creating worktrees unless explicitly requested. Release requires working HTTPS panel, browser enrollment, external mTLS, approved remote operations, real MCP, independent accounts/workers, enforced resource limits, durable recovery, audit, request-count quota acceptance, and tested installer/rollback. ALPHA-12 records pilot acceptance after controlled release; any failure can stop rollout.
 
 Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing, public signup, HA/multi-region, marketplace, full 33-tool compatibility and advanced autoscaling. Do not defer security or isolation requirements to post-Alpha.
 
@@ -172,10 +176,10 @@ Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing
       - [x] Scoped hierarchical admission, durable read/search execution and bounded native workers in explicit managed development pilot (ALPHA-06A/B.1/B.2, ALPHA-08B). Parent remains open for measured production workload fairness and acceptance.
   - [ ] RC-06C (P0): OS isolation, resource enforcement (CPU/RAM/swap/PIDs/I/O/storage) and workspace conflict coordination.
     - [x] RC-06C.1: Read-only cgroup capability/limit inspection, canonical-root overlap probe and real transient CPU/RAM/swap/PID setting readback.
-    - [ ] RC-06C.2: Delegated I/O, storage quota, isolated OS identity/sandbox, verified runtime enforcement and workspace leases.
+    - [ ] RC-06C.2: Isolated OS identity/sandbox, workspace leases, writable confinement and verified configured safety controls; I/O/storage metrics under RC-06D, optional operator hardware controls are not product quota (ADR-0006).
       - [x] RC-06C.2a: Actual rootless Podman read-only fixture isolation and kernel resource readback; I/O and write/quota gates remain.
       - [x] RC-06C.2b: Actual local rootless sandbox runner with pinned image, readonly workspace, bounded memory/CPU/PIDs/runtime/output; I/O/quota not verified.
-      - [x] Bounded rootless lifecycle and real kernel enforcement (ALPHA-08A); confined native read/search workers, pinned FD handoff and crash recovery (ALPHA-08B). I/O, persistent storage quotas and writable policy remain open.
+      - [x] Bounded rootless lifecycle and real kernel enforcement (ALPHA-08A); confined native read/search workers, pinned FD handoff and crash recovery (ALPHA-08B). Historical I/O/storage enforcement was not verified; revised requirements in ADR-0006 separate optional host protection from request quota. Writable isolation remains open.
   - [ ] RC-06D (P0): Native Rust resource sampler, per-job/worker/project accounting, bounded telemetry spool and alerts.
     - [x] RC-06D.1: Real own-cgroup and host disk/memory sampler, bounded local SQLite history/batches, threshold alerts and CLI.
     - [ ] RC-06D.2: Dedicated per-worker/job accounting, persistent collector, scoped telemetry transport and overhead tests.

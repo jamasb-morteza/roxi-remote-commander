@@ -36,3 +36,6 @@ See `docs/agent/rc-06-11-integration-progress.md`. Actual read-only rootless san
 
 ## Signed read-only pilot and local execution
 See `docs/agent/rc-07-09-read-pilot.md` for evidence. The actual Agent library now joins the actual test Gateway, independent account controls run over a local UID-checked Unix socket, and local Podman execution has bounded read-only pilot semantics. Native device-signed read intents use durable PostgreSQL consent/leases, SQLite receipts and private result pages. General remote command/write, public transport, mTLS/OAuth, OS I/O/quota and real workload governance remain release gates. Native scheduler fences expired read leases.
+
+## Request quota and resource observability (2026-12-10)
+ADR-0006 supersedes conflicting historical hardware-quota requirements. Request quota is a count of logical authorized operations in a configured window. CPU, RAM, disk and I/O are observability/capacity inputs only, not request billing or allowance. Existing operation-specific isolation and independent operator safety controls remain applicable. Historical filesystem-quota and I/O-throttling release requirements are not product-quota gates.

@@ -55,3 +55,6 @@ All project-owned backend workers, queue consumers, scheduler tasks and device a
 
 ## Shared-host resource governance (mandatory)
 Follow ADR-0004 and ADR-0005. Support simultaneous independent accounts/projects/users on one host with fair bounded Rust worker pools, OS-backed resource limits, scoped logs and real-time/historical resource monitoring. No global serialization or implicit project selection. Distinguish disk space from I/O. Verify enforcement, tenant isolation and monitor overhead before closing milestones. Do not run uncontrolled resource stress tests on shared development infrastructure.
+
+## Request quota versus capacity (mandatory)
+Follow ADR-0006, which supersedes conflicting quota requirements in ADR-0005 and historical acceptance reports. Product quota counts logical authorized requests only; never convert CPU/RAM/disk/I/O usage into quota. Resource metrics support monitoring and capacity planning; optional operator safety limits and operation-specific isolation remain independent. Do not require filesystem project quotas or cgroup I/O throttling to implement request quota. Report quota exhaustion separately from resource capacity, authorization and throttling. Develop on joolio-dev; do not modify the laptop checkout unless explicitly requested.
