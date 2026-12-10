@@ -281,3 +281,195 @@ async fn job_request_panel_enforces_membership_and_explicit_grants(app: Applicat
     assert_eq!(list_intents::execute(a.id, &o, &p).await?[0].state, "cancelled");
     Ok(())
 }
+
+#[laravel::test]
+async fn request_quota_counts_only_admitted_logical_requests_and_is_account_scoped(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::{
+            actions::{cancel_intent, create_intent},
+            dto::intent::{CreateIntent, Operation},
+        },
+        quota::actions::request_quota,
+    };
+    let a = User::factory().create().await?;
+    let b = User::factory().create().await?;
+    let outsider = User::factory().create().await?;
+    let o = org(&a, "Quota A").await?;
+    let other = org(&a, "Quota B").await?;
+    member(&o, &b).await?;
+    let p = create_project::execute(a.id, &o, "P").await?;
+    let q = create_project::execute(a.id, &o, "Q").await?;
+    let w = create_workspace::execute(a.id, &o, &p, "W").await?;
+    let x = create_workspace::execute(a.id, &o, &q, "X").await?;
+    let d = device(&o, &"71".repeat(32)).await?;
+    let binding = manage_binding::create(a.id, &o, &p, &w, &d, "/opt/quota-a").await?;
+    let second = manage_binding::create(a.id, &o, &q, &x, &d, "/opt/quota-b").await?;
+    for (project, binding) in [(&p, &binding), (&q, &second)] {
+        manage_grant::set(a.id, &o, project, binding, &a.id.to_string(), "read").await?;
+    }
+    manage_member::set(a.id, &o, &p, &b.id.to_string(), "developer").await?;
+    manage_grant::set(a.id, &o, &p, &binding, &b.id.to_string(), "read").await?;
+    let input = |binding: &str, n: u64| CreateIntent {
+        binding_id: binding.into(),
+        request_id: format!("12345678-4321-4321-8321-{n:012x}"),
+        operation: Operation::ReadFile {
+            path: "src/lib.rs".into(),
+        },
+    };
+    let initial = request_quota::own_usage(a.id, &o).await?;
+    assert_eq!((initial.used, initial.remaining), (0, None));
+    assert!(request_quota::own_usage(outsider.id, &o).await.is_err());
+    assert!(request_quota::configure(&o, outsider.id, Some(3), "day").await.is_err());
+    assert!(request_quota::configure(&o, a.id, Some(-1), "day").await.is_err());
+    assert!(request_quota::configure(&o, a.id, Some(2), "hour").await.is_err());
+    request_quota::configure(&o, a.id, Some(2), "day").await?;
+    assert!(
+        create_intent::execute(outsider.id, &o, &p, input(&binding, 1))
+            .await
+            .is_err()
+    );
+    let mut invalid = input(&binding, 1);
+    invalid.operation = Operation::ReadFile {
+        path: "../secret".into(),
+    };
+    assert!(create_intent::execute(a.id, &o, &p, invalid).await.is_err());
+    let first = create_intent::execute(a.id, &o, &p, input(&binding, 1)).await?;
+    assert_eq!(
+        create_intent::execute(a.id, &o, &p, input(&binding, 1)).await?.id,
+        first.id
+    );
+    let mut mismatch = input(&binding, 1);
+    mismatch.operation = Operation::ReadFile { path: "other".into() };
+    assert_eq!(
+        create_intent::execute(a.id, &o, &p, mismatch)
+            .await
+            .unwrap_err()
+            .status()
+            .as_u16(),
+        409
+    );
+    create_intent::execute(a.id, &o, &q, input(&second, 2)).await?;
+    let usage = request_quota::own_usage(a.id, &o).await?;
+    assert_eq!((usage.used, usage.remaining), (2, Some(0)));
+    let err = create_intent::execute(a.id, &o, &q, input(&second, 3))
+        .await
+        .unwrap_err();
+    assert_eq!(err.status().as_u16(), 429);
+    assert!(err.to_string().contains("request_quota_exhausted"));
+    // Replays still succeed when quota is exhausted; cancellation does not refund.
+    cancel_intent::execute(a.id, &o, &p, &first.id).await?;
+    assert_eq!(
+        create_intent::execute(a.id, &o, &p, input(&binding, 1)).await?.id,
+        first.id
+    );
+    assert_eq!(request_quota::own_usage(a.id, &o).await?.used, 2);
+    create_intent::execute(b.id, &o, &p, input(&binding, 1)).await?;
+    assert_eq!(request_quota::own_usage(b.id, &o).await?.used, 1);
+    assert_eq!(request_quota::own_usage(a.id, &other).await?.used, 0);
+    let path = format!("/organizations/{o}/projects/{q}/jobs");
+    let denied = input(&second, 4);
+    app.post(&path)
+        .acting_as(&a)
+        .form([
+            ("binding_id", denied.binding_id.as_str()),
+            ("request_id", denied.request_id.as_str()),
+            ("path", "src/lib.rs"),
+        ])
+        .await
+        .assert_status(429);
+    app.get(&path).acting_as(&a).await.assert_ok();
+    assert_eq!(request_quota::own_usage(a.id, &o).await?.used, 2);
+    request_quota::configure(&o, a.id, None, "week").await?;
+    assert_eq!(request_quota::own_usage(a.id, &o).await?.remaining, None);
+    create_intent::execute(a.id, &o, &q, input(&second, 3)).await?;
+    assert_eq!(request_quota::own_usage(a.id, &o).await?.used, 3);
+    request_quota::configure(&o, a.id, Some(0), "month").await?;
+    assert_eq!(request_quota::own_usage(a.id, &o).await?.remaining, Some(0));
+    Ok(())
+}
+
+#[laravel::test]
+async fn request_quota_calendar_windows_use_utc_and_existing_ledger(_app: Application) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::{
+            actions::create_intent,
+            dto::intent::{CreateIntent, Operation},
+        },
+        quota::{actions::request_quota, dto::usage::Usage},
+    };
+    let a = User::factory().create().await?;
+    let o = org(&a, "Calendar").await?;
+    let p = create_project::execute(a.id, &o, "P").await?;
+    let w = create_workspace::execute(a.id, &o, &p, "W").await?;
+    let d = device(&o, &"72".repeat(32)).await?;
+    let binding = manage_binding::create(a.id, &o, &p, &w, &d, "/opt/calendar").await?;
+    manage_grant::set(a.id, &o, &p, &binding, &a.id.to_string(), "read").await?;
+    let j = create_intent::execute(
+        a.id,
+        &o,
+        &p,
+        CreateIntent {
+            binding_id: binding,
+            request_id: "12345678-4321-4321-8321-000000000001".into(),
+            operation: Operation::ReadFile {
+                path: "README.md".into(),
+            },
+        },
+    )
+    .await?;
+    let id = &j.id;
+    db::query!("UPDATE remote_job_intents SET created_at='2026-12-06T23:59:59.999999Z' WHERE id=CAST({id} AS uuid)")
+        .update()
+        .await?;
+    let actor = a.id;
+    for (window, at, used, start, end) in [
+        (
+            "day",
+            "2026-12-06T23:59:59.999999Z",
+            1,
+            "2026-12-06T00:00:00Z",
+            "2026-12-07T00:00:00Z",
+        ),
+        (
+            "day",
+            "2026-12-07T00:00:00Z",
+            0,
+            "2026-12-07T00:00:00Z",
+            "2026-12-08T00:00:00Z",
+        ),
+        (
+            "week",
+            "2026-12-07T00:00:00Z",
+            0,
+            "2026-12-07T00:00:00Z",
+            "2026-12-14T00:00:00Z",
+        ),
+        (
+            "month",
+            "2026-12-31T23:59:59Z",
+            1,
+            "2026-12-01T00:00:00Z",
+            "2027-01-01T00:00:00Z",
+        ),
+        (
+            "month",
+            "2027-01-01T00:00:00Z",
+            0,
+            "2027-01-01T00:00:00Z",
+            "2027-02-01T00:00:00Z",
+        ),
+    ] {
+        request_quota::configure(&o, actor, Some(5), window).await?;
+        let usage: Usage = db::query!(
+            "SELECT * FROM roxi_request_quota_snapshot(CAST({o} AS uuid),{actor},CAST({at} AS timestamptz))"
+        )
+        .select_one_as()
+        .await?
+        .unwrap();
+        assert_eq!((usage.used, usage.remaining), (used, Some(5 - used)));
+        assert_eq!((usage.window_start.as_str(), usage.resets_at.as_str()), (start, end));
+    }
+    Ok(())
+}

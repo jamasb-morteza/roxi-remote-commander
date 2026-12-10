@@ -19,12 +19,20 @@ export default function JobIntents({
     bindings,
     intents,
     canSubmit,
+    requestQuota,
 }: {
     organizationId: string;
     project: { id: string; name: string };
     bindings: Binding[];
     intents: Intent[];
     canSubmit: boolean;
+    requestQuota: {
+        request_limit: number | null;
+        used: number;
+        remaining: number | null;
+        window_unit: 'day' | 'week' | 'month';
+        resets_at: string;
+    } | null;
 }) {
     const base = '/organizations/' + organizationId + '/projects/' + project.id;
     const form = useForm({ binding_id: '', path: '', request_id: '' });
@@ -45,6 +53,35 @@ export default function JobIntents({
                     remote execution is disabled. Cancelling a request does not terminate any running process.
                 </p>
             </div>
+            {requestQuota && (
+                <Card>
+                    <CardHeader>
+                        <CardTitle>Request quota</CardTitle>
+                        <CardDescription>Account usage across this organization. Independent of machine resources.</CardDescription>
+                    </CardHeader>
+                    <CardContent className="space-y-2 text-sm">
+                        <p>
+                            {requestQuota.used.toLocaleString()} used ·{' '}
+                            {requestQuota.request_limit === null
+                                ? 'Unlimited'
+                                : `${requestQuota.remaining?.toLocaleString()} remaining`}
+                        </p>
+                        {requestQuota.request_limit !== null && (
+                            <p>Limit: {requestQuota.request_limit.toLocaleString()}</p>
+                        )}
+                        <p className="text-muted-foreground">
+                            Resets {new Date(requestQuota.resets_at).toLocaleString(undefined, { timeZone: 'UTC' })} UTC
+                            {' '}({requestQuota.window_unit})
+                        </p>
+                        {requestQuota.remaining === 0 && (
+                            <p role="status" className="text-destructive">
+                                Request quota exhausted. New requests are denied until the reset or a policy change.
+                                Existing request retries do not consume additional quota.
+                            </p>
+                        )}
+                    </CardContent>
+                </Card>
+            )}
             <Card>
                 <CardHeader>
                     <CardTitle>New read request</CardTitle>

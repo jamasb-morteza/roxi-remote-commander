@@ -195,7 +195,7 @@ case "$mode" in
         assert_env
         [[ -L "$BASE/current" && -x "$BASE/current/roxi-remote-commander" ]] || fail "No active release."
         case "$1" in
-            roxi:user:create|roxi:user:approve-local|roxi:user:verify|roxi:user:admin)
+            roxi:user:create|roxi:user:approve-local|roxi:user:verify|roxi:user:admin|roxi:quota:set)
                 [[ $# -eq 1 && -t 0 && -t 1 ]] || fail "Interactive terminal required."
                 exec systemd-run --quiet --wait --pty --collect --property=User=roxi_commander_web --property=Group=roxi_commander_web --property=WorkingDirectory="$BASE/current" --property=EnvironmentFile="$ENV_FILE" --property=UMask=0077 "$BASE/current/roxi-remote-commander" "$@"
                 ;;

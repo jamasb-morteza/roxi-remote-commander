@@ -295,3 +295,24 @@ Live public ingress, real systemd user-manager/linger startup on the target
 agent host, actual reboot, and concurrent enrollment alongside an externally
 connected device remain acceptance work. Production remote execution and
 public MCP remain disabled.
+
+
+## ALPHA-08C — Request-count quota rollout (staged, not activated)
+
+The quota migration adds `request_quota_policies`, an intent ledger index and two invoker-rights PostgreSQL functions. It does not impose a new finite default limit or read machine metrics. The prior source also contains the managed-read lease migration; review the full forward migration list before any production upgrade. Do not enable managed remote execution, new transport role privileges, or public MCP as part of this rollout.
+
+Use the existing staged release/verified-backup flow. After the reviewed forward migrations and before activating the new web release, a DBA must execute `deploy/sql/request-quota-web-grants.sql` as schema owner using the exact production database/port, for example:
+
+```bash
+sudo -u postgres psql -h /var/run/postgresql -p 5432 -v dbname=roxi_remote_commander -f deploy/sql/request-quota-web-grants.sql
+```
+
+The script grants the existing web role policy-table and function access only. The transport role receives no quota privileges. Verify web-role access, the intended PostgreSQL READ COMMITTED isolation, health, authenticated own-usage page and limited disposable/authorized pilot account admission before declaring production acceptance. The previous binary can run against the additive schema, but will not enforce this policy; rollback must keep operational admission disabled or otherwise prevent bypass. Do not delete the ledger or drop migrations to roll back.
+
+After activating the reviewed release, a trusted deployment operator can configure an existing verified account:
+
+```bash
+sudo ./deploy/scripts/install-alpha-web.sh console roxi:quota:set
+```
+
+Enter organization UUID, numeric user ID, request count (0..1,000,000,000 or `unlimited`) and UTC window (`day`, `week`, `month`), then confirm. The limit covers all projects for that account in the chosen organization. Verify the signed-in Job Requests page shows Used, Remaining and Reset. An exact accepted retry remains valid even when exhausted. The operation has no CPU/RAM/Disk/I/O parameters.

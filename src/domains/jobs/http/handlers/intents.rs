@@ -19,6 +19,11 @@ pub async fn show(
 ) -> laravel::Result<Page> {
     let intents = list_intents::execute(user.id, &org, &project).await?;
     let detail = crate::domains::projects::actions::show_project::execute(user.id, &org, &project).await?;
+    let request_quota = if user.email_verified_at.is_some() {
+        Some(crate::domains::quota::actions::request_quota::own_usage(user.id, &org).await?)
+    } else {
+        None
+    };
     let actor = user.id.to_string();
     let bindings: Vec<_> = detail
         .bindings
@@ -27,7 +32,7 @@ pub async fn show(
         .collect();
     Ok(inertia::render(
         "JobIntents",
-        props! {organizationId=>org,project=>detail.project,bindings=>bindings,intents=>intents,canSubmit=>user.email_verified_at.is_some()},
+        props! {organizationId=>org,project=>detail.project,bindings=>bindings,intents=>intents,requestQuota=>request_quota,canSubmit=>user.email_verified_at.is_some()},
     ))
 }
 pub async fn store(

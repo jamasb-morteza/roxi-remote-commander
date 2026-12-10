@@ -17,3 +17,13 @@ GRANT USAGE ON SCHEMA public TO roxi_commander_web;
 GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO roxi_commander_web;
 GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO roxi_commander_web;
 REVOKE INSERT, UPDATE, DELETE ON TABLE migrations FROM roxi_commander_web;
+-- Existing deployments use request-quota-web-grants.sql after the migration.
+-- Fresh role provisioning may happen before or after it.
+DO $quota$
+BEGIN
+    IF to_regprocedure('public.roxi_request_quota_lock(uuid,bigint)') IS NOT NULL THEN
+        GRANT EXECUTE ON FUNCTION public.roxi_request_quota_lock(uuid,bigint),
+            public.roxi_request_quota_snapshot(uuid,bigint,timestamptz) TO roxi_commander_web;
+    END IF;
+END
+$quota$;
