@@ -8,48 +8,59 @@ Goal: an invitation-only Linux-first company pilot for real developer/AI-client 
 
 Baseline (2026-12-08, commit `a0c33bb`): production database and 16 migrations provisioned on joolio-dev (192.168.50.73); private PKI and isolated Managed Transport active on loopback 18741/18742; local TLS 1.3 hostname validation and rejection of missing client certificates passed. Production web panel, external ingress, end-to-end enrollment, operational remote MCP tools and sustained acceptance remain open. Development web remains on 18740. Do not enable remote execution merely to unblock a release gate.
 
+Status reconciliation (2026-12-10, source `dd7212c`): checked items denote completed implementation or explicitly bounded acceptance, not unrestricted production readiness. Evidence: `docs/deployment/alpha-external-ingress.md`, `docs/deployment/alpha-web-production.md`, `docs/acceptance/alpha-06b-managed-read-pilot.md`, `docs/acceptance/alpha-08a-rootless-worker-lifecycle.md`, `docs/acceptance/alpha-08b-native-isolated-read-workers.md`. Both repositories and remote main were at dd7212c; active web release alpha01-d33d1c9, HTTPS /up 200, web/worker/scheduler/transport and laptop user Agent service active. Historical test evidence reviewed, not rerun. No production execution enabled.
+
 ### Phase 1 — Deploy and connect
 
 - [ ] ALPHA-01 (P0): Production Web Deployment (RC-03/04A/11).
   - [x] Separate production web, queue and scheduler services, configuration, secrets, runtime identity and writable state; preserve development services and database isolation. Operator activated release 147b93e and applied migration 17; all Alpha services active.
-  - [ ] Build release backend and frontend assets; verify health, migration status, local account registration/login and administrator verification; optional Google login and One Tap are blocked by upstream JWKS HTTP 403.
-  - [ ] Configure public HTTPS for `commander.roxivia.ir` through existing CaddyUI; verify session/CSRF, trusted proxy boundaries and restart/rollback.
+  - [x] Build release backend/frontend assets and verify deployed health and migration status: alpha01-d33d1c9 manifest validated, all 19 migrations recorded applied in ALPHA-03C, HTTPS /up 200 rechecked on 2026-12-10.
+  - [ ] Complete live local account registration/login and administrator verification acceptance; optional Google login and One Tap remain blocked by upstream JWKS HTTP 403.
+  - [x] Configure HTTPS for `commander.roxivia.ir` through existing CaddyUI; deployed HTTPS /up 200 and bootstrap verified from LAN.
+  - [ ] Complete live session/CSRF, trusted proxy negative probes, external HTTPS acceptance and rollback/restart verification.
   - [x] Implementation/preflight: dedicated service units and runtime identity, restricted PostgreSQL role template, root-only versioned deployment and rollback scripts, production registration gate and CLI account provisioning, exact proxy/host policy, isolated frontend build and deployment runbook. Targeted Rust regression: 10 passed (4 unit, 6 identity/organization); TypeScript and frontend build passed, all 28 manifest-referenced files present.
   - [x] Google-only implementation: official GIS button + One Tap, explicitly invited accounts only, pinned Google subject, RS256 signature verification using fixed Google JWKS, authoritative verified email, nonce and atomic replay denial, disabled password/email-verification routes, optional Resend mode, forward-only migration. 15 targeted Rust tests passed; production migration applied, live provider acceptance remains open.
   - [x] Local password registration/login without SMTP or Google: explicit local mode, no fake verification links, manual operator identity verification with password rotation, protected workspace creation, optional Google UI and actionable provider error. 16 targeted tests passed. No new migration.
-  - [ ] Live acceptance: production release e55b5c7 activated, HTTPS /up returned 200 and web/worker/scheduler/managed transport active. Local password registration/login and operator admin CLI implemented, form submit fixed; operator account completion and rollback evidence still need confirmation. Google JWKS remains unavailable (HTTP 403); optional and not a local-auth dependency.
+  - [ ] Complete remaining deployment acceptance checklist in docs/deployment/alpha-web-production.md, including live account/session checks, queue probe and rollback; current release and health recorded above.
 - [ ] ALPHA-02 (P0): Zero-Touch Agent Enrollment (RC-04B/C/E, RC-06A.3).
-  - [x] ALPHA-02A: browser-link pairing and signed status polling. Ten-minute single-use approval, separate claim/status proofs, verified account and explicit organization selection, terminal fingerprint comparison, bounded client polling and local cancellation, HTTPS-only production opt-in, anonymous pending enrollment cap and abandoned-request pruning. Implemented without schema changes; 24 targeted Rust tests passed (8 unit, 6 profiles, 3 credentials, 5 native maintenance, 2 TLS agent fixtures). Production feature remains off pending live acceptance.
-  - [x] ALPHA-02B implementation: authenticated WebPKI discovery of validated public Root CA and distinct issuer/gateway origins; locally generated CSR digest signed before browser approval; atomic enrollment claim and exact initial certificate authorization; native issuer signs and agent verifies/imports/activates certificate. Existing renewal/replay lane retained. Migration 18 adds immutable-at-application-level enrollment commitment. Production migration, external ingress and live enrollment acceptance remain open.
+  - [x] ALPHA-02A: browser-link pairing and signed status polling. Ten-minute single-use approval, separate claim/status proofs, verified account and explicit organization selection, terminal fingerprint comparison, bounded client polling and local cancellation, HTTPS-only production opt-in, anonymous pending enrollment cap and abandoned-request pruning. Implemented without schema changes; 24 targeted Rust tests passed (8 unit, 6 profiles, 3 credentials, 5 native maintenance, 2 TLS agent fixtures). Historical implementation gate: superseded by ALPHA-03C controlled production enrollment activation.
+  - [x] ALPHA-02B implementation: authenticated WebPKI discovery of validated public Root CA and distinct issuer/gateway origins; locally generated CSR digest signed before browser approval; atomic enrollment claim and exact initial certificate authorization; native issuer signs and agent verifies/imports/activates certificate. Existing renewal/replay lane retained. Migration 18 adds immutable-at-application-level enrollment commitment. Production migration and first LAN enrollment subsequently accepted in ALPHA-03C; genuine off-LAN acceptance remains open.
   - [x] ALPHA-02C implementation: atomic private local enrollment journal, signed exact managed claim receipt replay (24h, no approval extension), signed pre-claim cancellation, explicit original-owner reapproval of expired never-issued initial CSR, retry/resume after lost responses or restart, bounded same-UID daemon enrollment tasks without stopping existing profiles, standalone checksum-verified Linux user-service installer with explicit startup/linger. Migration 19 adds claimed-device receipt and cancellation state. Live multi-device and reboot acceptance remains open.
-  - [ ] Complete `roxi-agent connect`: native key generation, browser approval, signed polling/claim, verified root bootstrap, CSR and automatic certificate installation implemented in ALPHA-02A/B. Durable claim recovery and user service implemented in ALPHA-02C. Explicit connection enablement and real external/boot acceptance remain open under ALPHA-03 and the Alpha release gates.
-  - [ ] Headless enrollment, independent multi-account/profile selection, background user service setup and clear cancel/expiry/retry behavior.
-  - [ ] Test expired/replayed codes, wrong account, cross-tenant claim, invalid signature, untrusted TLS, concurrent claims and partial enrollment recovery; test actual CLI/browser/issuer/gateway path.
+  - [x] Complete `roxi-agent connect` implementation and first real LAN acceptance: browser approval, signed claim, verified root bootstrap, CSR, certificate installation via connect-resume, explicit profile connection and authenticated heartbeat. Evidence: c0f3f4e / ALPHA-03C; off-LAN, reboot and multi-device acceptance remain open.
+  - [x] Install and enable background Agent user service with linger on morteza-omarchi; controlled Agent restart and automatic reconnect accepted (c0f3f4e); active service rechecked 2026-12-10.
+  - [ ] Complete headless enrollment and live independent multi-account/profile enrollment, actual reboot and concurrent recovery acceptance; cancel/expiry/retry implementation and user service already covered by ALPHA-02A/C.
+  - [x] First actual CLI/browser/issuer/gateway path and partial claim recovery on LAN (ALPHA-03C).
+  - [ ] Complete the full enrollment negative/concurrent/recovery acceptance matrix on the deployed path; existing targeted tests cover expired/replayed claims, account binding, signatures, tenant boundaries and recovery, but do not replace production acceptance.
 - [ ] ALPHA-03 (P0): Edge and External Connectivity (RC-04C.2e.2, RC-05.2).
   - [x] ALPHA-03A implementation/preflight: confirmed public/internal DNS, native certificate SANs and CaddyUI shared HTTPS SNI support; added dedicated LAN-only socket-activated relays, exact proxy-source nft/UFW restriction, TLS identity/negative-auth checks, root-only enrollment configuration, migration/backup procedure and runbook. Built and verified the d33d1c9 web artifact.
   - [x] ALPHA-03B ingress deployment: relay sockets/firewall active; exact CaddyUI shared HTTPS SNI routes persisted (IDs 2 and 3), TLS passthrough verified on LAN and public-IP hairpin. Offline Root DER recovered from the original CA directory on morteza-omarchi; SHA-256 c541153338ba8e3faad07ff20b77c31785e5525c14c94d324836e7b49e06d435, self-signature and critical CA key usage validated. The offline Root plus extracted native leaf passed the transport verifier against loopback, proxy-manager LAN edge and public IP; workstation verified issuer 401 and gateway application rejection without a client certificate. Workstation is on the same 192.168.50.0/24 LAN, so genuinely off-LAN acceptance remains open. Five existing HTTPS probe results remained unchanged.
   - [x] ALPHA-03C production enrollment activation and first LAN agent acceptance (2026-12-09): all 19 migrations applied, protected DB backup, active alpha01-d33d1c9 and verified offline Root/HTTPS bootstrap. Operator approved the first real Agent on morteza-omarchi; durable claim succeeded. Production PostgreSQL log confirmed permission denied for agent_profiles (FOR SHARE). DBA applied tested generated-column row-lock grants from 728aba8; same profile resumed and received/installed its seven-day client certificate without re-enrollment. User systemd service enabled, Linger=yes, verified mTLS WSS and matching heartbeat ACK (Online), then controlled Agent service restart with new PID and successful automatic reconnect/ACK. Remote execution remains disabled. No Caddy or server restart. Genuine off-LAN, renewal/revocation, server restart, reboot and sustained multi-profile soak remain open.
-  - [ ] Verify real external agent connection, certificate renewal/revocation, independent reconnect and server/agent restart; record a sustained multi-profile soak.
+  - [x] First real Agent restart and reconnect on LAN, same profile and verified heartbeat ACK (ALPHA-03C).
+  - [ ] Verify genuine off-LAN Agent connection, live certificate renewal/revocation, server restart, host reboot, independent multi-profile reconnect and sustained soak.
 
 ### Phase 2 — Useful remote operations (security prerequisites apply)
 
 - [ ] ALPHA-04 (P0): Remote Terminal and Process Management (RC-07/07A/09).
+  - [x] Local operator fixed sandbox process pilot, bounded output/runtime, durable scoped terminal receipts and exact replay; RC-07.1/07.2 and ALPHA-08A. Not a generic remote terminal.
   - [ ] Scoped start/read-output/interact/kill/list process tools, bounded streaming output, cancellation, timeouts, durable receipts and explicit approval for sensitive operations.
   - [ ] Enable only after the relevant ALPHA-06/08 isolation and admission controls and ALPHA-10 negative tests pass; deny privileged/destructive operations by default.
 - [ ] ALPHA-05 (P0): Remote Filesystem Management (RC-08/09).
+  - [x] Local pinned-root read/search, revision-guarded atomic edit/create and escape/concurrent-write tests (RC-08.1/08.2); confined managed read/search in development (ALPHA-08B). Remote writes and other filesystem contracts remain open.
   - [ ] Authorized read/write/edit/list/create-directory/move and bounded cancellable search; revision-guarded atomic writes, pinned workspace confinement and conflict handling.
   - [ ] Test traversal, symlink/race escapes, cross-workspace access, concurrent edits, cancellation and audit; defer unrestricted deletion and bulk transfer until separately approved and tested.
 - [ ] ALPHA-06 (P0): Multi-Agent and Multi-Project Execution (RC-04D/E, RC-05A, RC-06A/B, RC-07B).
-  - [x] ALPHA-06A: hierarchical profile-first/project-second fair admission, aggregate host/profile/project/actor queue caps, explicit locally registered scope-bound pinned workspace roots, conservative exclusive overlap leases across profiles and root-replacement denial. 7 new and 18 regression tests passed. Cooperative in-process admission only; not yet wired into live daemon dispatch.
+  - [x] ALPHA-06A: hierarchical profile-first/project-second fair admission, aggregate host/profile/project/actor queue caps, explicit locally registered scope-bound pinned workspace roots, conservative exclusive overlap leases across profiles and root-replacement denial. 7 new and 18 regression tests passed. Originally cooperative in-process admission; subsequently wired into the explicit managed read Daemon pilot in ALPHA-06B.2b, with isolated read workers in ALPHA-08B.
   - [ ] ALPHA-06B: durable local execution supervision and native dispatch integration.
     - [x] ALPHA-06B.1: scoped read/search supervisor, pinned local workspace grants, strict one-time durable acceptance, two bounded concurrent workers, scoped job/workspace/profile cancellation, slot retention through actual worker join, startup journal recovery and authenticated receipt replay. Existing explicit local read-intent CLI uses the supervisor; the daemon owns/reconciles startup journal state without re-execution and fences rejected profiles. HTTPS fixture validates claim signature, lost completion response, wrong dispatch denial, and exact receipt replay. No production dispatch enabled.
-    - [ ] ALPHA-06B.2: integrate the supervisor with the live managed-transport job delivery/receipt lane and trusted daemon admission controls, authoritative revocation/lease fences, scoped cancellation acknowledgement and resource-isolated worker lifecycle. Prove real simultaneous independent profiles against the managed gateway. Preserve explicit local authorization and ALPHA-08/10 gates before enabling any remote operations.
+    - [x] ALPHA-06B.2: bounded development-only managed transport integration: job delivery/receipt lane, owner consent, admission, session/lease fences, scoped cancellation ACK and opt-in native isolated read/search lifecycle. Real simultaneous independent profiles against loopback managed mTLS Gateway/PostgreSQL verified (e32caae, 990abf7, 7a02dfc). Production readiness is separately tracked in ALPHA-06B.3; no production job dispatch.
       - [x] ALPHA-06B.2a: explicit testing-only mTLS read lane, typed offer/claim/check/complete/cancel-ack protocol, PostgreSQL current-session and authorization fences, managed claim session binding, cancellation request audit and terminal acknowledgement; native pilot driver connects multiple managed profiles to one durable read supervisor. Real mTLS/PostgreSQL integration demonstrates concurrent independent scoped reads and sibling progress during cancellation. Ordinary heartbeat protocol remains compatible.
       - [x] ALPHA-06B.2b: explicit loopback development Daemon pilot, same-UID consent controls and one-time expiring confirmation, per-profile network tasks, host admission, short-lived authority fencing, bounded journal reconciliation, managed receipt replay after omitted local ACK, stale-session and revoked-grant rejection, and isolated PostgreSQL 18 upgrade/role-grant acceptance. 51 native and 22 server regression tests passed.
-      - [ ] ALPHA-06B.3: production readiness gate (ALPHA-08/10 dependencies): real stalled-peer and in-flight revocation/fault-injection acceptance, independent worker OS resource limits, reviewed role grants and staged upgrade against deployment topology, real external multi-account acceptance. Keep normal production Daemon and Gateway heartbeat-only until these gates pass.
-  - [ ] Independent account/profile/project routing and concurrent bounded workers; fair admission, workspace leases, scoped journals, restart reconciliation and isolation between siblings.
+    - [ ] ALPHA-06B.3: production readiness gate (ALPHA-08/10 dependencies): real stalled-peer and in-flight revocation/fault-injection acceptance, independent worker OS resource limits, reviewed role grants and staged upgrade against deployment topology, real external multi-account acceptance. Keep normal production Daemon and Gateway heartbeat-only until these gates pass.
+  - [x] Independent account/profile/project routing, concurrent bounded read/search workers, fair admission mechanism, workspace leases, scoped journals, restart reconciliation and sibling isolation in explicit development pilot (ALPHA-06A/B.2, ALPHA-08B).
+  - [ ] Production acceptance of independent routing, measured fairness and isolated workloads (ALPHA-06B.3/08C/08D/10).
   - [ ] Demonstrate real simultaneous workloads from independent accounts/projects, not only diagnostic fixtures.
 - [ ] ALPHA-07 (P0): Real MCP Integration (RC-02B.2, RC-10A).
+  - [x] Native Laravel Rust MCP diagnostics provider, stdio/HTTP fixtures and simulated OAuth multi-client/revocation tests; operational tool denial verified (RC-02A, RC-10A.1/10A.2). No real external client or operational MCP enabled.
   - [ ] Native MCP with real OAuth/identity provider and external eligible client (ChatGPT where supported); explicit device/project selection and per-tool scopes.
   - [ ] Verify concurrent independent clients, revocation and cross-tenant denial; publish only tools whose operation and security gates have passed.
   - [ ] Initial 16-tool target: list_devices, get_system_info, start_process, read_process_output, interact_with_process, kill_process, list_processes, read_file, write_file, edit_file, list_directory, create_directory, move_file, start_search, get_search_results, stop_search. Names are target contracts, not a claim of implemented compatibility.
@@ -58,21 +69,26 @@ Baseline (2026-12-08, commit `a0c33bb`): production database and 16 migrations p
   - [x] ALPHA-08B: opt-in native read/search subprocess backend integrated with the scoped supervisor and loopback managed Daemon pilot; user systemd cgroup v2 limits verified by parent, Landlock ABI 4 and seccomp allowlist before GO, SCM_RIGHTS pinned directory and Store lock handoff, reaping and empty-scope verification, cancellation and real parent-crash/unknown journal acceptance. 54 regular native tests, 3 real fault tests, 1 isolated supervisor test, 1 real managed mTLS integration and 22 server regression tests passed. Production and arbitrary remote operations remain disabled.
   - [ ] ALPHA-08C: delegated I/O controller and verified device rate limits, persistent project storage quotas and explicit writable workspace policy; no production writes or terminal execution without enforcement.
   - [ ] ALPHA-08D: measured concurrent workload fairness, resource monitoring overhead and stalled-worker/revocation acceptance; close ALPHA-06B.3 dependencies only with evidence.
-  - [ ] Native Rust workers, per-worker OS-backed CPU/RAM/PID/runtime/output limits, rootless sandbox, controlled network and writable workspace policy, I/O/storage limits, host admission and disk-pressure guardrails.
+  - [x] Native Rust read/search workers and local rootless sandbox pilot: OS-backed CPU/RAM/swap/PID/runtime limits, bounded output, network restrictions, host admission and disk reserve; real cgroup enforcement evidence for Podman, native kernel readback and confinement probes (ALPHA-08A/B).
+  - [ ] Complete writable workspace policy, I/O/storage enforcement, native stress evidence and production workload acceptance (ALPHA-08C/D).
   - [ ] Prove actual enforcement and fair concurrency under bounded measured workloads; no uncontrolled stress on shared hosts. This is a prerequisite for enabling remote writes and terminal execution, not a later cleanup task.
 
 ### Phase 3 — Observability and acceptance
 
 - [ ] ALPHA-09 (P0): Live Monitoring and Request History (RC-06D, RC-09A, RC-11A).
+  - [x] Local host/cgroup sampler and bounded history/alerts, diagnostic per-worker samples, scoped central monitoring and job result pages, scheduled retention and 24h rollups (RC-06D.1/2a, RC-09A.1, RC-11A.1–3). Production per-worker telemetry and live history acceptance remain open.
   - [ ] Production telemetry with authenticated profile scope, per-worker CPU/RAM/disk/I/O, active process/job views, request/result history, latency/error details, redaction, retention and audit attribution.
   - [ ] Verify history, reconnect gaps, tenant isolation and monitoring overhead with real workload measurements.
 - [ ] ALPHA-10 (P0): Security and Integration Acceptance (cross-cutting RC gates).
+  - [x] Isolated PostgreSQL test runner and OpenSSL 4-compatible expired TLS certificate fixture (dd7212c); full current regression remains open.
+  - [x] Recorded scoped read/search pilot security and fault acceptance: session/grant fencing, explicit consent, replay, independent cancellation, confinement and crash-to-Unknown recovery (ALPHA-06B.2/08B). In-flight revocation, writable/terminal policy and production acceptance remain open.
   - [ ] Test authorization, tenant/project isolation, replay, revocation, path confinement, command policy, resource enforcement, failures/restarts, idempotency and secret redaction.
   - [ ] Run relevant tests before enabling each feature; final full regression and real end-to-end acceptance before tagging. Critical security failures block release.
 
 ### Phase 4 — Package and pilot
 
 - [ ] ALPHA-11 (P0): Installer and Release Packaging (RC-11).
+  - [x] Versioned production web deployment scripts and standalone Linux Agent user-service installer with checksum verification; first installation/service startup verified (ALPHA-01/02C/03C). Full release packaging and rollback/upgrade acceptance remain open.
   - [ ] Linux-first versioned server/agent artifacts, verified checksum/signature, simple installer, uninstall/update/rollback, protected backup/restore and Persian operator/user docs.
   - [ ] Test fresh installation and upgrade on an isolated host. Create `v0.1.0-alpha.1` only after mandatory pre-release gates pass.
 - [ ] ALPHA-12 (P0): Internal Company Pilot.
@@ -123,7 +139,8 @@ Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing
           - [x] Documented L4/SNI TLS passthrough with a same-host HAProxy TCP example; explicitly rejects ordinary TLS-terminating HTTP reverse proxy for mTLS.
           - [x] Offline Root generation is encrypted-at-rest; server TLS identity rotation has a staged CSR/key path and explicit offline signing/activation flow.
           - [x] Provision offline production Root CA, online Intermediate/server identity and dedicated production DB secret on joolio-dev; local PKI validation passed.
-          - [ ] Configure and verify external DNS/SNI TLS-passthrough ingress (ALPHA-03).
+          - [x] Configure DNS/SNI TLS-passthrough ingress; persistent CaddyUI routes, LAN and public-IP hairpin TLS identity/negative authentication verified (ALPHA-03B/C).
+          - [ ] Verify ingress from a genuinely off-LAN client (ALPHA-03).
           - [x] Activate isolated production transport; local TLS 1.3 hostname verification and missing-client-certificate rejection passed on 2026-12-08.
           - [ ] Complete external client acceptance plus persistent multi-profile daemon soak (ALPHA-03).
   - [x] RC-04D (P0): Project/workspace domain, explicit project memberships, pending grants and scoped device bindings; 4 PostgreSQL tests, 36 total regression tests; local approval/runtime gates remain later.
@@ -132,6 +149,7 @@ Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing
   - [x] RC-05.1 (P0): Isolated TLS 1.3 WebSocket relay, durable PostgreSQL sessions, heartbeat and live revocation; 3 integration tests, 47 total regression tests.
   - [ ] RC-05.2 (P0): Production transport integration, mTLS/credential deployment, cleanup and resilience/load gates.
     - [x] RC-05.2a: Stale open session idle-timeout cleanup (`prune_sessions`) verified in PostgreSQL.
+    - [x] Production mTLS/credential deployment and first LAN Agent connection/reconnect accepted (ALPHA-03C, c0f3f4e); external resilience/load/renewal gates remain under RC-05.2.
   - [x] RC-05A (P0): Independently fenced profile connections and reconnect.
     - [x] RC-05A.1: Real simultaneous profile sockets, independent reconnect/revocation fencing and bounded reconnect policy.
     - [x] RC-05A.2: Automatic per-profile client reconnect and journal reconciliation with RC-06A.
@@ -146,15 +164,18 @@ Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing
     - [ ] RC-06A.3: Provisioned profile credentials, daemon/installer, persistent state and server reconciliation.
       - [x] RC-06A.3a: Local opt-in profile binding/trust, foreground daemon, graceful shutdown, persistent monitor, service template and HTTPS fixture.
       - [x] RC-06A.3b: Owner-only Unix socket and per-profile live connect/disconnect/retry controls; daemon/unenrolled rejection test.
+      - [x] Durable enrollment journal, managed certificate provisioning, Linux user installer, first real Agent service and reconnect (ALPHA-02C/03C); managed read receipt reconciliation in development Daemon (ALPHA-06B.2b). Parent remains open for external/production reconciliation and recovery acceptance.
   - [ ] RC-06B (P0): Multi-project worker pools, fair bounded scheduling and host admission.
     - [x] RC-06B.1: Bounded fair scheduler, scoped slots and concurrent trusted diagnostic pool (4 projects / 8 probes).
     - [ ] RC-06B.2: Production isolated execution workers and resource-aware fair scheduling under measured load.
       - [x] RC-06B.2a: Four real bounded native diagnostic subprocesses, distinct cgroups and 715ms serial / 202ms parallel fixture benchmark.
+      - [x] Scoped hierarchical admission, durable read/search execution and bounded native workers in explicit managed development pilot (ALPHA-06A/B.1/B.2, ALPHA-08B). Parent remains open for measured production workload fairness and acceptance.
   - [ ] RC-06C (P0): OS isolation, resource enforcement (CPU/RAM/swap/PIDs/I/O/storage) and workspace conflict coordination.
     - [x] RC-06C.1: Read-only cgroup capability/limit inspection, canonical-root overlap probe and real transient CPU/RAM/swap/PID setting readback.
     - [ ] RC-06C.2: Delegated I/O, storage quota, isolated OS identity/sandbox, verified runtime enforcement and workspace leases.
       - [x] RC-06C.2a: Actual rootless Podman read-only fixture isolation and kernel resource readback; I/O and write/quota gates remain.
       - [x] RC-06C.2b: Actual local rootless sandbox runner with pinned image, readonly workspace, bounded memory/CPU/PIDs/runtime/output; I/O/quota not verified.
+      - [x] Bounded rootless lifecycle and real kernel enforcement (ALPHA-08A); confined native read/search workers, pinned FD handoff and crash recovery (ALPHA-08B). I/O, persistent storage quotas and writable policy remain open.
   - [ ] RC-06D (P0): Native Rust resource sampler, per-job/worker/project accounting, bounded telemetry spool and alerts.
     - [x] RC-06D.1: Real own-cgroup and host disk/memory sampler, bounded local SQLite history/batches, threshold alerts and CLI.
     - [ ] RC-06D.2: Dedicated per-worker/job accounting, persistent collector, scoped telemetry transport and overhead tests.
@@ -162,15 +183,18 @@ Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing
 - [ ] RC-07: Authorized terminal/process tools, persistent job lifecycle and bounded output.
   - [x] RC-07.1: Scoped durable local terminal receipts, bounded output and exact replay; generic terminal execution remains disabled.
   - [x] RC-07.2: Local operator sandbox process pilot and actual exit/output/timeout fixture.
-  - [x] RC-07.3: Durable PostgreSQL read/search intents, explicit signed device consent, one-use lease, actual Agent library read and durable receipt; HTTP testing only.
+  - [x] RC-07.3: Durable PostgreSQL read/search intents, explicit signed device consent, one-use lease, actual Agent library read and durable receipt; HTTP testing only in original milestone.
+  - [x] Managed mTLS read/search pilot, owner consent and scoped cancellation/receipt reconciliation (ALPHA-06B.2); arbitrary terminal execution remains disabled.
 - [x] RC-07A (P0): Native Laravel Rust queue worker, Rust device execution worker, job adapters, service lifecycle, restart/reconciliation and concurrency tests.
 - [x] RC-07B (P0): Concurrent shared-host execution, resource/latency/overhead benchmarks and failure isolation.
 - [ ] RC-08: Scoped filesystem and search tools; path confinement and atomic edits.
   - [x] RC-08.1: Local pinned-root openat2 read/search, SHA256 revision, bounded output and CLI; remote write/approval pending.
   - [x] RC-08.2: Local cooperative revision-guarded atomic edit/create, escape and concurrent-write tests; not remote write.
+  - [x] Confined native read/search subprocesses integrated into managed development Daemon (ALPHA-08B); remote write and remaining filesystem contracts stay open.
 - [ ] RC-09: Audit, approval and idempotency/reconciliation.
   - [x] RC-09.1: Scope-bound local transactional job audit/receipt events and replay rejection.
   - [x] RC-09.2: Central read intent/claim/receipt/Unknown audit, grant-scoped and signature-bound, exact duplicate result rejection/acceptance tests.
+  - [x] Managed read cancellation audit and exact receipt replay across reconnect, durable Unknown recovery after owner crash (ALPHA-06B.2b/08B, development acceptance).
   - [x] RC-09A (P0): Scoped structured logs, resource metrics, retention/rollups and audit separation.
     - [x] RC-09A.1: Bounded device observation persistence, duplicate/conflict detection, authenticated ingestion and tenant-scoped overview.
 - [ ] RC-10: MCP gateway and real client integration tests.
@@ -179,10 +203,11 @@ Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing
     - [x] RC-10A.2: In-process simulated OAuth 2.1 IdP concurrent multi-client shared-host MCP acceptance and live revocation verified (external IdP/client remains gated).
 - [ ] RC-11: Linux installer, service lifecycle, dashboard and release hardening.
   - [x] RC-11.1: Unprivileged Linux user-space installer (`deploy/scripts/install-linux.sh`) installing binaries (`~/.local/bin/`), systemd user units (`~/.config/systemd/user/`), and local mTLS PKI (`storage/local/mtls/`), verified on host.
+  - [x] Standalone Agent user-service installer and first real installed user service (ALPHA-02C/03C); versioned web deployment active (ALPHA-01). Full release installer, upgrade/rollback and packaging acceptance remain open.
 
   - [ ] RC-11A (P0): Central and local resource/worker monitoring, project tiles, scoped live logs, metrics charts and alert history.
     - [x] RC-11A.1: Scoped central profile/session/observation page, test-only device telemetry ingestion, PostgreSQL integration and development migration verified.
     - [x] RC-11A.2: Project Job requests and private result pages, HTTP membership/grant tests and frontend build (read lane testing-only).
     - [x] RC-11A.3: Scheduled native maintenance commands (`roxi:prune-sessions`, `roxi:prune-credentials`, `roxi:prune-observations`), scoped 24h rollup HTTP endpoint and Monitoring UI integration.
 
-No production deployment or remote execution feature is enabled by starter import.
+Production web, managed transport and first Agent enrollment are deployed as documented above. General remote execution, production job dispatch and public MCP remain disabled pending Alpha gates.
