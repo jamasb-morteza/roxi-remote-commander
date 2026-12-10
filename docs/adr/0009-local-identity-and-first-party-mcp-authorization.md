@@ -1,0 +1,12 @@
+# ADR-0009 — Local accounts first, separate MCP authorization
+
+Status: accepted product direction, 2026-12-10. Supersedes conflicting identity-provider priorities in ADR-0001 and historical Alpha acceptance documents.
+
+## Account identity
+Use the existing Roxi user model, password registration/account creation and login forms, session authentication and explicit manual administrator verification where required. Preserve invitation-only Alpha registration policy, password hashing, CSRF, session rotation, throttling and current organization/project grants. No requirement for Google, SMTP, Keycloak or an external user directory. Google OAuth/OIDC login and account linking are deferred; existing optional integration code is retained rather than deleted. No production setting changes in this decision.
+
+## MCP authorization is not Google login
+A remote AI client needs delegated access to an existing Roxi account, independently of how that person signs in to Roxi. Use first-party authorization within the Hub for the Alpha direction. Reuse the local authenticated session for a consent flow and explicitly scoped organization/project access. Evaluate a maintained compatible OAuth authorization-server library (Passport-like role) and its security/maintenance evidence before selecting it; no library selected yet and no improvised OAuth protocol implementation authorized by this ADR. Review registered clients, exact redirects, authorization code + S256 PKCE, single-use codes, resource/audience binding, scopes, short-lived revocable access tokens, safe refresh rotation/reuse handling and audit. Preserve all project and runner permission checks. Test actual independent MCP clients and external eligible AI chat. Do not confuse an MCP bearer token with a user's password or web session, and do not use a shared static master token.
+
+## Prior evidence and migration of priorities
+ALPHA-07B.1 Keycloak was a disposable real-provider test, never a production dependency. ALPHA-07B.2a verified independent SDK transport with controlled provider responses. Retain the successful historical evidence and optional fixtures; the combined external IdP test is no longer an Alpha prerequisite. The interrupted retry of the Keycloak download was stopped and its temporary directory removed. Existing production MCP and runner gates remain closed. The next implementation step is ALPHA-07B.2b first-party authorization, not installing Keycloak or Google login. Library selection, implementation, tests and deployment are separate outstanding work.

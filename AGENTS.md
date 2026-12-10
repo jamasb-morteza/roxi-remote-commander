@@ -62,3 +62,7 @@ Follow ADR-0006, which supersedes conflicting quota requirements in ADR-0005 and
 
 ## Product direction and priority (mandatory)
 Follow ADR-0007 and the current implementation priority in ROADMAP.md. Roxi is a project-centric replacement for Remote Desktop Commander, not primarily a resource manager. Hub routes authenticated project-aware MCP calls to authorized native Runners. Projects span machines and a machine may serve multiple projects. Reuse existing models and domain actions, never silently resolve ambiguous targets, and preserve operation-specific safety and production gates. Prioritize a working real MCP read/search vertical slice, then file mutation and terminal/process tools. Minimum capacity safeguards and audit remain mandatory; advanced forecasting and optimization are deferred. ADR-0008/TOOL-01 are future managed-tool and token-efficiency work; do not implement them before usable Alpha or invent framework abstractions for them now.
+
+
+## Identity direction (ADR-0009)
+Alpha uses existing local Roxi user creation/registration and password login forms, with current verification and invitation policies. Google sign-in and optional external IdPs are deferred. MCP authorization is separate from web login: evaluate a maintained first-party OAuth authorization-server integration with local accounts, consent and scoped revocable tokens. Do not make Keycloak or Google an Alpha dependency, bypass existing grants, or enable production tools before acceptance.
