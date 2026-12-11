@@ -4061,14 +4061,27 @@ async fn issue_local_operation_token(
     org: &str,
     process: bool,
 ) -> laravel::Result<(String, String)> {
+    issue_local_operation_token_inner(app, user, org, process, true).await
+}
+
+#[cfg(feature = "local-mcp-oauth")]
+async fn issue_local_operation_token_inner(
+    app: &Application,
+    user: &User,
+    org: &str,
+    process: bool,
+    admit: bool,
+) -> laravel::Result<(String, String)> {
     use app::domains::identity::actions::local_mcp;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use laravel::testing::MakesHttpRequests;
     use serde_json::json;
-    if process {
-        local_mcp::admit_process(user.id, org).await?;
-    } else {
-        local_mcp::admit_mutation(user.id, org).await?;
+    if admit {
+        if process {
+            local_mcp::admit_process(user.id, org).await?;
+        } else {
+            local_mcp::admit_mutation(user.id, org).await?;
+        }
     }
     let redirect = "http://127.0.0.1:49191/callback";
     let client = local_mcp::register_public_client("Native operation acceptance", &[redirect.into()]).await?;
@@ -5085,7 +5098,10 @@ async fn process_recovery_fixture(
     use std::time::Duration;
     let mode = std::env::var("ROXI_QA_PROCESS_RECOVERY").unwrap();
     let crash_gate = Arc::new(gateway::MutationGate::default());
+    let hold = mode.starts_with("hold_");
     let fault = match mode.as_str() {
+        "hold_continue" | "hold_stop" | "hold_deadline" | "hold_revoke" | "hold_supersede" | "hold_poll_loss"
+        | "hold_policy" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
         "crash" | "cancel" => gateway::MutationFault::PauseAuthorize(crash_gate.clone()),
         "completion" => gateway::MutationFault::LoseCompletionReply,
         "output" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
@@ -5095,11 +5111,11 @@ async fn process_recovery_fixture(
         _ => panic!("unsupported recovery fixture"),
     };
     manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "execute").await?;
-    let (token, _) = Box::pin(issue_local_operation_token(app, actor, org, true)).await?;
+    let (token, client) = Box::pin(issue_local_operation_token(app, actor, org, true)).await?;
     app::mcp::tools::read_pilot::register_oauth();
     let before = request_quota::own_usage(actor.id, org).await?.used;
     let input = json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,"request_id":Uuid::new_v4().to_string(),
-        "recipe":"workspace_probe_v1","cwd":".","runtime_ms":1000,"output_limit_bytes":4096});
+        "recipe":if hold{"workspace_probe_hold_v1"}else{"workspace_probe_v1"},"cwd":".","runtime_ms":if mode=="hold_deadline"{1200}else if hold{6500}else{1000},"output_limit_bytes":4096});
     let response=qa_http(app.post("/api/mcp/projects").header("authorization",format!("Bearer {token}"))
         .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"start_process","arguments":input}}))).await;
     response.assert_ok();
@@ -5119,6 +5135,84 @@ async fn process_recovery_fixture(
         assert_ne!(body["result"]["isError"], true, "{body}");
         body["result"]["structuredContent"].clone()
     };
+    let interact = async |bearer: &str, action: &str| {
+        let response=qa_http(app.post("/api/mcp/projects").header("authorization",format!("Bearer {bearer}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"interact_process","arguments":{
+                "organization_id":org,"project_id":project,"job_id":id.to_string(),"interaction":action
+            }}}))).await;
+        response.assert_ok();
+        response.json()
+    };
+    let denied = |body: &serde_json::Value| body.get("error").is_some() || body["result"]["isError"] == true;
+    let alternate = if mode == "hold_continue" {
+        Some(
+            Box::pin(issue_local_operation_token_inner(app, actor, org, true, false))
+                .await?
+                .0,
+        )
+    } else {
+        None
+    };
+    if hold {
+        assert!(denied(&interact(&token, "continue").await));
+        assert!(denied(&interact(&token, "stop").await));
+    }
+    if mode == "hold_policy" {
+        use roxi_agent::connections::managed_process::{ControlRequest, ManagedProcessSession};
+        pilot.shutdown().await.unwrap();
+        drop(pilot);
+        let store = Store::open(state).unwrap();
+        let mut session = ManagedProcessSession::open_local(&store, profile).await.unwrap();
+        let offer = session.offer(id).await.unwrap();
+        let (lease, _) = session.claim(&store, &offer).await.unwrap();
+        let dispatch = lease.dispatch_id;
+        assert!(session.poll_control(id, dispatch).await.is_err());
+        session.authorize(id, dispatch).await.unwrap();
+        assert_eq!(
+            session.poll_control(id, dispatch).await.unwrap(),
+            ControlRequest::Current
+        );
+        assert!(session.poll_control(id, Uuid::new_v4()).await.is_err());
+        assert!(denied(&interact(&token, "continue").await));
+        let valid = roxi_agent::jobs::read::WireReceipt {
+            state: "succeeded".into(),
+            exit_code: 0,
+            stdout: "workspace_probe_v1: ready\n".into(),
+            stderr: String::new(),
+            truncated: false,
+        };
+        assert!(session.complete(id, dispatch, &valid).await.is_err());
+        session
+            .append_output(id, dispatch, 0, "workspace_probe_")
+            .await
+            .unwrap();
+        // Preserve the production gateway ten-frames/second budget.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "read").await?;
+        assert!(denied(&interact(&token, "stop").await));
+        assert!(session.poll_control(id, dispatch).await.is_err());
+        manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "execute").await?;
+        assert!(!denied(&interact(&token, "stop").await));
+        assert_eq!(session.poll_control(id, dispatch).await.unwrap(), ControlRequest::Stop);
+        assert!(session.complete(id, dispatch, &valid).await.is_err());
+        let mut fresh = ManagedProcessSession::open_local(&store, profile).await.unwrap();
+        assert!(fresh.poll_control(id, dispatch).await.is_err());
+        fresh.unknown(id, dispatch).await.unwrap();
+        assert!(denied(&interact(&token, "stop").await));
+        let id_str = id.to_string();
+        assert!(db::transaction(async |tx|db::query!(tx,"UPDATE remote_job_intents SET process_control_request='continue',process_continue_requested=true WHERE id=CAST({id_str} AS uuid)").update().await).await.is_err());
+        assert!(
+            get_project_job::result(actor.id, org, project, &id.to_string())
+                .await?
+                .receipt
+                .is_none()
+        );
+        assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+        println!(
+            "Hold control policy: wrong dispatch, pre-GO, no output, success without continue, revoked workspace, stale generation and terminal mutation denied"
+        );
+        return Ok(());
+    }
     if mode == "output_policy" {
         use roxi_agent::connections::managed_process::ManagedProcessSession;
         pilot.shutdown().await.unwrap();
@@ -5339,6 +5433,50 @@ async fn process_recovery_fixture(
             assert_eq!(stderr["eof"], false);
             crash_gate.release();
         }
+        if hold {
+            tokio::time::timeout(Duration::from_secs(8), crash_gate.entered())
+                .await
+                .unwrap();
+            let first = page(0, "stdout").await;
+            assert_eq!(first["state"], "claimed");
+            assert_eq!(first["source"], "observed");
+            assert_eq!(first["data"], "workspace_probe_");
+            assert_eq!(first["eof"], false);
+            if mode == "hold_continue" {
+                assert!(denied(&interact(alternate.as_ref().unwrap(), "continue").await));
+                assert!(denied(&interact(&token, "arbitrary input").await));
+                let reply = interact(&token, "continue").await;
+                assert!(!denied(&reply), "{reply}");
+                assert_eq!(reply["result"]["structuredContent"]["state"], "claimed");
+                assert_eq!(
+                    reply["result"]["structuredContent"]["process_control_request"],
+                    "continue"
+                );
+                assert!(!denied(&interact(&token, "continue").await));
+            } else if matches!(mode.as_str(), "hold_stop" | "hold_supersede") {
+                if mode == "hold_supersede" {
+                    assert!(!denied(&interact(&token, "continue").await));
+                }
+
+                let reply = interact(&token, "stop").await;
+                assert!(!denied(&reply), "{reply}");
+                assert_eq!(reply["result"]["structuredContent"]["state"], "claimed");
+                assert_eq!(reply["result"]["structuredContent"]["process_control_request"], "stop");
+                assert!(!denied(&interact(&token, "stop").await));
+                assert!(denied(&interact(&token, "continue").await));
+            } else if mode == "hold_poll_loss" {
+                assert!(!denied(&interact(&token, "stop").await));
+                faults.arm(id, gateway::MutationFault::StallProcessPoll);
+            } else if mode == "hold_revoke" {
+                qa_http(
+                    app.post("/oauth/revoke")
+                        .form([("client_id", client.as_str()), ("token", token.as_str())]),
+                )
+                .await
+                .assert_ok();
+            }
+            crash_gate.release();
+        }
         until("idle").await;
         let (stop, daemon) = normal.unwrap();
         stop.send(()).unwrap();
@@ -5356,7 +5494,30 @@ async fn process_recovery_fixture(
         let journal = Journal::open_process(&store.profile_dir(profile), profile)
             .await
             .unwrap();
-        if mode == "output" {
+        if hold {
+            let receipt = journal.receipt(identity).await.unwrap().unwrap();
+            let (expected, hub) = match mode.as_str() {
+                "hold_continue" => (TerminalState::Succeeded, "succeeded"),
+                "hold_deadline" => (TerminalState::Failed, "failed"),
+                _ => (TerminalState::Cancelled, "cancelled"),
+            };
+            assert_eq!(receipt.state, expected, "{receipt:?}");
+            if mode == "hold_deadline" {
+                assert_eq!(receipt.stderr, "Deadline exceeded");
+            }
+            assert_eq!(
+                get_project_job::status(actor.id, org, project, &id.to_string())
+                    .await?
+                    .state,
+                if mode == "hold_poll_loss" { "claimed" } else { hub }
+            );
+            if mode == "hold_poll_loss" {
+                assert_eq!(journal.unreconciled_receipts().await.unwrap().len(), 1);
+                assert_eq!(page(0, "stdout").await["eof"], false);
+            } else {
+                assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
+            }
+        } else if mode == "output" {
             assert_eq!(
                 journal.receipt(identity).await.unwrap().unwrap().state,
                 TerminalState::Succeeded
@@ -5440,8 +5601,9 @@ async fn process_recovery_fixture(
     stop.send(()).unwrap();
     daemon.await.unwrap().unwrap();
     let expected = match mode.as_str() {
-        "completion" | "output" | "output_loss" => "succeeded",
-        "cancel" => "cancelled",
+        "completion" | "output" | "output_loss" | "hold_continue" => "succeeded",
+        "cancel" | "hold_stop" | "hold_revoke" | "hold_supersede" | "hold_poll_loss" => "cancelled",
+        "hold_deadline" => "failed",
         _ => "unknown",
     };
     assert_eq!(
@@ -5472,9 +5634,36 @@ async fn process_recovery_fixture(
                 "completion" | "output" | "output_loss" => "created,claimed,process_authorized,succeeded",
                 "authorize" => "created,claimed,process_authorized,unknown",
                 "cancel" => "created,claimed,cancel_requested,cancelled",
+                "hold_continue" => "created,claimed,process_authorized,process_continue_requested,succeeded",
+                "hold_stop" | "hold_poll_loss" => "created,claimed,process_authorized,process_stop_requested,cancelled",
+                "hold_supersede" =>
+                    "created,claimed,process_authorized,process_continue_requested,process_stop_requested,cancelled",
+                "hold_revoke" => "created,claimed,process_authorized,cancelled",
+                "hold_deadline" => "created,claimed,process_authorized,failed",
                 _ => "created,claimed,unknown",
             }
         );
+    }
+    if hold && mode != "hold_revoke" {
+        let final_page = page(0, "stdout").await;
+        assert_eq!(final_page["state"], expected);
+        assert_eq!(final_page["eof"], true);
+        assert_eq!(
+            final_page["source"],
+            if mode == "hold_continue" { "receipt" } else { "observed" }
+        );
+        assert_eq!(
+            final_page["data"],
+            if mode == "hold_continue" {
+                "workspace_probe_v1: ready\n"
+            } else {
+                "workspace_probe_"
+            }
+        );
+        assert!(denied(&interact(&token, "stop").await));
+        if mode == "hold_deadline" {
+            assert_eq!(page(0, "stderr").await["data"], "Deadline exceeded");
+        }
     }
     if matches!(mode.as_str(), "output" | "output_loss") {
         let final_page = page(16, "stdout").await;

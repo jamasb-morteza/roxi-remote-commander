@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum ProcessRecipe {
     WorkspaceProbeV1,
+    WorkspaceProbeHoldV1,
 }
 
 pub const MAX_RUNTIME_MS: u32 = 8_000;
@@ -32,4 +33,19 @@ pub fn validate_request(cwd: &str, runtime_ms: u32, output_limit_bytes: u32) -> 
 pub(crate) struct OAuthOrigin {
     pub binding_id: String,
     pub grant_id: i64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Interaction {
+    Continue,
+    Stop,
+}
+impl Interaction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Continue => "continue",
+            Self::Stop => "stop",
+        }
+    }
 }

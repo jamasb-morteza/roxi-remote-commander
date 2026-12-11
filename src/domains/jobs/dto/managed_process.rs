@@ -124,6 +124,10 @@ pub enum Command {
         job_id: Uuid,
         dispatch_id: Uuid,
     },
+    PollControl {
+        job_id: Uuid,
+        dispatch_id: Uuid,
+    },
     Output {
         job_id: Uuid,
         dispatch_id: Uuid,
@@ -151,6 +155,7 @@ impl Command {
             | Self::Claim { job_id, .. }
             | Self::Check { job_id, .. }
             | Self::Authorize { job_id, .. }
+            | Self::PollControl { job_id, .. }
             | Self::Output { job_id, .. }
             | Self::CancelAck { job_id, .. }
             | Self::Unknown { job_id, .. }
@@ -172,6 +177,8 @@ pub enum Outcome {
     Offer(ProcessOffer),
     Lease(Lease),
     Authorized,
+    ContinueRequested,
+    StopRequested,
     OutputAccepted { next_cursor: u32 },
     Current,
     CancelRequested,

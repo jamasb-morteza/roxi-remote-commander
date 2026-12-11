@@ -37,6 +37,10 @@ enum Command<'a> {
         job_id: Uuid,
         dispatch_id: Uuid,
     },
+    PollControl {
+        job_id: Uuid,
+        dispatch_id: Uuid,
+    },
     Output {
         job_id: Uuid,
         dispatch_id: Uuid,
@@ -80,11 +84,19 @@ enum Outcome {
     Offer(Offer),
     Lease(Lease),
     Authorized,
+    ContinueRequested,
+    StopRequested,
     OutputAccepted { next_cursor: u32 },
     Current,
     CancelRequested,
     Completion(Completion),
     Rejected,
+}
+#[derive(Debug, PartialEq, Eq)]
+pub enum ControlRequest {
+    Current,
+    Continue,
+    Stop,
 }
 pub struct ManagedProcessSession {
     socket: Socket,
@@ -323,6 +335,24 @@ impl ManagedProcessSession {
             _ => Err(Error::Authentication),
         }
     }
+    pub async fn poll_control(&mut self, job_id: Uuid, dispatch_id: Uuid) -> Result<ControlRequest> {
+        match timeout(
+            std::time::Duration::from_secs(2),
+            self.request(Command::PollControl { job_id, dispatch_id }),
+        )
+        .await
+        {
+            Ok(Ok(Outcome::Current)) => Ok(ControlRequest::Current),
+            Ok(Ok(Outcome::ContinueRequested)) => Ok(ControlRequest::Continue),
+            Ok(Ok(Outcome::StopRequested)) => Ok(ControlRequest::Stop),
+            Ok(Err(e)) => Err(e),
+            _ => {
+                self.usable = false;
+                Err(Error::Transport)
+            }
+        }
+    }
+
     pub async fn append_output(&mut self, job_id: Uuid, dispatch_id: Uuid, cursor: u32, data: &str) -> Result<()> {
         if data.is_empty() || data.len() > 16 {
             return Err(Error::Invalid);

@@ -55,14 +55,42 @@ pub fn register() {
         .instructions("Isolated pending-only process contract. No remote process dispatch, host PID or arbitrary shell. Local Runner consent and operation-specific worker acceptance are future gates."));
 }
 
+#[cfg(feature = "local-mcp-oauth")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InteractionInput {
+    organization_id: String,
+    project_id: String,
+    job_id: String,
+    interaction: crate::domains::jobs::dto::process::Interaction,
+}
+
 pub(super) fn register_tools() {
+    #[cfg(feature = "local-mcp-oauth")]
+    if crate::mcp::local_oauth::enabled() {
+        ::mcp::register(::mcp::Tool::new("interact_process","Request continue or stop of your own approved workspace_probe_hold_v1 job after GO. A request is not proof of exit or stop. No free-form input or host PID.")
+            .text("organization_id","Organization UUID").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
+            .argument("interaction",json!({"type":"string","enum":["continue","stop"]}),true)
+            .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
+            .handle_with(|i:InteractionInput|async move{
+                scoped("process.request",async |p|{
+                    crate::domains::jobs::actions::interact_process::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project_id,&i.job_id,i.interaction).await
+                }).await
+            }));
+    }
+
+    let recipes = if cfg!(feature = "local-mcp-oauth") && read_pilot::local_process_interaction_enabled() {
+        json!(["workspace_probe_v1", "workspace_probe_hold_v1"])
+    } else {
+        json!(["workspace_probe_v1"])
+    };
     ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed, fixed workspace probe recipe. Returns a pending job; only an explicitly enabled native test Runner with local consent can execute it. Arbitrary commands, arguments, executable paths and stdin are not accepted.")
         .text("organization_id","Organization UUID")
         .text("project","Project UUID or exact unique name")
         .text("machine","Alias, role:<role>, or id:<UUID>")
         .optional_text("workspace","Granted workspace UUID or exact name")
         .text("request_id","Client-generated UUID; reuse only for identical request")
-        .argument("recipe",json!({"type":"string","enum":["workspace_probe_v1"]}),true)
+        .argument("recipe",json!({"type":"string","enum":recipes}),true)
         .text("cwd","Workspace-relative directory or '.'")
         .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":8000}),true)
         .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":32768}),true)
@@ -78,6 +106,7 @@ pub(super) fn register_tools() {
                         Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes},
                         Some(&origin)).await;
                 }
+                laravel::abort_unless(i.recipe==ProcessRecipe::WorkspaceProbeV1,403)?;
                 create_project_intent::execute(actor,&p.organization_id,&i.project,
                     TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
                     Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes}).await

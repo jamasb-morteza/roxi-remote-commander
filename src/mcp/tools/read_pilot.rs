@@ -358,10 +358,22 @@ fn register_tools(mutation: bool) {
             "list_processes",
             "read_process_output",
         ]);
+        if local_process_interaction_enabled() {
+            tools.push("interact_process");
+        }
     }
     ::mcp::endpoint(::mcp::Endpoint::new("projects")
         .only(tools)
         .requires("projects.read")
         .instructions(if mutation{"Isolated project pilot; explicit write/process scopes and local consent required. Process submissions require independent native Runner consent. No production execution or arbitrary terminal."}
             else{"Isolated project read/search pilot. Local consent is mandatory. No filesystem mutation or terminal."}));
+}
+
+pub(super) fn local_process_interaction_enabled() -> bool {
+    #[cfg(feature = "local-mcp-oauth")]
+    {
+        return crate::mcp::local_oauth::enabled();
+    }
+    #[cfg(not(feature = "local-mcp-oauth"))]
+    false
 }

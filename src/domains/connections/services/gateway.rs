@@ -56,6 +56,7 @@ pub enum MutationFault {
     PauseOutput(Arc<MutationGate>),
     LoseOutputReply,
     StallCheck,
+    StallProcessPoll,
 }
 #[derive(Default)]
 pub struct MutationGate {
@@ -90,6 +91,7 @@ impl MutationFaults {
                 Command::Authorize { .. }
             ) | (MutationFault::LoseCompletionReply, Command::Complete { .. })
                 | (MutationFault::StallCheck, Command::Check { .. })
+                | (MutationFault::StallProcessPoll, Command::PollControl { .. })
                 | (
                     MutationFault::PauseOutput(_) | MutationFault::LoseOutputReply,
                     Command::Output { .. }
@@ -490,7 +492,7 @@ async fn run_session(
                             gate.entered.notify_one();
                             if timeout(Duration::from_secs(4),gate.release.notified()).await.is_err(){return "transport_error";}
                         },
-                        Some(MutationFault::StallCheck)=>{tokio::time::sleep(Duration::from_secs(3)).await;},
+                        Some(MutationFault::StallCheck|MutationFault::StallProcessPoll)=>{tokio::time::sleep(Duration::from_secs(3)).await;},
                         _=>{}
                     }
                     let result=match timeout(IO_TIMEOUT,crate::domains::jobs::actions::managed_process::execute(s,peer,req.command)).await{

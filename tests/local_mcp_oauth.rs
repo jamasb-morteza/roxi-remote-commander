@@ -739,11 +739,11 @@ async fn process_oauth_scope_is_explicit_and_pending_only(app: Application) -> l
     for token in [&ordinary, &without_scope] {
         assert!(!tools(token).await.as_array().unwrap().iter().any(|t| matches!(
             t["name"].as_str(),
-            Some("start_process" | "list_processes" | "read_process_output")
+            Some("start_process" | "list_processes" | "read_process_output" | "interact_process")
         )));
     }
     let names = tools(&with_scope).await;
-    assert_eq!(names.as_array().unwrap().len(), 12);
+    assert_eq!(names.as_array().unwrap().len(), 13);
     assert!(
         names
             .as_array()

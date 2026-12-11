@@ -96,6 +96,16 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                 audit(tx,&id,"process_authorized").await?;
                 Ok(Outcome::Authorized)
             },
+            Command::PollControl{dispatch_id,..}=>{
+                let dispatch=dispatch_id.to_string();
+                local_mcp::verify_process_origin(&id).await?;
+                let action=db::query!(tx,"SELECT COALESCE(process_control_request,'current') FROM remote_job_intents
+                    WHERE id=CAST({id} AS uuid) AND state='claimed' AND process_managed
+                    AND operation->>'recipe'='workspace_probe_hold_v1' AND process_authorized_at IS NOT NULL
+                    AND dispatch_id=CAST({dispatch} AS uuid) AND managed_session_id=CAST({session} AS uuid)
+                    AND lease_expires_at>clock_timestamp()").scalar::<String>().await?.or_abort(409)?;
+                Ok(match action.as_str(){"continue"=>Outcome::ContinueRequested,"stop"=>Outcome::StopRequested,"current"=>Outcome::Current,_=>return Err(laravel::abort(409))})
+            },
             Command::Output{dispatch_id,cursor,data,..}=>{
                 let dispatch=dispatch_id.to_string();
                 offer.validate_output_chunk(cursor,&data)?;
@@ -160,7 +170,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     receipt_digest={digest},finished_at=clock_timestamp()
                     WHERE id=CAST({id} AS uuid) AND state='claimed' AND process_managed AND dispatch_id=CAST({dispatch} AS uuid)
                     AND lease_expires_at>clock_timestamp() AND cancel_requested_at IS NULL
-                    AND (NOT {success} OR process_authorized_at IS NOT NULL)").update().await?;
+                    AND (NOT {success} OR (process_authorized_at IS NOT NULL AND (operation->>'recipe' IS DISTINCT FROM 'workspace_probe_hold_v1' OR process_continue_requested)))").update().await?;
                 laravel::abort_unless(n==1,409)?;
                 audit(tx,&id,state).await?;
                 Ok(Outcome::Completion(Completion{state:state.clone(),duplicate:false}))

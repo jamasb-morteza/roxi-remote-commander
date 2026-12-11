@@ -18,6 +18,7 @@ use uuid::Uuid;
 #[serde(rename_all = "snake_case")]
 pub enum ProcessRecipe {
     WorkspaceProbeV1,
+    WorkspaceProbeHoldV1,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -31,6 +32,15 @@ pub enum ProcessRequest {
     },
 }
 impl ProcessRequest {
+    pub(crate) fn holds_for_interaction(&self) -> bool {
+        matches!(
+            self,
+            Self::StartProcess {
+                recipe: ProcessRecipe::WorkspaceProbeHoldV1,
+                ..
+            }
+        )
+    }
     pub(crate) fn parameters(&self) -> (&str, u32, u32) {
         match self {
             Self::StartProcess {
@@ -411,6 +421,7 @@ impl LocalProcessOwner {
             }
         }
         let output = offer.operation.parameters().2;
+        let interactive = offer.operation.holds_for_interaction();
         let store = self.store.clone();
         let backend = self.backend.clone();
         let panic_fence = backend.clone();
@@ -434,10 +445,29 @@ impl LocalProcessOwner {
                     runtime.block_on(session.as_mut().ok_or(Error::Conflict)?.authorize(job.id, dispatch))?;
                     confirmed = true;
                     let mut connected = session.take().ok_or(Error::Conflict)?;
+                    let interaction_control = control.clone();
                     publisher = Some(runtime.spawn(async move {
-                        while let Some((cursor, data)) = receive.recv().await {
-                            if connected.append_output(job.id, dispatch, cursor, &data).await.is_err() {
-                                break;
+                        use crate::connections::managed_process::ControlRequest;
+                        let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tokio::select! {
+                                biased;
+                                item=receive.recv()=>{
+                                    let Some((cursor,data))=item else{break;};
+                                    if connected.append_output(job.id,dispatch,cursor,&data).await.is_err(){
+                                        if interactive{interaction_control.cancel();}
+                                        break;
+                                    }
+                                },
+                                _=tick.tick(),if interactive=>{
+                                    match connected.poll_control(job.id,dispatch).await {
+                                        Ok(ControlRequest::Current)=>{},
+                                        Ok(ControlRequest::Continue)=>interaction_control.resume(),
+                                        Ok(ControlRequest::Stop)=>interaction_control.cancel(),
+                                        Err(_)=>{interaction_control.cancel();break;}
+                                    }
+                                }
                             }
                         }
                         connected

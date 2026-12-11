@@ -7,6 +7,7 @@ pub struct Status {
     pub id: String,
     pub state: String,
     pub cancellation_requested: bool,
+    pub process_control_request: Option<String>,
     pub project_target: serde_json::Value,
     #[serde(skip)]
     receipt_json: Option<String>,
@@ -39,7 +40,7 @@ async fn load(
     let process_only = matches!(process, ProcessFilter::Only);
     let exclude_process = matches!(process, ProcessFilter::Exclude);
     db::query!("SELECT j.id::text AS id,CASE WHEN j.state='claimed' AND j.lease_expires_at<=clock_timestamp() THEN 'unknown' ELSE j.state END AS state,
-        j.cancel_requested_at IS NOT NULL AS cancellation_requested,j.project_target,
+        j.cancel_requested_at IS NOT NULL AS cancellation_requested,j.process_control_request,j.project_target,
         CASE WHEN {process_only} THEN j.process_observed_stdout ELSE '' END AS observed_stdout,
         CASE WHEN {process_only} AND j.operation->>'kind'='start_process' THEN CAST(j.operation->>'output_limit_bytes' AS integer) ELSE 0 END AS process_output_limit,
         CASE WHEN {include_receipt} AND j.state IN ('succeeded','failed') THEN j.receipt::text ELSE NULL END AS receipt_json

@@ -15,7 +15,7 @@ pub const SCOPES: [Ability; 6] = [
     Ability::new("files.write", "Request revision-guarded file creation and editing"),
     Ability::new(
         "process.request",
-        "Request a fixed workspace probe; local approval is still required",
+        "Request a fixed workspace probe and control an approved hold probe (continue/stop); local approval is still required",
     ),
 ];
 #[derive(db::FromRow, serde::Serialize)]

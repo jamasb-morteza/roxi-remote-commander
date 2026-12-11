@@ -26,13 +26,22 @@ use uuid::Uuid;
 
 const PROBE: &str = "workspace_probe_v1: ready\n";
 #[derive(Default)]
-pub struct ProcessControl(AtomicBool);
+pub struct ProcessControl {
+    cancelled: AtomicBool,
+    resumed: AtomicBool,
+}
 impl ProcessControl {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+    }
+    pub(crate) fn resume(&self) {
+        self.resumed.store(true, Ordering::Release);
+    }
+    fn resumed(&self) -> bool {
+        self.resumed.load(Ordering::Acquire)
     }
     pub(crate) fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.cancelled.load(Ordering::Acquire)
     }
 }
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -80,6 +89,7 @@ struct Input {
     inode: u64,
     mount: u64,
     output_limit_bytes: u32,
+    hold_for_interaction: bool,
 }
 
 pub(crate) struct NativeProcessBackend {
@@ -153,6 +163,7 @@ impl NativeProcessBackend {
             inode,
             mount: prepared.cwd.lease_mount_id()?,
             output_limit_bytes: output,
+            hold_for_interaction: prepared.request.holds_for_interaction(),
         };
         let (mut socket, peer) = UnixStream::pair()?;
         socket.set_read_timeout(Some(Duration::from_millis(10)))?;
@@ -254,6 +265,18 @@ impl NativeProcessBackend {
                 }
                 observed(chunk.cursor, &chunk.data)?;
                 cursor += chunk.data.len();
+                if input.hold_for_interaction && cursor == expected_chunk.len() {
+                    while !control.resumed() {
+                        check()?;
+                        if child.try_wait()?.is_some() {
+                            return Err(Error::Isolation);
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    check()?;
+                    // A distinct fixed protocol byte, never caller input.
+                    socket.write_all(&[2])?;
+                }
             }
             let receipt: Receipt = channel::read_frame(&mut socket, channel::RESPONSE_MAX, check)?;
             receipt.validate()?;
@@ -409,6 +432,13 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
             },
             channel::REQUEST_MAX,
         )?;
+        if input.hold_for_interaction && index == 0 {
+            let mut resume = [0];
+            socket.read_exact(&mut resume)?;
+            if resume != [2] {
+                return Err(Error::Authentication);
+            }
+        }
     }
     channel::write_frame(&mut socket, &receipt, channel::RESPONSE_MAX)?;
     Ok(())
