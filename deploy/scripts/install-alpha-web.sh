@@ -99,10 +99,7 @@ case "$mode" in
         [[ $# -eq 2 ]] || fail "stage RELEASE ARTIFACT_DIR"
         valid_release "$1"
         artifact="$(realpath "$2")"
-        [[ -x "$artifact/roxi-remote-commander" && -f "$artifact/public/build/manifest.json" && -f "$artifact/resources/views/app.html" ]] || fail "Incomplete artifact."
-        [[ -f "$artifact/SHA256SUMS" ]] || fail "Missing artifact manifest."
-        (cd "$artifact" && sha256sum --strict -c SHA256SUMS >/dev/null)
-        [[ -z "$(find "$artifact" -type l -print -quit)" ]] || fail "Artifact contains symlinks."
+        "$ROOT/deploy/scripts/verify-alpha-web-artifact.sh" "$artifact"
         prepare
         dest="$BASE/releases/$1"
         [[ ! -e "$dest" ]] || fail "Release already exists."
@@ -115,7 +112,7 @@ case "$mode" in
         find "$tmp/public" "$tmp/resources" -type f -exec chmod 0644 {} +
         chmod 0644 "$tmp/SHA256SUMS"
         chown -R root:root "$tmp"
-        (cd "$tmp" && sha256sum --strict -c SHA256SUMS >/dev/null)
+        "$ROOT/deploy/scripts/verify-alpha-web-artifact.sh" "$tmp"
         ln -s "$STATE/storage" "$tmp/storage"
         mv "$tmp" "$dest"
         trap - EXIT
