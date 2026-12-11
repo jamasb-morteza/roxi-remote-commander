@@ -4,7 +4,10 @@ use super::read_worker::{self, CPU, Evidence, MEMORY, PID_LIMIT, WALL, channel, 
 use crate::{
     Error, Result,
     filesystem::Workspace,
-    jobs::process::PreparedProcess,
+    jobs::process::{
+        MANIFEST_FILES, MANIFEST_RECORD_BYTES, MANIFEST_REPORT_BYTES, PreparedProcess, manifest_record,
+        valid_manifest_record, valid_manifest_report,
+    },
     journal::{Receipt, TerminalState},
     profiles::Store,
     resources,
@@ -93,6 +96,7 @@ struct Input {
     output_limit_bytes: u32,
     hold_for_interaction: bool,
     dual_stream: bool,
+    manifest_check: bool,
 }
 
 pub(crate) struct NativeProcessBackend {
@@ -168,6 +172,7 @@ impl NativeProcessBackend {
             output_limit_bytes: output,
             hold_for_interaction: prepared.request.holds_for_interaction(),
             dual_stream: prepared.request.dual_stream(),
+            manifest_check: prepared.request.manifest_check(),
         };
         let (mut socket, peer) = UnixStream::pair()?;
         socket.set_read_timeout(Some(Duration::from_millis(10)))?;
@@ -260,33 +265,60 @@ impl NativeProcessBackend {
             };
             // The child sends only the bounded recipe's actual output. The
             // parent validates every contiguous fragment before publishing it.
-            let expected_output = recipe_receipt(output, input.dual_stream);
-            for (stderr, bytes) in [
-                (false, expected_output.stdout.as_bytes()),
-                (true, expected_output.stderr.as_bytes()),
-            ] {
-                let mut cursor = 0usize;
-                for expected_chunk in bytes.chunks(16) {
+            let expected_output = if input.manifest_check {
+                let mut stdout = String::with_capacity(MANIFEST_REPORT_BYTES);
+                for i in 0..MANIFEST_FILES.len() {
                     let chunk: OutputChunk = channel::read_frame(&mut socket, channel::REQUEST_MAX, check)?;
-                    if chunk.stderr != stderr
-                        || chunk.cursor as usize != cursor
-                        || chunk.data.as_bytes() != expected_chunk
+                    if chunk.stderr
+                        || chunk.cursor as usize != i * MANIFEST_RECORD_BYTES
+                        || !valid_manifest_record(chunk.cursor as usize, &chunk.data)
                     {
                         return Err(Error::Isolation);
                     }
-                    observed(stderr, chunk.cursor, &chunk.data)?;
-                    cursor += chunk.data.len();
-                    if input.hold_for_interaction && cursor == expected_chunk.len() {
-                        while !control.resumed() {
-                            check()?;
-                            if child.try_wait()?.is_some() {
-                                return Err(Error::Isolation);
-                            }
-                            std::thread::sleep(Duration::from_millis(10));
+                    observed(false, chunk.cursor, &chunk.data)?;
+                    stdout.push_str(&chunk.data);
+                }
+                if !valid_manifest_report(&stdout) {
+                    return Err(Error::Isolation);
+                }
+                Receipt {
+                    state: TerminalState::Succeeded,
+                    exit_code: Some(0),
+                    stdout,
+                    stderr: String::new(),
+                    truncated: false,
+                }
+            } else {
+                recipe_receipt(output, input.dual_stream)
+            };
+            if !input.manifest_check {
+                for (stderr, bytes) in [
+                    (false, expected_output.stdout.as_bytes()),
+                    (true, expected_output.stderr.as_bytes()),
+                ] {
+                    let mut cursor = 0usize;
+                    for expected_chunk in bytes.chunks(16) {
+                        let chunk: OutputChunk = channel::read_frame(&mut socket, channel::REQUEST_MAX, check)?;
+                        if chunk.stderr != stderr
+                            || chunk.cursor as usize != cursor
+                            || chunk.data.as_bytes() != expected_chunk
+                        {
+                            return Err(Error::Isolation);
                         }
-                        check()?;
-                        // A distinct fixed protocol byte, never caller input.
-                        socket.write_all(&[2])?;
+                        observed(stderr, chunk.cursor, &chunk.data)?;
+                        cursor += chunk.data.len();
+                        if input.hold_for_interaction && cursor == expected_chunk.len() {
+                            while !control.resumed() {
+                                check()?;
+                                if child.try_wait()?.is_some() {
+                                    return Err(Error::Isolation);
+                                }
+                                std::thread::sleep(Duration::from_millis(10));
+                            }
+                            check()?;
+                            // A distinct fixed protocol byte, never caller input.
+                            socket.write_all(&[2])?;
+                        }
                     }
                 }
             }
@@ -409,8 +441,18 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
         return Err(Error::Isolation);
     }
     let mut socket = File::from(OwnedFd::from(socket));
-    let landlock_abi = confinement::apply_probe(cwd.pinned_fd())?;
-    let filesystem_denial_verified = File::open("/proc/self/status").is_err() && File::open(".").is_err();
+    if input.manifest_check
+        && (input.dual_stream || input.hold_for_interaction || input.output_limit_bytes < MANIFEST_REPORT_BYTES as u32)
+    {
+        return Err(Error::Invalid);
+    }
+    let landlock_abi = if input.manifest_check {
+        confinement::apply(cwd.pinned_fd())?
+    } else {
+        confinement::apply_probe(cwd.pinned_fd())?
+    };
+    let filesystem_denial_verified =
+        File::open("/proc/self/status").is_err() && (input.manifest_check || File::open(".").is_err());
     let network_denial_verified = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) } < 0
         && std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     let process_creation_denial_verified = unsafe { libc::syscall(libc::SYS_clone, libc::CLONE_THREAD, 0, 0, 0, 0) }
@@ -438,6 +480,42 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
     }
     if cwd.lease_identity()? != (input.device, input.inode) {
         return Err(Error::Isolation);
+    }
+    if input.manifest_check {
+        let mut stdout = String::with_capacity(MANIFEST_REPORT_BYTES);
+        for name in MANIFEST_FILES {
+            let state = match cwd.read(name) {
+                Ok(page) => {
+                    if serde_json::from_str::<serde_json::Value>(&page.content).is_ok_and(|v| v.is_object()) {
+                        "valid"
+                    } else {
+                        "invalid"
+                    }
+                }
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => "missing",
+                Err(_) => "refused",
+            };
+            let data = manifest_record(name, state);
+            channel::write_frame(
+                &mut socket,
+                &OutputChunk {
+                    stderr: false,
+                    cursor: stdout.len() as u32,
+                    data: data.clone(),
+                },
+                channel::REQUEST_MAX,
+            )?;
+            stdout.push_str(&data);
+        }
+        let receipt = Receipt {
+            state: TerminalState::Succeeded,
+            exit_code: Some(0),
+            stdout,
+            stderr: String::new(),
+            truncated: false,
+        };
+        channel::write_frame(&mut socket, &receipt, channel::RESPONSE_MAX)?;
+        return Ok(());
     }
     let receipt = recipe_receipt(input.output_limit_bytes, input.dual_stream);
     for (stderr, bytes) in [(false, receipt.stdout.as_bytes()), (true, receipt.stderr.as_bytes())] {

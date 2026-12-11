@@ -359,7 +359,7 @@ fn register_tools(mutation: bool) {
             "read_process_output",
         ]);
         if local_process_interaction_enabled() {
-            tools.push("interact_process");
+            tools.extend(["interact_process", "interact_with_process", "kill_process"]);
         }
     }
     ::mcp::endpoint(::mcp::Endpoint::new("projects")

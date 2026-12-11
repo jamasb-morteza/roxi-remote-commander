@@ -431,3 +431,41 @@ fn dual_spool_reopen_preserves_scoped_unknown_prefix_and_enforces_budget() {
         assert!(j.accept_new(job, &digest).await.is_err());
     });
 }
+
+#[test]
+fn process_spool_v0_upgrade_preserves_existing_rows_and_expands_bound() {
+    let (_tmp, store, _root, profile) = setup();
+    let job = identity();
+    let proof = "ab".repeat(32);
+    runtime().block_on(async {
+        let dir=store.profile_dir(profile);
+        let journal=Journal::open_process(&dir,profile).await.unwrap();
+        journal.accept_new(job,&proof).await.unwrap();
+        journal.mark_running(job).await.unwrap();
+        journal.append_process_output(job,&proof,false,0,"workspace_probe_",64).await.unwrap();
+        journal.close().await;
+        let pool=sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("process-journal.sqlite"))).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        sqlx::query("CREATE TABLE old_spool(job_id TEXT PRIMARY KEY REFERENCES jobs(id),stdout TEXT NOT NULL DEFAULT '',stderr TEXT NOT NULL DEFAULT '',CHECK(length(CAST(stdout AS BLOB))+length(CAST(stderr AS BLOB))<=64))").execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO old_spool SELECT job_id,stdout,stderr FROM process_output_spool").execute(&mut *tx).await.unwrap();
+        sqlx::query("DROP TABLE process_output_spool").execute(&mut *tx).await.unwrap();
+        sqlx::query("ALTER TABLE old_spool RENAME TO process_output_spool").execute(&mut *tx).await.unwrap();
+        sqlx::query("PRAGMA user_version=0").execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap();pool.close().await;
+        let journal=Journal::open_process(&dir,profile).await.unwrap();
+        assert_eq!(journal.process_spool(job,&proof).await.unwrap(),Some(("workspace_probe_".into(),String::new())));
+        assert_eq!(journal.recover_after_process_restart().await.unwrap(),1);
+        let manifest=identity();
+        journal.accept_new(manifest,&proof).await.unwrap();journal.mark_running(manifest).await.unwrap();
+        let report=MANIFEST_FILES.iter().map(|name|manifest_record(name,"valid")).collect::<String>();
+        for (i,chunk) in report.as_bytes().chunks(MANIFEST_RECORD_BYTES).enumerate(){
+            journal.append_process_output(manifest,&proof,false,(i*MANIFEST_RECORD_BYTES) as u32,std::str::from_utf8(chunk).unwrap(),128).await.unwrap();
+        }
+        assert_eq!(journal.process_spool(manifest,&proof).await.unwrap(),Some((report,String::new())));
+        assert!(journal.append_process_output(manifest,&proof,false,128,"x",129).await.is_err());
+        journal.close().await;
+        let journal=Journal::open_process(&dir,profile).await.unwrap();
+        assert_eq!(journal.process_spool(job,&proof).await.unwrap(),Some(("workspace_probe_".into(),String::new())));
+        assert_eq!(journal.process_spool(manifest,&proof).await.unwrap().unwrap().0.len(),128);
+    });
+}

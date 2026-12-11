@@ -65,10 +65,28 @@ struct InteractionInput {
     interaction: crate::domains::jobs::dto::process::Interaction,
 }
 
+#[cfg(feature = "local-mcp-oauth")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KillInput {
+    organization_id: String,
+    project_id: String,
+    job_id: String,
+}
+
 pub(super) fn register_tools() {
     #[cfg(feature = "local-mcp-oauth")]
     if crate::mcp::local_oauth::enabled() {
-        ::mcp::register(::mcp::Tool::new("interact_process","Request continue or stop of your own approved workspace_probe_hold_v1 job after GO. A request is not proof of exit or stop. No free-form input or host PID.")
+        ::mcp::register(::mcp::Tool::new("kill_process","Request stop of your own approved hold or manifest-check job after GO. Uses the job UUID, never a host PID. Request acceptance does not prove termination.")
+            .text("organization_id","Organization UUID").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
+            .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
+            .handle_with(|i:KillInput|async move{
+                scoped("process.request",async |p|{
+                    crate::domains::jobs::actions::interact_process::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project_id,&i.job_id,crate::domains::jobs::dto::process::Interaction::Stop).await
+                }).await
+            }));
+        for name in ["interact_process", "interact_with_process"] {
+            ::mcp::register(::mcp::Tool::new(name,"Request continue of your own approved hold probe, or stop of a hold or manifest check after GO. A request is not proof of exit or stop. No free-form input or host PID.")
             .text("organization_id","Organization UUID").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
             .argument("interaction",json!({"type":"string","enum":["continue","stop"]}),true)
             .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
@@ -77,18 +95,20 @@ pub(super) fn register_tools() {
                     crate::domains::jobs::actions::interact_process::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project_id,&i.job_id,i.interaction).await
                 }).await
             }));
+        }
     }
 
     let recipes = if cfg!(feature = "local-mcp-oauth") && read_pilot::local_process_interaction_enabled() {
         json!([
             "workspace_probe_v1",
             "workspace_probe_hold_v1",
-            "workspace_probe_dual_v1"
+            "workspace_probe_dual_v1",
+            "workspace_manifest_check_v1"
         ])
     } else {
         json!(["workspace_probe_v1"])
     };
-    ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed, fixed workspace probe recipe. Returns a pending job; only an explicitly enabled native test Runner with local consent can execute it. Arbitrary commands, arguments, executable paths and stdin are not accepted.")
+    ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed workspace recipe (probe or JSON manifest validation). Returns a pending job; only an explicitly enabled native test Runner with local consent can execute it. Arbitrary commands, arguments, executable paths and stdin are not accepted.")
         .text("organization_id","Organization UUID")
         .text("project","Project UUID or exact unique name")
         .text("machine","Alias, role:<role>, or id:<UUID>")
@@ -97,7 +117,7 @@ pub(super) fn register_tools() {
         .argument("recipe",json!({"type":"string","enum":recipes}),true)
         .text("cwd","Workspace-relative directory or '.'")
         .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":8000}),true)
-        .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":32768}),true)
+        .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":32768,"description":"Manifest check requires at least 128 bytes; probes accept smaller budgets."}),true)
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).only_adds().idempotent().closed_world()
         .handle_with(|i:StartInput|async move{
             scoped("process.request",async |p|{
@@ -136,7 +156,7 @@ pub(super) fn register_tools() {
         .handle_with(|i:ListInput|async move{
             scoped("process.request",async |p|{
                 Ok(json!({"requests":list_process_intents::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project_id).await?,
-                    "execution_enabled":false}))
+                    "execution_enabled":false,"production_execution_enabled":false,"isolated_managed_pilot":read_pilot::local_process_interaction_enabled(),"requires_local_approval":true}))
             }).await
         }));
 }

@@ -372,7 +372,7 @@ impl ManagedProcessSession {
         cursor: u32,
         data: &str,
     ) -> Result<()> {
-        if data.is_empty() || data.len() > 16 {
+        if data.is_empty() || data.len() > 32 {
             return Err(Error::Invalid);
         }
         let end = cursor.checked_add(data.len() as u32).ok_or(Error::Invalid)?;
@@ -405,7 +405,7 @@ impl ManagedProcessSession {
         cursor: u32,
         data: &str,
     ) -> Result<bool> {
-        if data.is_empty() || data.len() > 16 {
+        if data.is_empty() || data.len() > 32 {
             return Err(Error::Invalid);
         }
         let end = cursor.checked_add(data.len() as u32).ok_or(Error::Invalid)?;

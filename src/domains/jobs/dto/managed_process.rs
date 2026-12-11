@@ -73,6 +73,19 @@ impl ProcessOffer {
         Ok(super::process::expected_streams(*recipe, *output_limit_bytes as usize))
     }
     pub fn validate_output_chunk(&self, stderr: bool, cursor: u32, data: &str) -> laravel::Result<()> {
+        if matches!(
+            self.operation,
+            Operation::StartProcess {
+                recipe: super::process::ProcessRecipe::WorkspaceManifestCheckV1,
+                ..
+            }
+        ) {
+            return laravel::abort_unless(
+                !stderr && super::process::valid_manifest_record(cursor as usize, data),
+                422,
+            );
+        }
+
         let (out, err, _) = self.expected_streams()?;
         let expected = if stderr { err } else { out };
         let start = cursor as usize;
@@ -83,6 +96,22 @@ impl ProcessOffer {
         )
     }
     pub fn validate_receipt(&self, receipt: &ReadReceipt) -> laravel::Result<()> {
+        if matches!(
+            self.operation,
+            Operation::StartProcess {
+                recipe: super::process::ProcessRecipe::WorkspaceManifestCheckV1,
+                ..
+            }
+        ) && receipt.state == "succeeded"
+        {
+            return laravel::abort_unless(
+                receipt.exit_code == 0
+                    && receipt.stderr.is_empty()
+                    && !receipt.truncated
+                    && super::process::valid_manifest_report(&receipt.stdout),
+                422,
+            );
+        }
         let (out, err, truncated) = self.expected_streams()?;
         let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
             return Err(laravel::abort(422));

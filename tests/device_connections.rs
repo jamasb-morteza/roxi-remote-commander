@@ -5100,17 +5100,36 @@ async fn process_recovery_fixture(
     let crash_gate = Arc::new(gateway::MutationGate::default());
     let hold = mode.starts_with("hold_");
     let dual = mode.starts_with("dual_");
+    let manifest = mode.starts_with("manifest_");
+    let hold = hold || mode == "kill_hold";
+    let manifest_expected = if manifest {
+        use roxi_agent::jobs::process::{MANIFEST_FILES, manifest_record};
+        // Actual disposable fixture contents; a symlink is refused, not followed.
+        std::fs::write(root.join("composer.json"), r#"{"require":{"php":"^8.2"}}"#).unwrap();
+        std::fs::write(root.join("composer.lock"), "not JSON").unwrap();
+        std::os::unix::fs::symlink("composer.json", root.join("package-lock.json")).unwrap();
+        MANIFEST_FILES
+            .iter()
+            .zip(["valid", "invalid", "missing", "refused"])
+            .map(|(name, state)| manifest_record(name, state))
+            .collect::<String>()
+    } else {
+        String::new()
+    };
+
     let fault = match mode.as_str() {
         "hold_continue" | "hold_stop" | "hold_deadline" | "hold_revoke" | "hold_supersede" | "hold_poll_loss"
-        | "hold_policy" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
+        | "hold_policy" | "kill_hold" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
         "crash" | "cancel" => gateway::MutationFault::PauseAuthorize(crash_gate.clone()),
         "completion" => gateway::MutationFault::LoseCompletionReply,
         "claim_loss" => gateway::MutationFault::LoseClaimReply,
-        "output" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
+        "output" | "manifest_live" | "manifest_stop_race" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
         "dual_live" | "dual_truncated" | "dual_crash" => gateway::MutationFault::PauseStderr(crash_gate.clone()),
         "dual_loss" | "dual_revoke" | "dual_unknown" => gateway::MutationFault::LoseOutputReply,
         "dual_backpressure" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
-        "output_loss" | "output_policy" => gateway::MutationFault::LoseOutputReply,
+        "output_loss" | "output_policy" | "manifest_loss" | "manifest_policy" => {
+            gateway::MutationFault::LoseOutputReply
+        }
         "authorize" => gateway::MutationFault::LoseAuthorizeReply,
         "stall" => gateway::MutationFault::StallCheck,
         _ => panic!("unsupported recovery fixture"),
@@ -5120,7 +5139,7 @@ async fn process_recovery_fixture(
     app::mcp::tools::read_pilot::register_oauth();
     let before = request_quota::own_usage(actor.id, org).await?.used;
     let input = json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,"request_id":Uuid::new_v4().to_string(),
-        "recipe":if dual{"workspace_probe_dual_v1"}else if hold{"workspace_probe_hold_v1"}else{"workspace_probe_v1"},"cwd":".","runtime_ms":if mode=="hold_deadline"{1200}else if hold{6500}else{1000},"output_limit_bytes":if mode=="dual_truncated"{31}else{4096}});
+        "recipe":if manifest{"workspace_manifest_check_v1"}else if dual{"workspace_probe_dual_v1"}else if hold{"workspace_probe_hold_v1"}else{"workspace_probe_v1"},"cwd":".","runtime_ms":if mode=="hold_deadline"{1200}else if hold{6500}else{1000},"output_limit_bytes":if mode=="dual_truncated"{31}else{4096}});
     let response=qa_http(app.post("/api/mcp/projects").header("authorization",format!("Bearer {token}"))
         .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"start_process","arguments":input}}))).await;
     response.assert_ok();
@@ -5148,8 +5167,17 @@ async fn process_recovery_fixture(
         response.assert_ok();
         response.json()
     };
+    let kill =
+        async |bearer: &str| {
+            let response=qa_http(app.post("/api/mcp/projects").header("authorization",format!("Bearer {bearer}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"kill_process","arguments":{
+                "organization_id":org,"project_id":project,"job_id":id.to_string()
+            }}}))).await;
+            response.assert_ok();
+            response.json()
+        };
     let denied = |body: &serde_json::Value| body.get("error").is_some() || body["result"]["isError"] == true;
-    let alternate = if mode == "hold_continue" {
+    let alternate = if matches!(mode.as_str(), "hold_continue" | "kill_hold") {
         Some(
             Box::pin(issue_local_operation_token_inner(app, actor, org, true, false))
                 .await?
@@ -5158,9 +5186,91 @@ async fn process_recovery_fixture(
     } else {
         None
     };
+    if manifest || mode == "kill_hold" {
+        assert!(denied(&kill(&token).await));
+    }
     if hold {
         assert!(denied(&interact(&token, "continue").await));
         assert!(denied(&interact(&token, "stop").await));
+    }
+    if mode == "manifest_policy" {
+        use roxi_agent::connections::managed_process::{ControlRequest, ManagedProcessSession};
+        use roxi_agent::jobs::read::WireReceipt;
+        pilot.shutdown().await.unwrap();
+        drop(pilot);
+        let store = Store::open(state).unwrap();
+        let mut session = ManagedProcessSession::open_local(&store, profile).await.unwrap();
+        let offer = session.offer(id).await.unwrap();
+        let (lease, _) = session.claim(&store, &offer).await.unwrap();
+        let dispatch = lease.dispatch_id;
+        let first = &manifest_expected[..32];
+        assert!(session.append_stream(id, dispatch, false, 0, first).await.is_err());
+        session.authorize(id, dispatch).await.unwrap();
+        assert!(session.append_stream(id, dispatch, true, 0, first).await.is_err());
+        assert!(
+            session
+                .append_stream(id, dispatch, false, 0, "arbitrary text")
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .append_stream(id, dispatch, false, 32, &manifest_expected[32..64])
+                .await
+                .is_err()
+        );
+        // Keep the existing ten-frame/second transport limit.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        session.append_stream(id, dispatch, false, 0, first).await.unwrap();
+        session.append_stream(id, dispatch, false, 0, first).await.unwrap();
+        assert!(
+            session
+                .append_stream(
+                    id,
+                    dispatch,
+                    false,
+                    0,
+                    &roxi_agent::jobs::process::manifest_record("composer.json", "missing")
+                )
+                .await
+                .is_err()
+        );
+        let invalid = WireReceipt {
+            state: "succeeded".into(),
+            exit_code: 0,
+            stdout: format!("{}{}", &manifest_expected[..32], "x".repeat(96)),
+            stderr: String::new(),
+            truncated: false,
+        };
+        assert!(session.complete(id, dispatch, &invalid).await.is_err());
+        assert!(denied(&interact(&token, "continue").await));
+        assert!(!denied(&kill(&token).await));
+        assert_eq!(session.poll_control(id, dispatch).await.unwrap(), ControlRequest::Stop);
+        let id_text = id.to_string();
+        let invalid = "z".repeat(32);
+        assert!(db::transaction(async |tx|db::query!(tx,"UPDATE remote_job_intents SET process_observed_stdout=process_observed_stdout||{invalid} WHERE id=CAST({id_text} AS uuid)").update().await).await.is_err());
+        let mut fresh = ManagedProcessSession::open_local(&store, profile).await.unwrap();
+        assert!(
+            fresh
+                .append_stream(id, dispatch, false, 32, &manifest_expected[32..64])
+                .await
+                .is_err()
+        );
+        fresh.unknown(id, dispatch).await.unwrap();
+        assert!(denied(&kill(&token).await));
+        assert!(
+            get_project_job::result(actor.id, org, project, &id.to_string())
+                .await?
+                .receipt
+                .is_none()
+        );
+        assert_eq!(page(0, "stdout").await["data"], first);
+        assert_eq!(page(0, "stdout").await["state"], "unknown");
+        assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+        println!(
+            "Manifest policy: pre-GO, wrong stream/order, arbitrary output, changed prefix, forged receipt, stale session and terminal stop denied"
+        );
+        return Ok(());
     }
     if mode == "dual_unknown" {
         use roxi_agent::{connections::managed_process::ManagedProcessSession, jobs::process::LocalProcessOwner};
@@ -5629,6 +5739,53 @@ async fn process_recovery_fixture(
             assert_eq!(tail["eof"], false);
             crash_gate.release();
         }
+        if matches!(mode.as_str(), "manifest_live" | "manifest_stop_race") {
+            tokio::time::timeout(Duration::from_secs(8), crash_gate.entered())
+                .await
+                .unwrap();
+            let first = page(0, "stdout").await;
+            assert_eq!(first["data"], &manifest_expected[..32]);
+            assert_eq!(first["next_cursor"], 32);
+            assert_eq!(first["source"], "observed");
+            assert_eq!(first["state"], "claimed");
+            assert_eq!(first["eof"], false);
+            assert_eq!(page(32, "stdout").await["data"], "");
+            assert!(denied(&interact(&token, "continue").await));
+            if mode == "manifest_stop_race" {
+                // Guarantee that the actual worker has completed locally
+                // while the first observed output ACK is still paused.
+                let path = state
+                    .join("profiles")
+                    .join(profile.to_string())
+                    .join("process-journal.sqlite");
+                let pool = sqlx::SqlitePool::connect_with(
+                    sqlx::sqlite::SqliteConnectOptions::new().filename(path).read_only(true),
+                )
+                .await
+                .unwrap();
+                tokio::time::timeout(Duration::from_secs(1), async {
+                    loop {
+                        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM job_receipts WHERE job_id=?")
+                            .bind(id.to_string())
+                            .fetch_one(&pool)
+                            .await
+                            .unwrap();
+                        if n == 1 {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                pool.close().await;
+                let reply = kill(&token).await;
+                assert!(!denied(&reply), "{reply}");
+                assert_eq!(reply["result"]["structuredContent"]["state"], "claimed");
+                assert_eq!(reply["result"]["structuredContent"]["process_control_request"], "stop");
+            }
+            crash_gate.release();
+        }
         if mode == "output" {
             tokio::time::timeout(Duration::from_secs(8), crash_gate.entered())
                 .await
@@ -5668,6 +5825,14 @@ async fn process_recovery_fixture(
                     "continue"
                 );
                 assert!(!denied(&interact(&token, "continue").await));
+            } else if mode == "kill_hold" {
+                assert!(denied(&kill(alternate.as_ref().unwrap()).await));
+                let reply = kill(&token).await;
+                assert!(!denied(&reply), "{reply}");
+                assert_eq!(reply["result"]["structuredContent"]["state"], "claimed");
+                assert_eq!(reply["result"]["structuredContent"]["process_control_request"], "stop");
+                assert!(!denied(&kill(&token).await));
+                assert!(denied(&interact(&token, "continue").await));
             } else if matches!(mode.as_str(), "hold_stop" | "hold_supersede") {
                 if mode == "hold_supersede" {
                     assert!(!denied(&interact(&token, "continue").await));
@@ -5796,7 +5961,24 @@ async fn process_recovery_fixture(
         let journal = Journal::open_process(&store.profile_dir(profile), profile)
             .await
             .unwrap();
-        if dual {
+        if manifest {
+            let receipt = journal.receipt(identity).await.unwrap().unwrap();
+            assert_eq!(receipt.state, TerminalState::Succeeded, "{receipt:?}");
+            assert_eq!(receipt.stdout, manifest_expected);
+            assert_eq!(receipt.stderr, "");
+            assert!(!receipt.truncated);
+            let pending = journal.unreconciled_receipts().await.unwrap();
+            if mode == "manifest_loss" {
+                assert_eq!(pending.len(), 1);
+                assert_eq!(
+                    journal.process_spool(identity, &pending[0].digest).await.unwrap(),
+                    Some((manifest_expected.clone(), String::new()))
+                );
+                assert_eq!(page(0, "stdout").await["data"], &manifest_expected[..32]);
+            } else {
+                assert!(pending.is_empty());
+            }
+        } else if dual {
             let receipt = journal.receipt(identity).await.unwrap().unwrap();
             assert_eq!(receipt.state, TerminalState::Succeeded, "{receipt:?}");
             assert_eq!(receipt.stdout, "workspace_probe_v1: ready\n");
@@ -5955,8 +6137,9 @@ async fn process_recovery_fixture(
     daemon.await.unwrap().unwrap();
     let expected = match mode.as_str() {
         "completion" | "output" | "output_loss" | "hold_continue" | "dual_live" | "dual_truncated" | "dual_loss"
-        | "dual_crash" | "dual_backpressure" | "dual_revoke" => "succeeded",
-        "cancel" | "hold_stop" | "hold_revoke" | "hold_supersede" | "hold_poll_loss" => "cancelled",
+        | "dual_crash" | "dual_backpressure" | "dual_revoke" | "manifest_live" | "manifest_loss"
+        | "manifest_stop_race" => "succeeded",
+        "cancel" | "hold_stop" | "hold_revoke" | "hold_supersede" | "hold_poll_loss" | "kill_hold" => "cancelled",
         "hold_deadline" => "failed",
         _ => "unknown",
     };
@@ -5986,11 +6169,14 @@ async fn process_recovery_fixture(
             events,
             match mode.as_str() {
                 "completion" | "output" | "output_loss" | "dual_live" | "dual_truncated" | "dual_loss"
-                | "dual_crash" | "dual_backpressure" | "dual_revoke" => "created,claimed,process_authorized,succeeded",
+                | "dual_crash" | "dual_backpressure" | "dual_revoke" | "manifest_live" | "manifest_loss" =>
+                    "created,claimed,process_authorized,succeeded",
+                "manifest_stop_race" => "created,claimed,process_authorized,process_stop_requested,succeeded",
                 "authorize" => "created,claimed,process_authorized,unknown",
                 "cancel" => "created,claimed,cancel_requested,cancelled",
                 "hold_continue" => "created,claimed,process_authorized,process_continue_requested,succeeded",
-                "hold_stop" | "hold_poll_loss" => "created,claimed,process_authorized,process_stop_requested,cancelled",
+                "hold_stop" | "hold_poll_loss" | "kill_hold" =>
+                    "created,claimed,process_authorized,process_stop_requested,cancelled",
                 "hold_supersede" =>
                     "created,claimed,process_authorized,process_continue_requested,process_stop_requested,cancelled",
                 "hold_revoke" => "created,claimed,process_authorized,cancelled",
@@ -6034,6 +6220,28 @@ async fn process_recovery_fixture(
             } else {
                 "workspace_probe_v1: diagnostic\n"
             }
+        );
+    }
+    if manifest {
+        let final_page = page(32, "stdout").await;
+        assert_eq!(final_page["data"], &manifest_expected[32..]);
+        assert_eq!(final_page["source"], "receipt");
+        assert_eq!(final_page["state"], "succeeded");
+        assert_eq!(final_page["eof"], true);
+        assert_eq!(final_page["truncated"], false);
+        assert!(denied(&kill(&token).await));
+        let stored =
+            db::query!("SELECT process_observed_stdout FROM remote_job_intents WHERE id=CAST({id_str} AS uuid)")
+                .scalar::<String>()
+                .await?
+                .unwrap();
+        assert_eq!(stored, manifest_expected);
+        assert_eq!(std::fs::read_to_string(root.join("composer.lock")).unwrap(), "not JSON");
+        assert!(
+            std::fs::symlink_metadata(root.join("package-lock.json"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
         );
     }
     if hold && mode != "hold_revoke" {

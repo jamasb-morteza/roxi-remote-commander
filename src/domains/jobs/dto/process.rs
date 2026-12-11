@@ -8,6 +8,31 @@ pub enum ProcessRecipe {
     WorkspaceProbeV1,
     WorkspaceProbeHoldV1,
     WorkspaceProbeDualV1,
+    WorkspaceManifestCheckV1,
+}
+
+pub const MANIFEST_FILES: [&str; 4] = ["composer.json", "composer.lock", "package.json", "package-lock.json"];
+pub const MANIFEST_RECORD_BYTES: usize = 32;
+pub const MANIFEST_REPORT_BYTES: usize = MANIFEST_FILES.len() * MANIFEST_RECORD_BYTES;
+pub const MANIFEST_STATES: [&str; 4] = ["valid", "missing", "invalid", "refused"];
+pub fn manifest_record(name: &str, state: &str) -> String {
+    format!("{name:<23} {state:>7}\n")
+}
+pub fn valid_manifest_record(cursor: usize, data: &str) -> bool {
+    cursor.is_multiple_of(MANIFEST_RECORD_BYTES)
+        && data.len() == MANIFEST_RECORD_BYTES
+        && MANIFEST_FILES
+            .get(cursor / MANIFEST_RECORD_BYTES)
+            .is_some_and(|name| MANIFEST_STATES.iter().any(|state| manifest_record(name, state) == data))
+}
+pub fn valid_manifest_report(data: &str) -> bool {
+    data.is_ascii()
+        && data.len() == MANIFEST_REPORT_BYTES
+        && data
+            .as_bytes()
+            .chunks(MANIFEST_RECORD_BYTES)
+            .enumerate()
+            .all(|(i, part)| valid_manifest_record(i * MANIFEST_RECORD_BYTES, std::str::from_utf8(part).unwrap_or("")))
 }
 
 pub(crate) const PROBE_STDOUT: &str = "workspace_probe_v1: ready\n";

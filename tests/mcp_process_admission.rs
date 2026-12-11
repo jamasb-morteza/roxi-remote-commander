@@ -351,3 +351,50 @@ fn process_contract_has_identical_hub_and_agent_encoding() {
     agent.validate().unwrap();
     assert_eq!(serde_json::to_vec(&hub).unwrap(), serde_json::to_vec(&agent).unwrap());
 }
+
+#[test]
+fn manifest_contract_is_identical_at_both_boundaries() {
+    use app::domains::jobs::dto::{intent::Operation, process as hub};
+    use roxi_agent::jobs::process as runner;
+    let input = serde_json::json!({"kind":"start_process","recipe":"workspace_manifest_check_v1","cwd":".","runtime_ms":1000,"output_limit_bytes":128});
+    let h: Operation = serde_json::from_value(input.clone()).unwrap();
+    let r: runner::ProcessRequest = serde_json::from_value(input.clone()).unwrap();
+    h.validate().unwrap();
+    r.validate().unwrap();
+    assert_eq!(serde_json::to_vec(&h).unwrap(), serde_json::to_vec(&r).unwrap());
+    for name in hub::MANIFEST_FILES {
+        for state in hub::MANIFEST_STATES {
+            assert_eq!(hub::manifest_record(name, state), runner::manifest_record(name, state));
+        }
+    }
+    let report = hub::MANIFEST_FILES
+        .iter()
+        .zip(hub::MANIFEST_STATES)
+        .map(|(n, s)| hub::manifest_record(n, s))
+        .collect::<String>();
+    assert_eq!(report.len(), 128);
+    assert!(hub::valid_manifest_report(&report));
+    assert!(runner::valid_manifest_report(&report));
+    for text in [
+        report[..127].to_owned(),
+        report.replace("  valid", " broken"),
+        report.replace("composer.json", "secret.txt   "),
+    ] {
+        assert!(!hub::valid_manifest_report(&text));
+        assert!(!runner::valid_manifest_report(&text));
+    }
+    let mut invalid = input;
+    invalid["output_limit_bytes"] = 127.into();
+    assert!(
+        serde_json::from_value::<Operation>(invalid.clone())
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+    assert!(
+        serde_json::from_value::<runner::ProcessRequest>(invalid)
+            .unwrap()
+            .validate()
+            .is_err()
+    );
+}

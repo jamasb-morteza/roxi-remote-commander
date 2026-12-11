@@ -73,11 +73,18 @@ impl Operation {
             |p: &str| valid(p) && p.split('/').all(|c| c.len() <= 255 && !c.starts_with(".roxi-edit-"));
         match self {
             Self::StartProcess {
+                recipe,
                 cwd,
                 runtime_ms,
                 output_limit_bytes,
-                ..
-            } => super::process::validate_request(cwd, *runtime_ms, *output_limit_bytes),
+            } => {
+                super::process::validate_request(cwd, *runtime_ms, *output_limit_bytes)?;
+                laravel::abort_unless(
+                    *recipe != super::process::ProcessRecipe::WorkspaceManifestCheckV1
+                        || *output_limit_bytes >= super::process::MANIFEST_REPORT_BYTES as u32,
+                    422,
+                )
+            }
             Self::ListDirectory { path } => laravel::abort_unless(path == "." || directory_path(path), 422),
             Self::CreateDirectory { path } => laravel::abort_unless(directory_path(path), 422),
             Self::Move { path, destination } => laravel::abort_unless(

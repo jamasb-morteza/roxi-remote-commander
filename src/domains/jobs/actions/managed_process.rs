@@ -102,7 +102,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                 local_mcp::verify_process_origin(&id).await?;
                 let action=db::query!(tx,"SELECT COALESCE(process_control_request,'current') FROM remote_job_intents
                     WHERE id=CAST({id} AS uuid) AND state='claimed' AND process_managed
-                    AND operation->>'recipe'='workspace_probe_hold_v1' AND process_authorized_at IS NOT NULL
+                    AND operation->>'recipe' IN ('workspace_probe_hold_v1','workspace_manifest_check_v1') AND process_authorized_at IS NOT NULL
                     AND dispatch_id=CAST({dispatch} AS uuid) AND managed_session_id=CAST({session} AS uuid)
                     AND lease_expires_at>clock_timestamp()").scalar::<String>().await?.or_abort(409)?;
                 Ok(match action.as_str(){"continue"=>Outcome::ContinueRequested,"stop"=>Outcome::StopRequested,"current"=>Outcome::Current,_=>return Err(laravel::abort(409))})
@@ -117,7 +117,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     AND process_authorized_at IS NOT NULL AND cancel_requested_at IS NULL
                     AND dispatch_id=CAST({dispatch} AS uuid) AND (
                        (NOT {recovery} AND managed_session_id=CAST({session} AS uuid))
-                       OR ({recovery} AND managed_session_id<>CAST({session} AS uuid) AND operation->>'recipe'='workspace_probe_dual_v1'))
+                       OR ({recovery} AND managed_session_id<>CAST({session} AS uuid) AND operation->>'recipe' IN ('workspace_probe_dual_v1','workspace_manifest_check_v1')))
                     AND lease_expires_at>clock_timestamp()").scalar::<String>().await?.or_abort(409)?;
                 let start=cursor as usize;
                 let end=start+data.len();

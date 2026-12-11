@@ -59,7 +59,8 @@ pub async fn execute(
             )
         }
         (Stream::Stdout, _) if !observed.is_empty() => {
-            let truncated = observed.len() == stdout_limit && stdout_limit < PROBE_STDOUT.len();
+            let truncated =
+                !result.status.manifest_check && observed.len() == stdout_limit && stdout_limit < PROBE_STDOUT.len();
             (observed, "observed", truncated)
         }
         (Stream::Stdout, Some(receipt)) => (receipt.stdout, "receipt", receipt.truncated),

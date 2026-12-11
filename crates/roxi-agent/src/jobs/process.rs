@@ -20,6 +20,31 @@ pub enum ProcessRecipe {
     WorkspaceProbeV1,
     WorkspaceProbeHoldV1,
     WorkspaceProbeDualV1,
+    WorkspaceManifestCheckV1,
+}
+
+pub const MANIFEST_FILES: [&str; 4] = ["composer.json", "composer.lock", "package.json", "package-lock.json"];
+pub const MANIFEST_RECORD_BYTES: usize = 32;
+pub const MANIFEST_REPORT_BYTES: usize = MANIFEST_FILES.len() * MANIFEST_RECORD_BYTES;
+pub const MANIFEST_STATES: [&str; 4] = ["valid", "missing", "invalid", "refused"];
+pub fn manifest_record(name: &str, state: &str) -> String {
+    format!("{name:<23} {state:>7}\n")
+}
+pub fn valid_manifest_record(cursor: usize, data: &str) -> bool {
+    cursor.is_multiple_of(MANIFEST_RECORD_BYTES)
+        && data.len() == MANIFEST_RECORD_BYTES
+        && MANIFEST_FILES
+            .get(cursor / MANIFEST_RECORD_BYTES)
+            .is_some_and(|name| MANIFEST_STATES.iter().any(|state| manifest_record(name, state) == data))
+}
+pub fn valid_manifest_report(data: &str) -> bool {
+    data.is_ascii()
+        && data.len() == MANIFEST_REPORT_BYTES
+        && data
+            .as_bytes()
+            .chunks(MANIFEST_RECORD_BYTES)
+            .enumerate()
+            .all(|(i, part)| valid_manifest_record(i * MANIFEST_RECORD_BYTES, std::str::from_utf8(part).unwrap_or("")))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -51,6 +76,18 @@ impl ProcessRequest {
             }
         )
     }
+    pub(crate) fn manifest_check(&self) -> bool {
+        matches!(
+            self,
+            Self::StartProcess {
+                recipe: ProcessRecipe::WorkspaceManifestCheckV1,
+                ..
+            }
+        )
+    }
+    pub(crate) fn durable_output(&self) -> bool {
+        self.dual_stream() || self.manifest_check()
+    }
     pub(crate) fn parameters(&self) -> (&str, u32, u32) {
         match self {
             Self::StartProcess {
@@ -66,6 +103,7 @@ impl ProcessRequest {
         if (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
             || !(100..=8000).contains(&runtime)
             || !(1..=32768).contains(&output)
+            || (self.manifest_check() && output < MANIFEST_REPORT_BYTES as u32)
         {
             return Err(Error::Invalid);
         }
@@ -432,7 +470,9 @@ impl LocalProcessOwner {
         }
         let output = offer.operation.parameters().2;
         let interactive = offer.operation.holds_for_interaction();
-        let dual = offer.operation.dual_stream();
+        let dual = offer.operation.durable_output();
+        let manifest = offer.operation.manifest_check();
+        let chunk_size = if manifest { MANIFEST_RECORD_BYTES } else { 16 };
         let store = self.store.clone();
         let backend = self.backend.clone();
         let panic_fence = backend.clone();
@@ -463,14 +503,30 @@ impl LocalProcessOwner {
                         use crate::connections::managed_process::ControlRequest;
                         if dual {
                             let mut cursors = [0usize; 2];
-                            while receive.recv().await.is_some() {
+                            let mut tick = tokio::time::interval_at(
+                                tokio::time::Instant::now() + std::time::Duration::from_millis(250),
+                                std::time::Duration::from_millis(250),
+                            );
+                            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            loop {
+                                tokio::select! {
+                                    biased;
+                                    item=receive.recv()=>{if item.is_none(){break;}},
+                                    _=tick.tick(),if manifest=>{
+                                        match connected.poll_control(job.id,dispatch).await{
+                                            Ok(ControlRequest::Current)=>continue,
+                                            Ok(ControlRequest::Stop)=>{interaction_control.cancel();continue;},
+                                            _=>{interaction_control.cancel();break;},
+                                        }
+                                    }
+                                }
                                 let result = async {
                                     if let Some((stdout, stderr)) = spool.process_spool(job, &spool_proof).await? {
                                         for (index, data) in [stdout, stderr].into_iter().enumerate() {
                                             if cursors[index] > data.len() {
                                                 return Err(Error::Conflict);
                                             }
-                                            for chunk in data.as_bytes()[cursors[index]..].chunks(16) {
+                                            for chunk in data.as_bytes()[cursors[index]..].chunks(chunk_size) {
                                                 let data = std::str::from_utf8(chunk).map_err(|_| Error::Invalid)?;
                                                 connected
                                                     .append_stream(
@@ -626,16 +682,21 @@ impl LocalProcessOwner {
         let proof = offer.lease_digest(dispatch);
         let receipt = journal.receipt_bound(identity, &proof).await?;
         let unknown = journal.unknown_bound(identity, &proof).await?;
-        if offer.operation.dual_stream() && offer.state == "claimed" && (receipt.is_some() || unknown) {
+        if offer.operation.durable_output() && offer.state == "claimed" && (receipt.is_some() || unknown) {
             if let Some((stdout, stderr)) = journal.process_spool(identity, &proof).await? {
+                let chunk_size = if offer.operation.manifest_check() {
+                    MANIFEST_RECORD_BYTES
+                } else {
+                    16
+                };
                 'replay: for (err, data) in [(false, stdout), (true, stderr)] {
-                    for (i, chunk) in data.as_bytes().chunks(16).enumerate() {
+                    for (i, chunk) in data.as_bytes().chunks(chunk_size).enumerate() {
                         if !session
                             .recover_stream(
                                 job,
                                 dispatch,
                                 err,
-                                (i * 16) as u32,
+                                (i * chunk_size) as u32,
                                 std::str::from_utf8(chunk).map_err(|_| Error::Invalid)?,
                             )
                             .await?

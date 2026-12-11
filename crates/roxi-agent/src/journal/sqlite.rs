@@ -82,7 +82,23 @@ impl Journal {
     }
     pub async fn open_process(dir: &Path, profile: Uuid) -> Result<Self> {
         let journal = Self::open_named(dir, profile, "process-journal.sqlite").await?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS process_output_spool(job_id TEXT PRIMARY KEY REFERENCES jobs(id),stdout TEXT NOT NULL DEFAULT '',stderr TEXT NOT NULL DEFAULT '',CHECK(length(CAST(stdout AS BLOB))+length(CAST(stderr AS BLOB))<=64))").execute(&journal.pool).await?;
+        let mut tx = journal.pool.begin().await?;
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
+        if version == 0 {
+            sqlx::query("CREATE TABLE IF NOT EXISTS process_output_spool(job_id TEXT PRIMARY KEY REFERENCES jobs(id),stdout TEXT NOT NULL DEFAULT '',stderr TEXT NOT NULL DEFAULT '',CHECK(length(CAST(stdout AS BLOB))+length(CAST(stderr AS BLOB))<=64))").execute(&mut *tx).await?;
+            sqlx::query("CREATE TABLE process_output_spool_next(job_id TEXT PRIMARY KEY REFERENCES jobs(id),stdout TEXT NOT NULL DEFAULT '',stderr TEXT NOT NULL DEFAULT '',CHECK(length(CAST(stdout AS BLOB))+length(CAST(stderr AS BLOB))<=128))").execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO process_output_spool_next SELECT job_id,stdout,stderr FROM process_output_spool")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DROP TABLE process_output_spool").execute(&mut *tx).await?;
+            sqlx::query("ALTER TABLE process_output_spool_next RENAME TO process_output_spool")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("PRAGMA user_version=1").execute(&mut *tx).await?;
+        } else if version != 1 {
+            return Err(Error::Invalid);
+        }
+        tx.commit().await?;
         Ok(journal)
     }
     /// One bounded, durable prefix per stream; no workspace file or raw host log.
@@ -96,7 +112,7 @@ impl Journal {
         limit: u32,
     ) -> Result<()> {
         let actor = job.validate()?;
-        if data.is_empty() || data.len() > 16 || !data.is_ascii() || limit > 32768 || limit == 0 {
+        if data.is_empty() || data.len() > 32 || !data.is_ascii() || limit > 32768 || limit == 0 {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
@@ -120,7 +136,7 @@ impl Journal {
             return Err(Error::Conflict);
         }
         target.push_str(data);
-        if out.len() + err.len() > (limit as usize).min(64) {
+        if out.len() + err.len() > (limit as usize).min(128) {
             return Err(Error::Capacity);
         }
         sqlx::query("UPDATE process_output_spool SET stdout=?,stderr=? WHERE job_id=?")
