@@ -1,4 +1,5 @@
 use super::get_project_job;
+use crate::domains::jobs::dto::process::{PROBE_STDERR, PROBE_STDOUT};
 use serde::{Deserialize, Serialize};
 
 const MAX_PAGE: usize = 4096;
@@ -40,16 +41,44 @@ pub async fn execute(
     let terminal = matches!(state.as_str(), "succeeded" | "failed" | "cancelled" | "unknown");
     let observed = result.status.observed_stdout;
     let limit = result.status.process_output_limit as usize;
+    let observed_err = result.status.observed_stderr;
+    let dual = result.status.dual_stream;
+    let stdout_limit = limit.min(PROBE_STDOUT.len());
+    let stderr_limit = limit.saturating_sub(stdout_limit).min(PROBE_STDERR.len());
     let (output, source, truncated) = match (stream, result.receipt) {
         (Stream::Stdout, Some(receipt)) if receipt.state == "succeeded" => {
             laravel::abort_unless(receipt.stdout.starts_with(&observed), 500)?;
-            (receipt.stdout, "receipt", receipt.truncated)
+            (
+                receipt.stdout,
+                "receipt",
+                if dual {
+                    stdout_limit < PROBE_STDOUT.len()
+                } else {
+                    receipt.truncated
+                },
+            )
         }
         (Stream::Stdout, _) if !observed.is_empty() => {
-            let truncated = observed.len() == limit && limit < "workspace_probe_v1: ready\n".len();
+            let truncated = observed.len() == stdout_limit && stdout_limit < PROBE_STDOUT.len();
             (observed, "observed", truncated)
         }
         (Stream::Stdout, Some(receipt)) => (receipt.stdout, "receipt", receipt.truncated),
+        (Stream::Stderr, Some(receipt)) if receipt.state == "succeeded" => {
+            laravel::abort_unless(receipt.stderr.starts_with(&observed_err), 500)?;
+            (
+                receipt.stderr,
+                "receipt",
+                if dual {
+                    stderr_limit < PROBE_STDERR.len()
+                } else {
+                    receipt.truncated
+                },
+            )
+        }
+        (Stream::Stderr, _) if !observed_err.is_empty() => {
+            let truncated = dual && observed_err.len() == stderr_limit && stderr_limit < PROBE_STDERR.len();
+            (observed_err, "observed", truncated)
+        }
         (Stream::Stderr, Some(receipt)) => (receipt.stderr, "receipt", receipt.truncated),
         _ => {
             laravel::abort_unless(cursor == 0, 422)?;

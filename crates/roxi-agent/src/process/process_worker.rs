@@ -25,6 +25,7 @@ use std::{
 use uuid::Uuid;
 
 const PROBE: &str = "workspace_probe_v1: ready\n";
+const DIAGNOSTIC: &str = "workspace_probe_v1: diagnostic\n";
 #[derive(Default)]
 pub struct ProcessControl {
     cancelled: AtomicBool,
@@ -78,6 +79,7 @@ impl ExecutableIdentity {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OutputChunk {
+    stderr: bool,
     cursor: u32,
     data: String,
 }
@@ -90,6 +92,7 @@ struct Input {
     mount: u64,
     output_limit_bytes: u32,
     hold_for_interaction: bool,
+    dual_stream: bool,
 }
 
 pub(crate) struct NativeProcessBackend {
@@ -126,7 +129,7 @@ impl NativeProcessBackend {
         control: &ProcessControl,
         ready: impl FnOnce(&Evidence) -> Result<()>,
     ) -> Result<Receipt> {
-        self.run_streaming(prepared, store, expected, control, ready, |_, _| Ok(()))
+        self.run_streaming(prepared, store, expected, control, ready, |_, _, _| Ok(()))
     }
 
     pub(crate) fn run_streaming(
@@ -136,7 +139,7 @@ impl NativeProcessBackend {
         expected: &ExecutableIdentity,
         control: &ProcessControl,
         ready: impl FnOnce(&Evidence) -> Result<()>,
-        mut observed: impl FnMut(u32, &str) -> Result<()>,
+        mut observed: impl FnMut(bool, u32, &str) -> Result<()>,
     ) -> Result<Receipt> {
         let (_, runtime, output) = prepared.request.parameters();
         if self.fenced.load(Ordering::Acquire) {
@@ -164,6 +167,7 @@ impl NativeProcessBackend {
             mount: prepared.cwd.lease_mount_id()?,
             output_limit_bytes: output,
             hold_for_interaction: prepared.request.holds_for_interaction(),
+            dual_stream: prepared.request.dual_stream(),
         };
         let (mut socket, peer) = UnixStream::pair()?;
         socket.set_read_timeout(Some(Duration::from_millis(10)))?;
@@ -256,31 +260,39 @@ impl NativeProcessBackend {
             };
             // The child sends only the bounded recipe's actual output. The
             // parent validates every contiguous fragment before publishing it.
-            let expected_output = probe_receipt(output);
-            let mut cursor = 0usize;
-            for expected_chunk in expected_output.stdout.as_bytes().chunks(16) {
-                let chunk: OutputChunk = channel::read_frame(&mut socket, channel::REQUEST_MAX, check)?;
-                if chunk.cursor as usize != cursor || chunk.data.as_bytes() != expected_chunk {
-                    return Err(Error::Isolation);
-                }
-                observed(chunk.cursor, &chunk.data)?;
-                cursor += chunk.data.len();
-                if input.hold_for_interaction && cursor == expected_chunk.len() {
-                    while !control.resumed() {
-                        check()?;
-                        if child.try_wait()?.is_some() {
-                            return Err(Error::Isolation);
-                        }
-                        std::thread::sleep(Duration::from_millis(10));
+            let expected_output = recipe_receipt(output, input.dual_stream);
+            for (stderr, bytes) in [
+                (false, expected_output.stdout.as_bytes()),
+                (true, expected_output.stderr.as_bytes()),
+            ] {
+                let mut cursor = 0usize;
+                for expected_chunk in bytes.chunks(16) {
+                    let chunk: OutputChunk = channel::read_frame(&mut socket, channel::REQUEST_MAX, check)?;
+                    if chunk.stderr != stderr
+                        || chunk.cursor as usize != cursor
+                        || chunk.data.as_bytes() != expected_chunk
+                    {
+                        return Err(Error::Isolation);
                     }
-                    check()?;
-                    // A distinct fixed protocol byte, never caller input.
-                    socket.write_all(&[2])?;
+                    observed(stderr, chunk.cursor, &chunk.data)?;
+                    cursor += chunk.data.len();
+                    if input.hold_for_interaction && cursor == expected_chunk.len() {
+                        while !control.resumed() {
+                            check()?;
+                            if child.try_wait()?.is_some() {
+                                return Err(Error::Isolation);
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        check()?;
+                        // A distinct fixed protocol byte, never caller input.
+                        socket.write_all(&[2])?;
+                    }
                 }
             }
             let receipt: Receipt = channel::read_frame(&mut socket, channel::RESPONSE_MAX, check)?;
             receipt.validate()?;
-            if receipt != probe_receipt(output) {
+            if receipt != expected_output {
                 return Err(Error::Isolation);
             }
             loop {
@@ -319,14 +331,19 @@ fn bounded(value: &str, limit: u32) -> (String, bool) {
     let len = value.len().min(limit as usize);
     (value[..len].into(), len < value.len())
 }
+#[cfg(test)]
 fn probe_receipt(output: u32) -> Receipt {
+    recipe_receipt(output, false)
+}
+fn recipe_receipt(output: u32, dual: bool) -> Receipt {
     let (stdout, truncated) = bounded(PROBE, output);
+    let (stderr, stderr_truncated) = bounded(if dual { DIAGNOSTIC } else { "" }, output - stdout.len() as u32);
     Receipt {
         state: TerminalState::Succeeded,
         exit_code: Some(0),
         stdout,
-        stderr: String::new(),
-        truncated,
+        stderr,
+        truncated: truncated || stderr_truncated,
     }
 }
 pub(crate) fn terminal(state: TerminalState, reason: &str, output: u32) -> Receipt {
@@ -422,21 +439,24 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
     if cwd.lease_identity()? != (input.device, input.inode) {
         return Err(Error::Isolation);
     }
-    let receipt = probe_receipt(input.output_limit_bytes);
-    for (index, chunk) in receipt.stdout.as_bytes().chunks(16).enumerate() {
-        channel::write_frame(
-            &mut socket,
-            &OutputChunk {
-                cursor: (index * 16) as u32,
-                data: std::str::from_utf8(chunk).map_err(|_| Error::Invalid)?.into(),
-            },
-            channel::REQUEST_MAX,
-        )?;
-        if input.hold_for_interaction && index == 0 {
-            let mut resume = [0];
-            socket.read_exact(&mut resume)?;
-            if resume != [2] {
-                return Err(Error::Authentication);
+    let receipt = recipe_receipt(input.output_limit_bytes, input.dual_stream);
+    for (stderr, bytes) in [(false, receipt.stdout.as_bytes()), (true, receipt.stderr.as_bytes())] {
+        for (index, chunk) in bytes.chunks(16).enumerate() {
+            channel::write_frame(
+                &mut socket,
+                &OutputChunk {
+                    stderr,
+                    cursor: (index * 16) as u32,
+                    data: std::str::from_utf8(chunk).map_err(|_| Error::Invalid)?.into(),
+                },
+                channel::REQUEST_MAX,
+            )?;
+            if input.hold_for_interaction && index == 0 {
+                let mut resume = [0];
+                socket.read_exact(&mut resume)?;
+                if resume != [2] {
+                    return Err(Error::Authentication);
+                }
             }
         }
     }

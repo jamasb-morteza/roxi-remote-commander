@@ -54,6 +54,7 @@ pub enum MutationFault {
     LoseAuthorizeReply,
     LoseCompletionReply,
     PauseOutput(Arc<MutationGate>),
+    PauseStderr(Arc<MutationGate>),
     LoseOutputReply,
     StallCheck,
     StallProcessPoll,
@@ -96,6 +97,7 @@ impl MutationFaults {
                     MutationFault::PauseOutput(_) | MutationFault::LoseOutputReply,
                     Command::Output { .. }
                 )
+                | (MutationFault::PauseStderr(_), Command::Output { stderr: true, .. })
         );
         if matched { jobs.remove(&job) } else { None }
     }
@@ -501,7 +503,7 @@ async fn run_session(
                         Err(_)=>return "transport_error",
                     };
                     #[cfg(feature="qa-mutation-faults")]
-                    if let (Some(MutationFault::PauseOutput(gate)),Outcome::OutputAccepted{..})=(&fault,&result){
+                    if let (Some(MutationFault::PauseOutput(gate)|MutationFault::PauseStderr(gate)),Outcome::OutputAccepted{..})=(&fault,&result){
                         gate.entered.notify_one();
                         if timeout(Duration::from_secs(4),gate.release.notified()).await.is_err(){return "transport_error";}
                     }

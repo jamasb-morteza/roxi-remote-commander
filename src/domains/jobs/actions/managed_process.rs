@@ -58,6 +58,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
     db::transaction(async |tx|{
         let p=lock_session(tx,s,peer).await?;
         let (offer,key)=load(tx,&p,&id).await?;
+        let recovery=matches!(&command,Command::RecoverOutput{..});
         match command{
             Command::Offer{..}=>{
                 if offer.state=="pending_approval"{local_mcp::verify_process_origin(&id).await?;}
@@ -106,14 +107,17 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     AND lease_expires_at>clock_timestamp()").scalar::<String>().await?.or_abort(409)?;
                 Ok(match action.as_str(){"continue"=>Outcome::ContinueRequested,"stop"=>Outcome::StopRequested,"current"=>Outcome::Current,_=>return Err(laravel::abort(409))})
             },
-            Command::Output{dispatch_id,cursor,data,..}=>{
+            Command::Output{dispatch_id,stderr,cursor,data,..}|Command::RecoverOutput{dispatch_id,stderr,cursor,data,..}=>{
+
                 let dispatch=dispatch_id.to_string();
-                offer.validate_output_chunk(cursor,&data)?;
+                offer.validate_output_chunk(stderr,cursor,&data)?;
                 local_mcp::verify_process_origin(&id).await?;
-                let prior=db::query!(tx,"SELECT process_observed_stdout FROM remote_job_intents
+                let prior=db::query!(tx,"SELECT CASE WHEN {stderr} THEN process_observed_stderr ELSE process_observed_stdout END FROM remote_job_intents
                     WHERE id=CAST({id} AS uuid) AND state='claimed' AND process_managed
                     AND process_authorized_at IS NOT NULL AND cancel_requested_at IS NULL
-                    AND dispatch_id=CAST({dispatch} AS uuid) AND managed_session_id=CAST({session} AS uuid)
+                    AND dispatch_id=CAST({dispatch} AS uuid) AND (
+                       (NOT {recovery} AND managed_session_id=CAST({session} AS uuid))
+                       OR ({recovery} AND managed_session_id<>CAST({session} AS uuid) AND operation->>'recipe'='workspace_probe_dual_v1'))
                     AND lease_expires_at>clock_timestamp()").scalar::<String>().await?.or_abort(409)?;
                 let start=cursor as usize;
                 let end=start+data.len();
@@ -122,7 +126,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     return Ok(Outcome::OutputAccepted{next_cursor:end as u32});
                 }
                 laravel::abort_unless(start==prior.len(),409)?;
-                let n=db::query!(tx,"UPDATE remote_job_intents SET process_observed_stdout=process_observed_stdout||{data}
+                let n=db::query!(tx,"UPDATE remote_job_intents SET process_observed_stdout=process_observed_stdout||CASE WHEN {stderr} THEN '' ELSE {data} END,process_observed_stderr=process_observed_stderr||CASE WHEN {stderr} THEN {data} ELSE '' END
                     WHERE id=CAST({id} AS uuid) AND state='claimed' AND lease_expires_at>clock_timestamp()").update().await?;
                 laravel::abort_unless(n==1,409)?;
                 Ok(Outcome::OutputAccepted{next_cursor:end as u32})

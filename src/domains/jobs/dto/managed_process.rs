@@ -61,36 +61,49 @@ impl ProcessOffer {
             crypto::digest_hex(&self.requested_root)
         )
     }
-    /// The reviewed recipe emits ASCII only. Never accept user-supplied log text.
-    pub fn validate_output_chunk(&self, cursor: u32, data: &str) -> laravel::Result<()> {
-        let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
+    pub fn expected_streams(&self) -> laravel::Result<(&'static str, &'static str, bool)> {
+        let Operation::StartProcess {
+            recipe,
+            output_limit_bytes,
+            ..
+        } = &self.operation
+        else {
             return Err(laravel::abort(422));
         };
-        let expected = "workspace_probe_v1: ready\n";
-        let limit = (*output_limit_bytes as usize).min(expected.len());
+        Ok(super::process::expected_streams(*recipe, *output_limit_bytes as usize))
+    }
+    pub fn validate_output_chunk(&self, stderr: bool, cursor: u32, data: &str) -> laravel::Result<()> {
+        let (out, err, _) = self.expected_streams()?;
+        let expected = if stderr { err } else { out };
         let start = cursor as usize;
         let end = start.checked_add(data.len()).ok_or_else(|| laravel::abort(422))?;
         laravel::abort_unless(
-            !data.is_empty() && data.len() <= 16 && end <= limit && expected.get(start..end) == Some(data),
+            !data.is_empty() && data.len() <= 16 && expected.get(start..end) == Some(data),
             422,
         )
     }
     pub fn validate_receipt(&self, receipt: &ReadReceipt) -> laravel::Result<()> {
-        receipt.validate()?;
+        let (out, err, truncated) = self.expected_streams()?;
         let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
             return Err(laravel::abort(422));
         };
         let limit = *output_limit_bytes as usize;
-        let exact = |actual: &str, expected: &str| {
-            let n = limit.min(expected.len());
-            actual == &expected[..n] && receipt.truncated == (n < expected.len())
-        };
         laravel::abort_unless(
             match receipt.state.as_str() {
-                "succeeded" => exact(&receipt.stdout, "workspace_probe_v1: ready\n"),
-                "failed" => ["Probe refused", "Deadline exceeded"]
-                    .iter()
-                    .any(|reason| exact(&receipt.stderr, reason)),
+                "succeeded" => {
+                    receipt.exit_code == 0
+                        && receipt.stdout == out
+                        && receipt.stderr == err
+                        && receipt.truncated == truncated
+                }
+                "failed" => {
+                    receipt.exit_code == 1
+                        && receipt.stdout.is_empty()
+                        && ["Probe refused", "Deadline exceeded"].iter().any(|reason| {
+                            let n = limit.min(reason.len());
+                            receipt.stderr == reason[..n] && receipt.truncated == (n < reason.len())
+                        })
+                }
                 _ => false,
             },
             422,
@@ -131,6 +144,15 @@ pub enum Command {
     Output {
         job_id: Uuid,
         dispatch_id: Uuid,
+        #[serde(default)]
+        stderr: bool,
+        cursor: u32,
+        data: String,
+    },
+    RecoverOutput {
+        job_id: Uuid,
+        dispatch_id: Uuid,
+        stderr: bool,
         cursor: u32,
         data: String,
     },
@@ -157,6 +179,7 @@ impl Command {
             | Self::Authorize { job_id, .. }
             | Self::PollControl { job_id, .. }
             | Self::Output { job_id, .. }
+            | Self::RecoverOutput { job_id, .. }
             | Self::CancelAck { job_id, .. }
             | Self::Unknown { job_id, .. }
             | Self::Complete { job_id, .. } => *job_id,

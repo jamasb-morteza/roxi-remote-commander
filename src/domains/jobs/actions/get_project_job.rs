@@ -14,6 +14,10 @@ pub struct Status {
     #[serde(skip)]
     pub(super) observed_stdout: String,
     #[serde(skip)]
+    pub(super) observed_stderr: String,
+    #[serde(skip)]
+    pub(super) dual_stream: bool,
+    #[serde(skip)]
     pub(super) process_output_limit: i32,
 }
 #[derive(Clone, Copy)]
@@ -42,7 +46,9 @@ async fn load(
     db::query!("SELECT j.id::text AS id,CASE WHEN j.state='claimed' AND j.lease_expires_at<=clock_timestamp() THEN 'unknown' ELSE j.state END AS state,
         j.cancel_requested_at IS NOT NULL AS cancellation_requested,j.process_control_request,j.project_target,
         CASE WHEN {process_only} THEN j.process_observed_stdout ELSE '' END AS observed_stdout,
-        CASE WHEN {process_only} AND j.operation->>'kind'='start_process' THEN CAST(j.operation->>'output_limit_bytes' AS integer) ELSE 0 END AS process_output_limit,
+        CASE WHEN {process_only} THEN j.process_observed_stderr ELSE '' END AS observed_stderr,
+        COALESCE(j.operation->>'kind'='start_process' AND j.operation->>'recipe'='workspace_probe_dual_v1',false) AS dual_stream,
+        CASE WHEN j.operation->>'kind'='start_process' THEN CAST(j.operation->>'output_limit_bytes' AS integer) ELSE 0 END AS process_output_limit,
         CASE WHEN {include_receipt} AND j.state IN ('succeeded','failed') THEN j.receipt::text ELSE NULL END AS receipt_json
         FROM remote_job_intents j JOIN workspace_device_bindings b ON b.organization_id=j.organization_id AND b.project_id=j.project_id AND b.id=j.binding_id AND b.device_id=j.device_id
         JOIN workspace_grants g ON g.organization_id=b.organization_id AND g.project_id=b.project_id AND g.binding_id=b.id AND g.user_id={actor}
@@ -91,7 +97,21 @@ fn decode_result(mut status: Status) -> laravel::Result<ResultPage> {
     let receipt = if matches!(status.state.as_str(), "succeeded" | "failed") {
         let body = status.receipt_json.take().or_abort(500)?;
         let receipt: ReadReceipt = serde_json::from_str(&body).map_err(|_| laravel::abort(500))?;
-        receipt.validate().map_err(|_| laravel::abort(500))?;
+        if status.dual_stream && receipt.state == "succeeded" {
+            let (out, err, truncated) = crate::domains::jobs::dto::process::expected_streams(
+                crate::domains::jobs::dto::process::ProcessRecipe::WorkspaceProbeDualV1,
+                status.process_output_limit as usize,
+            );
+            laravel::abort_unless(
+                receipt.exit_code == 0
+                    && receipt.stdout == out
+                    && receipt.stderr == err
+                    && receipt.truncated == truncated,
+                500,
+            )?;
+        } else {
+            receipt.validate().map_err(|_| laravel::abort(500))?;
+        }
         Some(receipt)
     } else {
         None

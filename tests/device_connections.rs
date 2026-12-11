@@ -5099,12 +5099,16 @@ async fn process_recovery_fixture(
     let mode = std::env::var("ROXI_QA_PROCESS_RECOVERY").unwrap();
     let crash_gate = Arc::new(gateway::MutationGate::default());
     let hold = mode.starts_with("hold_");
+    let dual = mode.starts_with("dual_");
     let fault = match mode.as_str() {
         "hold_continue" | "hold_stop" | "hold_deadline" | "hold_revoke" | "hold_supersede" | "hold_poll_loss"
         | "hold_policy" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
         "crash" | "cancel" => gateway::MutationFault::PauseAuthorize(crash_gate.clone()),
         "completion" => gateway::MutationFault::LoseCompletionReply,
         "output" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
+        "dual_live" | "dual_truncated" | "dual_crash" => gateway::MutationFault::PauseStderr(crash_gate.clone()),
+        "dual_loss" | "dual_revoke" | "dual_unknown" => gateway::MutationFault::LoseOutputReply,
+        "dual_backpressure" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
         "output_loss" | "output_policy" => gateway::MutationFault::LoseOutputReply,
         "authorize" => gateway::MutationFault::LoseAuthorizeReply,
         "stall" => gateway::MutationFault::StallCheck,
@@ -5115,7 +5119,7 @@ async fn process_recovery_fixture(
     app::mcp::tools::read_pilot::register_oauth();
     let before = request_quota::own_usage(actor.id, org).await?.used;
     let input = json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,"request_id":Uuid::new_v4().to_string(),
-        "recipe":if hold{"workspace_probe_hold_v1"}else{"workspace_probe_v1"},"cwd":".","runtime_ms":if mode=="hold_deadline"{1200}else if hold{6500}else{1000},"output_limit_bytes":4096});
+        "recipe":if dual{"workspace_probe_dual_v1"}else if hold{"workspace_probe_hold_v1"}else{"workspace_probe_v1"},"cwd":".","runtime_ms":if mode=="hold_deadline"{1200}else if hold{6500}else{1000},"output_limit_bytes":if mode=="dual_truncated"{31}else{4096}});
     let response=qa_http(app.post("/api/mcp/projects").header("authorization",format!("Bearer {token}"))
         .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"start_process","arguments":input}}))).await;
     response.assert_ok();
@@ -5156,6 +5160,113 @@ async fn process_recovery_fixture(
     if hold {
         assert!(denied(&interact(&token, "continue").await));
         assert!(denied(&interact(&token, "stop").await));
+    }
+    if mode == "dual_unknown" {
+        use roxi_agent::{connections::managed_process::ManagedProcessSession, jobs::process::LocalProcessOwner};
+        pilot.shutdown().await.unwrap();
+        drop(pilot);
+        let store = Store::open(state).unwrap();
+        let mut session = ManagedProcessSession::open_local(&store, profile).await.unwrap();
+        let offer = session.offer(id).await.unwrap();
+        let (lease, _) = session.claim(&store, &offer).await.unwrap();
+        let dispatch = lease.dispatch_id;
+        assert!(
+            session
+                .append_stream(id, dispatch, false, 0, "workspace_probe_")
+                .await
+                .is_err()
+        );
+        session.authorize(id, dispatch).await.unwrap();
+        assert!(
+            session
+                .append_stream(id, dispatch, true, 0, "workspace_probe_")
+                .await
+                .is_err()
+        );
+        assert!(
+            session
+                .append_stream(id, dispatch, false, 0, "arbitrary")
+                .await
+                .is_err()
+        );
+        session
+            .append_stream(id, dispatch, false, 0, "workspace_probe_")
+            .await
+            .unwrap();
+        assert!(
+            session
+                .append_stream(id, dispatch, true, 16, "v1: diagnostic\n")
+                .await
+                .is_err()
+        );
+        // Model the durable local pre-receipt crash snapshot, independently
+        // exercised with a real Worker in the Runner native crash test.
+        let identity = offer.identity();
+        let proof = app::domains::devices::services::enrollment_crypto::digest_hex(&format!(
+            "roxi-managed-process-v1\n{}\n{dispatch}",
+            offer.proof_message()
+        ));
+        let dir = store.profile_dir(profile);
+        let journal = Journal::open_process(&dir, profile).await.unwrap();
+        journal.accept_new(identity, &proof).await.unwrap();
+        journal.mark_running(identity).await.unwrap();
+        journal.close().await;
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("process-journal.sqlite")),
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO process_output_spool(job_id,stdout,stderr) VALUES(?,?,?)")
+            .bind(id.to_string())
+            .bind("workspace_probe_v1: ready\n")
+            .bind("workspace_probe_")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+        drop(session);
+        let owner = LocalProcessOwner::new(store, binary).unwrap();
+        let mut fresh = ManagedProcessSession::open_local(owner.store(), profile).await.unwrap();
+        assert!(
+            fresh
+                .append_stream(id, dispatch, false, 16, "v1: ready\n")
+                .await
+                .is_err()
+        );
+        owner.reconcile_managed(fresh, id).await.unwrap();
+        let fresh = ManagedProcessSession::open_local(owner.store(), profile).await.unwrap();
+        owner.reconcile_managed(fresh, id).await.unwrap();
+        let out = page(0, "stdout").await;
+        let err = page(0, "stderr").await;
+        assert_eq!(out["data"], "workspace_probe_v1: ready\n");
+        assert_eq!(err["data"], "workspace_probe_");
+        assert_eq!(err["state"], "unknown");
+        assert_eq!(err["source"], "observed");
+        assert_eq!(err["eof"], true);
+        assert!(
+            get_project_job::result(actor.id, org, project, &id.to_string())
+                .await?
+                .receipt
+                .is_none()
+        );
+        let id_str = id.to_string();
+        let events=db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id_str} AS uuid)").scalar::<String>().await?.unwrap();
+        assert_eq!(events, "created,claimed,process_authorized,unknown");
+        assert!(
+            db::transaction(async |tx| db::query!(
+                tx,
+                "UPDATE remote_job_intents SET process_observed_stderr='' WHERE id=CAST({id_str} AS uuid)"
+            )
+            .update()
+            .await)
+            .await
+            .is_err()
+        );
+        assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+        println!(
+            "Dual unknown reconciliation: scoped pre-receipt local crash snapshot, real mTLS, current-session fence and no fabricated result"
+        );
+        return Ok(());
     }
     if mode == "hold_policy" {
         use roxi_agent::connections::managed_process::{ControlRequest, ManagedProcessSession};
@@ -5348,7 +5459,7 @@ async fn process_recovery_fixture(
             let _ = self.0.wait();
         }
     }
-    let mut child = if mode == "crash" {
+    let mut child = if matches!(mode.as_str(), "crash" | "dual_crash") {
         Some(CrashChild(
             std::process::Command::new(binary)
                 .arg("daemon-process-pilot-isolated")
@@ -5389,6 +5500,37 @@ async fn process_recovery_fixture(
         tokio::time::timeout(Duration::from_secs(8), crash_gate.entered())
             .await
             .unwrap();
+        if mode == "dual_crash" {
+            // Read-only QA snapshot; wait for the real native owner's receipt
+            // while its publisher is blocked on the stderr ACK.
+            let db_path = state
+                .join("profiles")
+                .join(profile.to_string())
+                .join("process-journal.sqlite");
+            let pool = sqlx::SqlitePool::connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(db_path)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM job_receipts WHERE job_id=?")
+                        .bind(id.to_string())
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                    if n == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            pool.close().await;
+        }
         // The real native worker has proved confinement and the durable
         // running row exists. Kill only the spawned QA owner before GO.
         assert!(Store::open(state).is_err());
@@ -5412,6 +5554,78 @@ async fn process_recovery_fixture(
                 .await
                 .unwrap();
             app::domains::jobs::actions::cancel_intent::execute(actor.id, org, project, &id.to_string()).await?;
+            crash_gate.release();
+        }
+        if mode == "dual_backpressure" {
+            tokio::time::timeout(Duration::from_secs(8), crash_gate.entered())
+                .await
+                .unwrap();
+            let out = page(0, "stdout").await;
+            assert_eq!(out["data"], "workspace_probe_");
+            assert_eq!(page(0, "stderr").await["available"], false);
+            // The real worker must finish capture and durable receipt while
+            // the first network ACK is paused and the one-slot wakeup fills.
+            let db_path = state
+                .join("profiles")
+                .join(profile.to_string())
+                .join("process-journal.sqlite");
+            let pool = sqlx::SqlitePool::connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(db_path)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM job_receipts WHERE job_id=?")
+                        .bind(id.to_string())
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                    if n == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let (out, err): (String, String) =
+                sqlx::query_as("SELECT stdout,stderr FROM process_output_spool WHERE job_id=?")
+                    .bind(id.to_string())
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(out, "workspace_probe_v1: ready\n");
+            assert_eq!(err, "workspace_probe_v1: diagnostic\n");
+            pool.close().await;
+            crash_gate.release();
+        }
+        if matches!(mode.as_str(), "dual_live" | "dual_truncated") {
+            tokio::time::timeout(Duration::from_secs(8), crash_gate.entered())
+                .await
+                .unwrap();
+            let stdout = page(0, "stdout").await;
+            let stderr = page(0, "stderr").await;
+            assert_eq!(stdout["data"], "workspace_probe_v1: ready\n");
+            assert_eq!(stdout["next_cursor"], 26);
+            assert_eq!(
+                stderr["data"],
+                if mode == "dual_truncated" {
+                    "works"
+                } else {
+                    "workspace_probe_"
+                }
+            );
+            assert_eq!(stderr["source"], "observed");
+            assert_eq!(stderr["state"], "claimed");
+            let offset = if mode == "dual_truncated" { 5 } else { 16 };
+            assert_eq!(stderr["next_cursor"], offset);
+            let tail = page(offset, "stderr").await;
+            assert_eq!(tail["data"], "");
+            assert_eq!(tail["next_cursor"], offset);
+            assert_eq!(tail["eof"], false);
             crash_gate.release();
         }
         if mode == "output" {
@@ -5494,7 +5708,50 @@ async fn process_recovery_fixture(
         let journal = Journal::open_process(&store.profile_dir(profile), profile)
             .await
             .unwrap();
-        if hold {
+        if dual {
+            let receipt = journal.receipt(identity).await.unwrap().unwrap();
+            assert_eq!(receipt.state, TerminalState::Succeeded, "{receipt:?}");
+            assert_eq!(receipt.stdout, "workspace_probe_v1: ready\n");
+            let expected_err = if mode == "dual_truncated" {
+                "works"
+            } else {
+                "workspace_probe_v1: diagnostic\n"
+            };
+            assert_eq!(receipt.stderr, expected_err);
+            assert_eq!(receipt.truncated, mode == "dual_truncated");
+            if matches!(mode.as_str(), "dual_loss" | "dual_crash" | "dual_revoke") {
+                let pending = journal.unreconciled_receipts().await.unwrap();
+                assert_eq!(pending.len(), 1);
+                assert_eq!(
+                    journal.process_spool(identity, &pending[0].digest).await.unwrap(),
+                    Some((receipt.stdout.clone(), receipt.stderr.clone()))
+                );
+                assert!(
+                    journal
+                        .process_spool(identity, &"ff".repeat(32))
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                assert_eq!(
+                    get_project_job::status(actor.id, org, project, &id.to_string())
+                        .await?
+                        .state,
+                    "claimed"
+                );
+                if mode == "dual_loss" {
+                    assert_eq!(page(0, "stderr").await["available"], false);
+                }
+            } else {
+                assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
+                assert_eq!(
+                    get_project_job::status(actor.id, org, project, &id.to_string())
+                        .await?
+                        .state,
+                    "succeeded"
+                );
+            }
+        } else if hold {
             let receipt = journal.receipt(identity).await.unwrap().unwrap();
             let (expected, hub) = match mode.as_str() {
                 "hold_continue" => (TerminalState::Succeeded, "succeeded"),
@@ -5584,6 +5841,14 @@ async fn process_recovery_fixture(
         assert!(journal.receipt(identity).await.unwrap().is_none());
         journal.close().await;
     }
+    if mode == "dual_revoke" {
+        qa_http(
+            app.post("/oauth/revoke")
+                .form([("client_id", client.as_str()), ("token", token.as_str())]),
+        )
+        .await
+        .assert_ok();
+    }
     let (stop, daemon) = start();
     ready().await;
     for _ in 0..2 {
@@ -5601,7 +5866,8 @@ async fn process_recovery_fixture(
     stop.send(()).unwrap();
     daemon.await.unwrap().unwrap();
     let expected = match mode.as_str() {
-        "completion" | "output" | "output_loss" | "hold_continue" => "succeeded",
+        "completion" | "output" | "output_loss" | "hold_continue" | "dual_live" | "dual_truncated" | "dual_loss"
+        | "dual_crash" | "dual_backpressure" | "dual_revoke" => "succeeded",
         "cancel" | "hold_stop" | "hold_revoke" | "hold_supersede" | "hold_poll_loss" => "cancelled",
         "hold_deadline" => "failed",
         _ => "unknown",
@@ -5631,7 +5897,8 @@ async fn process_recovery_fixture(
         assert_eq!(
             events,
             match mode.as_str() {
-                "completion" | "output" | "output_loss" => "created,claimed,process_authorized,succeeded",
+                "completion" | "output" | "output_loss" | "dual_live" | "dual_truncated" | "dual_loss"
+                | "dual_crash" | "dual_backpressure" | "dual_revoke" => "created,claimed,process_authorized,succeeded",
                 "authorize" => "created,claimed,process_authorized,unknown",
                 "cancel" => "created,claimed,cancel_requested,cancelled",
                 "hold_continue" => "created,claimed,process_authorized,process_continue_requested,succeeded",
@@ -5641,6 +5908,43 @@ async fn process_recovery_fixture(
                 "hold_revoke" => "created,claimed,process_authorized,cancelled",
                 "hold_deadline" => "created,claimed,process_authorized,failed",
                 _ => "created,claimed,unknown",
+            }
+        );
+    }
+    if mode == "dual_revoke" {
+        let r = get_project_job::result(actor.id, org, project, &id.to_string())
+            .await?
+            .receipt
+            .unwrap();
+        assert_eq!(r.stderr, "workspace_probe_v1: diagnostic\n");
+        let (out,err):(String,String)=db::query!("SELECT process_observed_stdout,process_observed_stderr FROM remote_job_intents WHERE id=CAST({id_str} AS uuid)").select_one_as().await?.unwrap();
+        assert_eq!(out, "workspace_probe_");
+        assert_eq!(err, "");
+    } else if dual {
+        let out = page(16, "stdout").await;
+        let err = page(4, "stderr").await;
+        assert_eq!(out["data"], "v1: ready\n");
+        assert_eq!(out["truncated"], false);
+        assert_eq!(
+            err["data"],
+            if mode == "dual_truncated" {
+                "s"
+            } else {
+                "space_probe_v1: diagnostic\n"
+            }
+        );
+        assert_eq!(err["state"], "succeeded");
+        assert_eq!(err["source"], "receipt");
+        assert_eq!(err["eof"], true);
+        assert_eq!(err["truncated"], mode == "dual_truncated");
+        let (stored_out,stored_err):(String,String)=db::query!("SELECT process_observed_stdout,process_observed_stderr FROM remote_job_intents WHERE id=CAST({id_str} AS uuid)").select_one_as().await?.unwrap();
+        assert_eq!(stored_out, "workspace_probe_v1: ready\n");
+        assert_eq!(
+            stored_err,
+            if mode == "dual_truncated" {
+                "works"
+            } else {
+                "workspace_probe_v1: diagnostic\n"
             }
         );
     }

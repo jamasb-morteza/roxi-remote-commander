@@ -203,6 +203,47 @@ fn process_crash_helper() {
         workspace_id: Uuid::parse_str(&ids[3]).unwrap(),
         actor_id: 1,
     };
+    if std::env::var_os("ROXI_PROCESS_DUAL_SPOOL_CRASH_QA").is_some() {
+        let rt = runtime();
+        let digest = "ab".repeat(32);
+        let journal = rt.block_on(async {
+            let j = Journal::open_process(&store.profile_dir(profile), profile)
+                .await
+                .unwrap();
+            j.accept_new(job, &digest).await.unwrap();
+            j.mark_running(job).await.unwrap();
+            j
+        });
+        let backend = NativeProcessBackend::new(&binary()).unwrap();
+        let verified = std::cell::RefCell::new(None::<Vec<u8>>);
+        let request = ProcessRequest::StartProcess {
+            recipe: ProcessRecipe::WorkspaceProbeDualV1,
+            cwd: "src".into(),
+            runtime_ms: 3000,
+            output_limit_bytes: 100,
+        };
+        let _ = backend.run_streaming(
+            PreparedProcess::new(&base.join("workspace"), request).unwrap(),
+            &store,
+            &backend.identity().unwrap(),
+            &ProcessControl::default(),
+            |e| {
+                *verified.borrow_mut() = Some(serde_json::to_vec(e).unwrap());
+                Ok(())
+            },
+            |stderr, cursor, data| {
+                rt.block_on(journal.append_process_output(job, &digest, stderr, cursor, data, 100))?;
+                if stderr {
+                    fs::write(base.join("ready.tmp"), verified.borrow().as_ref().unwrap())?;
+                    fs::rename(base.join("ready.tmp"), base.join("ready"))?;
+                    std::thread::sleep(Duration::from_secs(8));
+                    return Err(Error::Conflict);
+                }
+                Ok(())
+            },
+        );
+        return;
+    }
     let owner = LocalProcessOwner::new(store, &binary()).unwrap();
     let root = base.join("workspace");
     let _ = runtime().block_on(owner.execute_inner(
@@ -224,6 +265,16 @@ fn process_crash_helper() {
 #[test]
 #[ignore = "requires real delegated systemd and Landlock"]
 fn process_owner_crash_recovers_unknown() {
+    crash_case(false);
+}
+
+#[test]
+#[ignore = "requires real delegated systemd and Landlock"]
+fn dual_spool_owner_crash_before_receipt_recovers_unknown_prefix() {
+    crash_case(true);
+}
+
+fn crash_case(dual: bool) {
     let (tmp, store, _root, profile) = setup();
     let job = identity();
     let rt = runtime();
@@ -239,7 +290,12 @@ fn process_owner_crash_recovers_unknown() {
     )
     .unwrap();
     drop(store);
-    let mut parent = Command::new(std::env::current_exe().unwrap())
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.env_remove("ROXI_PROCESS_DUAL_SPOOL_CRASH_QA");
+    if dual {
+        command.env("ROXI_PROCESS_DUAL_SPOOL_CRASH_QA", "1");
+    }
+    let mut parent = command
         .args([
             "--ignored",
             "--exact",
@@ -281,6 +337,12 @@ fn process_owner_crash_recovers_unknown() {
         assert_eq!(j.recover_after_process_restart().await.unwrap(), 1);
         assert_eq!(j.unknown_jobs().await.unwrap(), vec![job]);
         assert_eq!(j.receipt(job).await.unwrap(), None);
+        if dual {
+            assert_eq!(
+                j.process_spool(job, &"ab".repeat(32)).await.unwrap(),
+                Some(("workspace_probe_v1: ready\n".into(), "workspace_probe_".into()))
+            );
+        }
         assert!(j.accept_new(job, &"af".repeat(32)).await.is_err());
         assert_eq!(j.recover_after_process_restart().await.unwrap(), 0);
     });
@@ -323,5 +385,49 @@ fn lost_worker_at_release_is_unknown_and_never_replayed() {
                 .await
                 .is_err()
         );
+    });
+}
+
+#[test]
+fn dual_spool_reopen_preserves_scoped_unknown_prefix_and_enforces_budget() {
+    let (_tmp, store, _root, profile) = setup();
+    let job = identity();
+    let digest = "ab".repeat(32);
+    runtime().block_on(async {
+        let j = Journal::open_process(&store.profile_dir(profile), profile)
+            .await
+            .unwrap();
+        j.accept_new(job, &digest).await.unwrap();
+        assert!(j.append_process_output(job, &digest, false, 0, "abc", 5).await.is_err());
+        j.mark_running(job).await.unwrap();
+        j.append_process_output(job, &digest, false, 0, "abc", 5).await.unwrap();
+        assert!(j.append_process_output(job, &digest, false, 2, "d", 5).await.is_err());
+        assert!(j.append_process_output(job, &digest, true, 0, "xyz", 5).await.is_err());
+        assert!(
+            j.append_process_output(job, &"cd".repeat(32), true, 0, "xy", 5)
+                .await
+                .is_err()
+        );
+        j.append_process_output(job, &digest, true, 0, "xy", 5).await.unwrap();
+        assert_eq!(
+            j.process_spool(job, &digest).await.unwrap(),
+            Some(("abc".into(), "xy".into()))
+        );
+        let mut wrong = job;
+        wrong.actor_id = 2;
+        assert!(j.process_spool(wrong, &digest).await.unwrap().is_none());
+        j.close().await;
+        let j = Journal::open_process(&store.profile_dir(profile), profile)
+            .await
+            .unwrap();
+        assert_eq!(j.recover_after_process_restart().await.unwrap(), 1);
+        assert!(j.unknown_bound(job, &digest).await.unwrap());
+        assert_eq!(j.receipt(job).await.unwrap(), None);
+        assert_eq!(
+            j.process_spool(job, &digest).await.unwrap(),
+            Some(("abc".into(), "xy".into()))
+        );
+        assert!(j.append_process_output(job, &digest, true, 2, "z", 64).await.is_err());
+        assert!(j.accept_new(job, &digest).await.is_err());
     });
 }

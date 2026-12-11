@@ -51,5 +51,6 @@ mcp-for-laravel-rust = ["dep:mcp-for-laravel-rust", "dep:reqwest"]
 local-mcp-oauth = ["mcp-for-laravel-rust", "dep:laravel-rust-oauth", "dep:laravel-rust-api-tokens", "dep:form_urlencoded"]
 
 [dev-dependencies]
+sqlx = { version = "=0.9.1", default-features = false, features = ["runtime-tokio", "sqlite-bundled"] }
 tower = { version = "=0.5.3", features = ["util"] }
 roxi-agent = { path = "crates/roxi-agent" }

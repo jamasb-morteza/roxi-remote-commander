@@ -44,6 +44,14 @@ enum Command<'a> {
     Output {
         job_id: Uuid,
         dispatch_id: Uuid,
+        stderr: bool,
+        cursor: u32,
+        data: &'a str,
+    },
+    RecoverOutput {
+        job_id: Uuid,
+        dispatch_id: Uuid,
+        stderr: bool,
         cursor: u32,
         data: &'a str,
     },
@@ -354,6 +362,16 @@ impl ManagedProcessSession {
     }
 
     pub async fn append_output(&mut self, job_id: Uuid, dispatch_id: Uuid, cursor: u32, data: &str) -> Result<()> {
+        self.append_stream(job_id, dispatch_id, false, cursor, data).await
+    }
+    pub async fn append_stream(
+        &mut self,
+        job_id: Uuid,
+        dispatch_id: Uuid,
+        stderr: bool,
+        cursor: u32,
+        data: &str,
+    ) -> Result<()> {
         if data.is_empty() || data.len() > 16 {
             return Err(Error::Invalid);
         }
@@ -363,6 +381,7 @@ impl ManagedProcessSession {
             self.request(Command::Output {
                 job_id,
                 dispatch_id,
+                stderr,
                 cursor,
                 data,
             }),
@@ -378,6 +397,39 @@ impl ManagedProcessSession {
         }
     }
 
+    pub(crate) async fn recover_stream(
+        &mut self,
+        job_id: Uuid,
+        dispatch_id: Uuid,
+        stderr: bool,
+        cursor: u32,
+        data: &str,
+    ) -> Result<bool> {
+        if data.is_empty() || data.len() > 16 {
+            return Err(Error::Invalid);
+        }
+        let end = cursor.checked_add(data.len() as u32).ok_or(Error::Invalid)?;
+        match timeout(
+            std::time::Duration::from_secs(2),
+            self.request(Command::RecoverOutput {
+                job_id,
+                dispatch_id,
+                stderr,
+                cursor,
+                data,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(Outcome::OutputAccepted { next_cursor })) if next_cursor == end => Ok(true),
+            Ok(Err(Error::Authentication)) if self.usable => Ok(false),
+            Ok(Err(e)) => Err(e),
+            _ => {
+                self.usable = false;
+                Err(Error::Transport)
+            }
+        }
+    }
     pub async fn unknown(&mut self, job_id: Uuid, dispatch_id: Uuid) -> Result<Completion> {
         match self.request(Command::Unknown { job_id, dispatch_id }).await? {
             Outcome::Completion(c) if c.state == "unknown" => Ok(c),

@@ -81,7 +81,61 @@ impl Journal {
         Self::open_named(dir, profile, "journal.sqlite").await
     }
     pub async fn open_process(dir: &Path, profile: Uuid) -> Result<Self> {
-        Self::open_named(dir, profile, "process-journal.sqlite").await
+        let journal = Self::open_named(dir, profile, "process-journal.sqlite").await?;
+        sqlx::query("CREATE TABLE IF NOT EXISTS process_output_spool(job_id TEXT PRIMARY KEY REFERENCES jobs(id),stdout TEXT NOT NULL DEFAULT '',stderr TEXT NOT NULL DEFAULT '',CHECK(length(CAST(stdout AS BLOB))+length(CAST(stderr AS BLOB))<=64))").execute(&journal.pool).await?;
+        Ok(journal)
+    }
+    /// One bounded, durable prefix per stream; no workspace file or raw host log.
+    pub(crate) async fn append_process_output(
+        &self,
+        job: JobIdentity,
+        digest: &str,
+        stderr: bool,
+        cursor: u32,
+        data: &str,
+        limit: u32,
+    ) -> Result<()> {
+        let actor = job.validate()?;
+        if data.is_empty() || data.len() > 16 || !data.is_ascii() || limit > 32768 || limit == 0 {
+            return Err(Error::Invalid);
+        }
+        let mut tx = self.pool.begin().await?;
+        let id = job.id.to_string();
+        let scoped=sqlx::query_scalar::<_,i64>("SELECT count(*) FROM jobs WHERE id=? AND project_id=? AND workspace_id=? AND actor_id=? AND digest=? AND state='running'")
+            .bind(&id).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor).bind(digest).fetch_one(&mut *tx).await?;
+        if scoped != 1 {
+            return Err(Error::Conflict);
+        }
+        sqlx::query("INSERT OR IGNORE INTO process_output_spool(job_id) VALUES(?)")
+            .bind(&id)
+            .execute(&mut *tx)
+            .await?;
+        let (mut out, mut err): (String, String) =
+            sqlx::query_as("SELECT stdout,stderr FROM process_output_spool WHERE job_id=?")
+                .bind(&id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let target = if stderr { &mut err } else { &mut out };
+        if target.len() != cursor as usize {
+            return Err(Error::Conflict);
+        }
+        target.push_str(data);
+        if out.len() + err.len() > (limit as usize).min(64) {
+            return Err(Error::Capacity);
+        }
+        sqlx::query("UPDATE process_output_spool SET stdout=?,stderr=? WHERE job_id=?")
+            .bind(out)
+            .bind(err)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    pub async fn process_spool(&self, job: JobIdentity, digest: &str) -> Result<Option<(String, String)>> {
+        let actor = job.validate()?;
+        Ok(sqlx::query_as("SELECT s.stdout,s.stderr FROM process_output_spool s JOIN jobs j ON j.id=s.job_id WHERE j.id=? AND j.project_id=? AND j.workspace_id=? AND j.actor_id=? AND j.digest=?")
+            .bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor).bind(digest).fetch_optional(&self.pool).await?)
     }
     pub async fn open_mutation(dir: &Path, profile: Uuid) -> Result<Self> {
         let journal = Self::open_named(dir, profile, "mutation-journal.sqlite").await?;

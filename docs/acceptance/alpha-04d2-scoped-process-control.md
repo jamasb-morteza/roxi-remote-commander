@@ -34,7 +34,7 @@ All live scenarios verify exact journal identity, receipt, audit, request quota 
 
 ## Remaining work
 
-General live stderr, arbitrary-sized bounded spool, reviewed additional operation contracts, genuine off-host acceptance and mixed-version transport compatibility remain open. No unrestricted shell or host PID. Do not equate this development fixed-recipe lifecycle with a general remote terminal. The parent ALPHA-04D remains open for its next bounded two-stream/spool checkpoint. Production activation, restricted-role grants, mixed workload soak, complete initial Claim reply loss through lease expiry, and independent external-client acceptance remain separate gates. No worktree, live migration, service restart or laptop changes.
+General live stderr, arbitrary-sized bounded spool, reviewed additional operation contracts, genuine off-host acceptance and mixed-version transport compatibility remain open. No unrestricted shell or host PID. Do not equate this development fixed-recipe lifecycle with a general remote terminal. The bounded two-stream/spool checkpoint is documented in [alpha-04d3-two-stream-spool.md](alpha-04d3-two-stream-spool.md); general operational commands remain an open parent ALPHA-04 gate. Production activation, restricted-role grants, mixed workload soak, complete initial Claim reply loss through lease expiry, and independent external-client acceptance remain separate gates. No worktree, live migration, service restart or laptop changes.
 
 ## Reproduce
 

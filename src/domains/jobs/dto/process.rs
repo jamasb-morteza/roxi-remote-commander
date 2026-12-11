@@ -7,6 +7,25 @@ use serde::{Deserialize, Serialize};
 pub enum ProcessRecipe {
     WorkspaceProbeV1,
     WorkspaceProbeHoldV1,
+    WorkspaceProbeDualV1,
+}
+
+pub(crate) const PROBE_STDOUT: &str = "workspace_probe_v1: ready\n";
+pub(crate) const PROBE_STDERR: &str = "workspace_probe_v1: diagnostic\n";
+
+pub(crate) fn expected_streams(recipe: ProcessRecipe, limit: usize) -> (&'static str, &'static str, bool) {
+    let stderr = if recipe == ProcessRecipe::WorkspaceProbeDualV1 {
+        PROBE_STDERR
+    } else {
+        ""
+    };
+    let n = PROBE_STDOUT.len().min(limit);
+    let m = stderr.len().min(limit - n);
+    (
+        &PROBE_STDOUT[..n],
+        &stderr[..m],
+        n < PROBE_STDOUT.len() || m < stderr.len(),
+    )
 }
 
 pub const MAX_RUNTIME_MS: u32 = 8_000;

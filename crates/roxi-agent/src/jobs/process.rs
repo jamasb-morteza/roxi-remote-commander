@@ -19,6 +19,7 @@ use uuid::Uuid;
 pub enum ProcessRecipe {
     WorkspaceProbeV1,
     WorkspaceProbeHoldV1,
+    WorkspaceProbeDualV1,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +38,15 @@ impl ProcessRequest {
             self,
             Self::StartProcess {
                 recipe: ProcessRecipe::WorkspaceProbeHoldV1,
+                ..
+            }
+        )
+    }
+    pub(crate) fn dual_stream(&self) -> bool {
+        matches!(
+            self,
+            Self::StartProcess {
+                recipe: ProcessRecipe::WorkspaceProbeDualV1,
                 ..
             }
         )
@@ -398,7 +408,7 @@ impl LocalProcessOwner {
         if self.backend.identity()? != executable {
             return Err(Error::Isolation);
         }
-        let journal = Journal::open_process(&self.store.profile_dir(profile), profile).await?;
+        let journal = Arc::new(Journal::open_process(&self.store.profile_dir(profile), profile).await?);
         journal.recover_after_process_restart().await?;
         if !journal.audit(job).await?.is_empty() {
             return Err(Error::Conflict);
@@ -422,6 +432,7 @@ impl LocalProcessOwner {
         }
         let output = offer.operation.parameters().2;
         let interactive = offer.operation.holds_for_interaction();
+        let dual = offer.operation.dual_stream();
         let store = self.store.clone();
         let backend = self.backend.clone();
         let panic_fence = backend.clone();
@@ -432,9 +443,11 @@ impl LocalProcessOwner {
             let mut confirmed = false;
             let mut session = Some(session);
             let mut publisher = None;
-            // The fixed probe produces at most two frames. No network wait
-            // is allowed on the native output capture path.
-            let (send, mut receive) = tokio::sync::mpsc::channel::<(u32, String)>(2);
+            // Legacy recipes have at most two frames. The dual recipe
+            // uses a capacity-one wakeup, not an in-memory output queue.
+            let (send, mut receive) = tokio::sync::mpsc::channel::<(bool, u32, String)>(if dual { 1 } else { 2 });
+            let spool = journal.clone();
+            let spool_proof = proof.clone();
             let outcome = backend.run_streaming(
                 prepared,
                 &store,
@@ -448,14 +461,48 @@ impl LocalProcessOwner {
                     let interaction_control = control.clone();
                     publisher = Some(runtime.spawn(async move {
                         use crate::connections::managed_process::ControlRequest;
+                        if dual {
+                            let mut cursors = [0usize; 2];
+                            while receive.recv().await.is_some() {
+                                let result = async {
+                                    if let Some((stdout, stderr)) = spool.process_spool(job, &spool_proof).await? {
+                                        for (index, data) in [stdout, stderr].into_iter().enumerate() {
+                                            if cursors[index] > data.len() {
+                                                return Err(Error::Conflict);
+                                            }
+                                            for chunk in data.as_bytes()[cursors[index]..].chunks(16) {
+                                                let data = std::str::from_utf8(chunk).map_err(|_| Error::Invalid)?;
+                                                connected
+                                                    .append_stream(
+                                                        job.id,
+                                                        dispatch,
+                                                        index == 1,
+                                                        cursors[index] as u32,
+                                                        data,
+                                                    )
+                                                    .await?;
+                                                cursors[index] += data.len();
+                                            }
+                                        }
+                                    }
+                                    Ok::<(), Error>(())
+                                }
+                                .await;
+                                if result.is_err() {
+                                    break;
+                                }
+                            }
+                            return connected;
+                        }
+
                         let mut tick = tokio::time::interval(std::time::Duration::from_millis(250));
                         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                         loop {
                             tokio::select! {
                                 biased;
                                 item=receive.recv()=>{
-                                    let Some((cursor,data))=item else{break;};
-                                    if connected.append_output(job.id,dispatch,cursor,&data).await.is_err(){
+                                    let Some((stderr,cursor,data))=item else{break;};
+                                    if connected.append_stream(job.id,dispatch,stderr,cursor,&data).await.is_err(){
                                         if interactive{interaction_control.cancel();}
                                         break;
                                     }
@@ -474,10 +521,21 @@ impl LocalProcessOwner {
                     }));
                     Ok(())
                 },
-                |cursor, data| {
+                |stderr, cursor, data| {
                     // If the connection was lost, capture still proceeds to a
                     // verified terminal receipt. Never retry execution for output.
-                    let _ = send.try_send((cursor, data.to_owned()));
+                    if dual {
+                        runtime.block_on(journal.append_process_output(job, &proof, stderr, cursor, data, output))?;
+                    }
+                    // Coalesce wakeups when the publisher is slow. A full
+                    // queue cannot discard durable output; the next wakeup
+                    // reads both stored prefixes. Network failure preserves
+                    // the spool for explicit reconciliation.
+                    let _ = send.try_send(if dual {
+                        (false, 0, String::new())
+                    } else {
+                        (stderr, cursor, data.to_owned())
+                    });
                     Ok(())
                 },
             );
@@ -566,12 +624,35 @@ impl LocalProcessOwner {
         let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
         let identity = offer.identity();
         let proof = offer.lease_digest(dispatch);
-        if let Some(receipt) = journal.receipt_bound(identity, &proof).await? {
+        let receipt = journal.receipt_bound(identity, &proof).await?;
+        let unknown = journal.unknown_bound(identity, &proof).await?;
+        if offer.operation.dual_stream() && offer.state == "claimed" && (receipt.is_some() || unknown) {
+            if let Some((stdout, stderr)) = journal.process_spool(identity, &proof).await? {
+                'replay: for (err, data) in [(false, stdout), (true, stderr)] {
+                    for (i, chunk) in data.as_bytes().chunks(16).enumerate() {
+                        if !session
+                            .recover_stream(
+                                job,
+                                dispatch,
+                                err,
+                                (i * 16) as u32,
+                                std::str::from_utf8(chunk).map_err(|_| Error::Invalid)?,
+                            )
+                            .await?
+                        {
+                            // Current origin may be revoked; never publish further
+                            // observed output, but settlement is still independently
+                            // authorized by the existing completion/unknown gate.
+                            break 'replay;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(receipt) = receipt {
             deliver_process(&mut session, job, dispatch, &receipt).await?;
             journal.mark_reconciled(job).await?;
-        } else if journal.unknown_bound(identity, &proof).await?
-            && matches!(offer.state.as_str(), "claimed" | "unknown")
-        {
+        } else if unknown && matches!(offer.state.as_str(), "claimed" | "unknown") {
             session.unknown(job, dispatch).await?;
         } else {
             return Err(Error::Conflict);

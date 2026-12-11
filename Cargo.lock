@@ -3589,6 +3589,7 @@ dependencies = [
  "roxi-agent",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror",
  "time",
  "tokio",

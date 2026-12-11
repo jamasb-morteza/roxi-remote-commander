@@ -80,7 +80,11 @@ pub(super) fn register_tools() {
     }
 
     let recipes = if cfg!(feature = "local-mcp-oauth") && read_pilot::local_process_interaction_enabled() {
-        json!(["workspace_probe_v1", "workspace_probe_hold_v1"])
+        json!([
+            "workspace_probe_v1",
+            "workspace_probe_hold_v1",
+            "workspace_probe_dual_v1"
+        ])
     } else {
         json!(["workspace_probe_v1"])
     };
