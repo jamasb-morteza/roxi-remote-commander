@@ -27,3 +27,6 @@ Custom executable definitions require trusted owner review, pinned version/conte
 - TOOL-01H: external MCP aggregation with trust boundaries.
 - TOOL-01I: measured token/round-trip/latency analytics.
 - TOOL-01J: sharing and marketplace (optional, later).
+
+## Related future feature
+Optional programmatic MCP composition (Code Mode) is tracked separately in TOOL-02 / [ADR-0010](0010-optional-mcp-code-mode.md). It reuses scoped discovery, schemas, typed invocation and bounded output from TOOL-01, rather than replacing reviewed reusable composite workflows.

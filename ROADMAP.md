@@ -39,7 +39,7 @@ Status reconciliation (2026-12-10, source `dd7212c`): checked items denote compl
   - [ ] Verify genuine off-LAN Agent connection, live certificate renewal/revocation, server restart, host reboot, independent multi-profile reconnect and sustained soak.
 
 ### Current implementation priority (2026-12-11)
-Next: **ALPHA-04A — Scoped terminal/process contract and admission (P0)**. ALPHA-05D.1/05D.2 complete bounded filesystem directory operations in the isolated development pilot: list/create, same-workspace cross-parent no-overwrite file/tree move, independently pinned parents, operation-specific Landlock/seccomp, bounded subtree validation, durable commit/unknown recovery and actual OAuth-to-native execution. For terminal/process management, start with typed project/workspace-routed command admission and explicit local policy, scoped process ownership, bounded output/runtime, cancellation and durable lifecycle; reuse the native scheduler, audit and isolation controls rather than exposing a generic remote shell. Production activation, restricted-role grants, deployment, external MCP linking and off-host acceptance remain independent gates (ALPHA-06B.3/07/08/10). Unrestricted deletion, bulk transfer and large subtree operations remain deferred. Preserve local accounts, deferred official Passport migration, and request-count quota independent of resources. TOOL-01 remains deferred.
+Next: **ALPHA-04A — Scoped terminal/process contract and admission (P0)**. ALPHA-05D.1/05D.2 complete bounded filesystem directory operations in the isolated development pilot: list/create, same-workspace cross-parent no-overwrite file/tree move, independently pinned parents, operation-specific Landlock/seccomp, bounded subtree validation, durable commit/unknown recovery and actual OAuth-to-native execution. For terminal/process management, start with typed project/workspace-routed command admission and explicit local policy, scoped process ownership, bounded output/runtime, cancellation and durable lifecycle; reuse the native scheduler, audit and isolation controls rather than exposing a generic remote shell. Production activation, restricted-role grants, deployment, external MCP linking and off-host acceptance remain independent gates (ALPHA-06B.3/07/08/10). Unrestricted deletion, bulk transfer and large subtree operations remain deferred. Preserve local accounts, deferred official Passport migration, and request-count quota independent of resources. TOOL-01 and TOOL-02 (optional MCP Code Mode) remain deferred.
 
 - [x] ALPHA-03D (P0): Project Context & Multi-machine Routing — scoped development implementation and acceptance complete; docs/acceptance/alpha-03d-project-context.md.
   - [x] Existing project/workspace/binding/profile model reused; project-specific machine alias/role/environment/description and current authenticated-session status. Multiple machines per project and independent shared-machine project metadata.
@@ -152,6 +152,18 @@ Post-Alpha (P1/P2): full Windows/macOS support, desktop GUI, mobile app, billing
 - [ ] TOOL-01J: Tool sharing/marketplace (optional later).
 
 Do not implement TOOL-01 before the usable Alpha; current built-in tools and shared domain actions should remain clean and extensible without speculative abstractions.
+
+### TOOL-02 — Optional MCP Code Mode (Post-Alpha P1; ADR-0010)
+
+Planned feature: enable/disable Code Mode per installation and authorized organization/MCP connection. Direct remains default; optional Hybrid and Code Mode expose scoped on-demand tool discovery and sandboxed programmatic composition. Preserve current project-first admission, local approval, request-count quota and native Runner isolation. Read-only first; mutation/process composition requires separate acceptance. No arbitrary host shell, filesystem, network or credentials in the code runtime.
+
+- [ ] TOOL-02A: opt-in settings, Direct/Hybrid/Code Mode compatibility, scoped discovery and threat model.
+- [ ] TOOL-02B: Rust-owned isolated runtime feasibility, typed capability broker and bounded resource enforcement.
+- [ ] TOOL-02C: read-only tool composition, filtering/aggregation, durable run and child audit, explicit nested request accounting.
+- [ ] TOOL-02D: approval-aware mutation/process composition, durable suspension, cancellation and uncertain-outcome reconciliation.
+- [ ] TOOL-02E: independent MCP client tests, sandbox/security acceptance, measured token/latency benefits and controlled rollout/rollback.
+
+Depends on usable Alpha and relevant TOOL-01 foundations, not marketplace delivery. See docs/adr/0010-optional-mcp-code-mode.md. No implementation or production activation during current Alpha work.
 
 ## Original implementation roadmap (RC milestones)
 

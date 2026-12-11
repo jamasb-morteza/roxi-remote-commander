@@ -19,6 +19,13 @@ Laravel for Rust is a full-stack web framework built for ambitious applications.
 
 Laravel is accessible, powerful, and provides tools required for large, robust applications.
 
+## RoxiCommander planned features
+
+- Managed custom MCP tools, scoped discovery and reusable composite workflows (TOOL-01).
+- Optional MCP Code Mode with Direct, Hybrid and Code Mode connections, sandboxed tool composition and compact structured results (TOOL-02, Post-Alpha; disabled by default when implemented).
+
+See the [roadmap](ROADMAP.md) and [Code Mode architecture decision](docs/adr/0010-optional-mcp-code-mode.md). These are planned capabilities, not currently available runtime features.
+
 ## Local testing
 
 The application integration tests require the isolated local PostgreSQL cluster on `127.0.0.1:16432`, database `roxi_remote_commander_testing`, and login role `roxi_test`. Do not point `.env.testing` at the application or production database on port `5432`.
