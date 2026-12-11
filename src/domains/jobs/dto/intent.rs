@@ -56,7 +56,6 @@ impl Operation {
         let revision = |r: &str| r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
         let directory_path =
             |p: &str| valid(p) && p.split('/').all(|c| c.len() <= 255 && !c.starts_with(".roxi-edit-"));
-        let parent = |p: &str| p.rsplit_once('/').map(|(dir, _)| dir.to_owned()).unwrap_or_default();
         match self {
             Self::ListDirectory { path } => laravel::abort_unless(path == "." || directory_path(path), 422),
             Self::CreateDirectory { path } => laravel::abort_unless(directory_path(path), 422),
@@ -64,7 +63,9 @@ impl Operation {
                 directory_path(path)
                     && directory_path(destination)
                     && path != destination
-                    && parent(path) == parent(destination),
+                    && !destination
+                        .strip_prefix(path)
+                        .is_some_and(|suffix| suffix.starts_with('/')),
                 422,
             ),
             Self::WriteFile {

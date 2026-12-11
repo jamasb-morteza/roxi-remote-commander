@@ -1,4 +1,4 @@
-//! Framed private socket with exactly two SCM_RIGHTS descriptors: workspace and owner lock.
+//! Framed private socket with a fixed number of SCM_RIGHTS descriptors.
 use crate::{Error, Result};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -10,7 +10,10 @@ use std::{
 };
 pub(in crate::process) const REQUEST_MAX: usize = 32768;
 pub(in crate::process) const RESPONSE_MAX: usize = 410000;
-pub(in crate::process) fn send_fds(socket: &UnixStream, fds: [RawFd; 2]) -> Result<()> {
+pub(in crate::process) fn send_fds<const N: usize>(socket: &UnixStream, fds: [RawFd; N]) -> Result<()> {
+    if !(2..=3).contains(&N) {
+        return Err(Error::Isolation);
+    }
     let mut byte = 1u8;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -37,7 +40,10 @@ pub(in crate::process) fn send_fds(socket: &UnixStream, fds: [RawFd; 2]) -> Resu
     }
     Ok(())
 }
-pub(in crate::process) fn recv_fds(socket: &UnixStream) -> Result<[OwnedFd; 2]> {
+pub(in crate::process) fn recv_fds<const N: usize>(socket: &UnixStream) -> Result<[OwnedFd; N]> {
+    if !(2..=3).contains(&N) {
+        return Err(Error::Isolation);
+    }
     let mut byte = 0u8;
     let mut iov = libc::iovec {
         iov_base: (&mut byte as *mut u8).cast(),
@@ -73,7 +79,7 @@ pub(in crate::process) fn recv_fds(socket: &UnixStream) -> Result<[OwnedFd; 2]> 
             }
             c = libc::CMSG_NXTHDR(&msg, c);
         }
-        if byte != 1 || unexpected || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 || received.len() != 2 {
+        if byte != 1 || unexpected || msg.msg_flags & (libc::MSG_CTRUNC | libc::MSG_TRUNC) != 0 || received.len() != N {
             return Err(Error::Isolation);
         }
         received.try_into().map_err(|_| Error::Isolation)

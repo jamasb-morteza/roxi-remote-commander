@@ -70,6 +70,8 @@ pub(crate) struct PreparedMutation {
     root_path: PathBuf,
     root: Workspace,
     parent: Workspace,
+    destination_parent: Option<Workspace>,
+    destination_identity: Option<(u64, u64, u64)>,
     operation: Mutation,
     leaf_operation: Mutation,
     identity: (u64, u64),
@@ -104,11 +106,33 @@ impl PreparedMutation {
         let (parent, leaf) = root.mutation_parent(operation.path())?;
         let identity = parent.lease_identity()?;
         let mount = parent.lease_mount_id()?;
+        let (destination_parent, destination_identity) = if let Mutation::Move { destination, .. } = &operation {
+            let (target, _) = root.mutation_parent(destination)?;
+            let id = target.lease_identity()?;
+            let target_mount = target.lease_mount_id()?;
+            if id.0 != identity.0 || target_mount != mount {
+                return Err(Error::Isolation);
+            }
+            let same_path =
+                operation.path().rsplit_once('/').map(|(p, _)| p) == destination.rsplit_once('/').map(|(p, _)| p);
+            if same_path != (id == identity) {
+                return Err(Error::Conflict);
+            }
+            if same_path {
+                (None, None)
+            } else {
+                (Some(target), Some((id.0, id.1, target_mount)))
+            }
+        } else {
+            (None, None)
+        };
         let leaf_operation = operation.clone().with_leaf(leaf);
         Ok(Self {
             root_path,
             root,
             parent,
+            destination_parent,
+            destination_identity,
             operation,
             leaf_operation,
             identity,
@@ -137,18 +161,32 @@ impl PreparedMutation {
         if parent.lease_identity()? != self.identity || parent.lease_mount_id()? != self.mount {
             return Err(Error::Conflict);
         }
+        if let Mutation::Move { destination, .. } = &self.operation {
+            let (target, _) = root.mutation_parent(destination)?;
+            let id = target.lease_identity()?;
+            let mount = target.lease_mount_id()?;
+            let expected = self
+                .destination_identity
+                .unwrap_or((self.identity.0, self.identity.1, self.mount));
+            if (id.0, id.1, mount) != expected {
+                return Err(Error::Conflict);
+            }
+        }
         Ok(())
     }
     pub(crate) fn digest(&self, profile: Uuid, job: crate::journal::JobIdentity) -> Result<String> {
-        let bytes = serde_json::to_vec(&serde_json::json!({
+        let mut body = serde_json::json!({
             "domain":"roxi-native-mutation-v1",
             "profile":profile,"job":job.id,"project":job.project_id,
             "workspace":job.workspace_id,"actor":job.actor_id,
             "root":self.root_path,"root_identity":self.root.lease_identity()?,
             "root_mount":self.root.lease_mount_id()?,
             "parent_identity":self.identity,"parent_mount":self.mount,"operation":self.operation
-        }))
-        .map_err(|_| Error::Invalid)?;
+        });
+        if let Some(identity) = self.destination_identity {
+            body["destination_identity"] = serde_json::json!(identity);
+        }
+        let bytes = serde_json::to_vec(&body).map_err(|_| Error::Invalid)?;
         Ok(hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes)))
     }
 }
@@ -159,6 +197,7 @@ struct Input {
     device: u64,
     inode: u64,
     mount: u64,
+    destination_identity: Option<(u64, u64, u64)>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -348,6 +387,7 @@ impl NativeMutationBackend {
             device: prepared.identity.0,
             inode: prepared.identity.1,
             mount: prepared.mount,
+            destination_identity: prepared.destination_identity,
         };
         let (mut socket, child_socket) = UnixStream::pair()?;
         socket.set_read_timeout(Some(Duration::from_millis(50)))?;
@@ -401,8 +441,19 @@ impl NativeMutationBackend {
         let mut released_gate = false;
         let mut stage: Option<StageRecord> = None;
         let result = (|| -> Result<Receipt> {
-            channel::send_fds(&socket, [prepared.parent.pinned_fd(), owner.worker_lock_fd()])?;
             channel::write_frame(&mut socket, &input, channel::REQUEST_MAX)?;
+            if let Some(destination) = &prepared.destination_parent {
+                channel::send_fds(
+                    &socket,
+                    [
+                        prepared.parent.pinned_fd(),
+                        owner.worker_lock_fd(),
+                        destination.pinned_fd(),
+                    ],
+                )?;
+            } else {
+                channel::send_fds(&socket, [prepared.parent.pinned_fd(), owner.worker_lock_fd()])?;
+            }
             let evidence: MutationEvidence = channel::read_frame(&mut socket, channel::REQUEST_MAX, &mut precheck)?;
             verify(&evidence.common, &scope_path, child.id())?;
             if !evidence.owner_lock_denial_verified {
@@ -477,6 +528,9 @@ impl NativeMutationBackend {
             };
             let receipt = match reply {
                 Reply::Applied { mut receipt } if released_gate => {
+                    if matches!(&prepared.operation, Mutation::Move { .. }) {
+                        prepared.revalidate()?;
+                    }
                     receipt.bind_paths(&input.operation, &prepared.operation)?;
                     Receipt {
                         state: TerminalState::Succeeded,
@@ -559,9 +613,30 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
     {
         return Err(Error::Isolation);
     }
-    let socket = unsafe { UnixStream::from_raw_fd(0) };
-    let [directory, owner_lock] = channel::recv_fds(&socket)?;
+    let mut socket = unsafe { UnixStream::from_raw_fd(0) };
+    let input: Input = channel::read_frame(&mut socket, channel::REQUEST_MAX, || Ok(()))?;
+    let (directory, owner_lock, destination) = if input.destination_identity.is_some() {
+        if !matches!(&input.operation, Mutation::Move { .. }) {
+            return Err(Error::Isolation);
+        }
+        let [source, lock, dest] = channel::recv_fds::<3>(&socket)?;
+        (source, lock, Some(Workspace::from_pinned_fd(dest)?))
+    } else {
+        let [source, lock] = channel::recv_fds::<2>(&socket)?;
+        (source, lock, None)
+    };
     let root = Workspace::from_pinned_fd(directory)?;
+    if let Some(dest) = &destination {
+        let (dev, ino) = dest.lease_identity()?;
+        let mount = dest.lease_mount_id()?;
+        if input.destination_identity != Some((dev, ino, mount))
+            || dev != input.device
+            || mount != input.mount
+            || ino == input.inode
+        {
+            return Err(Error::Isolation);
+        }
+    }
     let lock = std::fs::File::from(owner_lock);
     let lock_fd = lock.as_raw_fd();
     let m = lock.metadata()?;
@@ -569,8 +644,6 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
         return Err(Error::Isolation);
     }
     std::mem::forget(lock);
-    let mut socket = socket;
-    let input: Input = channel::read_frame(&mut socket, channel::REQUEST_MAX, || Ok(()))?;
     if root.lease_identity()? != (input.device, input.inode)
         || root.lease_mount_id()? != input.mount
         || input.operation.path().contains('/')
@@ -596,19 +669,61 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
         return Err(Error::Isolation);
     }
-    input.operation.validate_paths()?;
-    if let Mutation::Move { destination, .. } = &input.operation {
-        if destination.contains('/') {
+    if let Mutation::Move {
+        path,
+        destination: leaf,
+    } = &input.operation
+    {
+        if !crate::filesystem::valid_directory_path(path)
+            || !crate::filesystem::valid_directory_path(leaf)
+            || leaf.contains('/')
+            || (destination.is_none() && path == leaf)
+        {
             return Err(Error::Invalid);
         }
+    } else {
+        input.operation.validate_paths()?;
     }
     let policy = match &input.operation {
         Mutation::CreateDirectory { .. } => confinement::Policy::CreateDirectory,
         Mutation::Move { .. } => confinement::Policy::Move,
         _ => confinement::Policy::FileMutation,
     };
-    let landlock_abi = confinement::apply_mutation(root.pinned_fd(), lock_fd, policy)?;
+    let landlock_abi = if policy == confinement::Policy::Move {
+        confinement::apply_move(
+            root.pinned_fd(),
+            destination.as_ref().map(Workspace::pinned_fd),
+            lock_fd,
+        )?
+    } else {
+        confinement::apply_mutation(root.pinned_fd(), lock_fd, policy)?
+    };
     let denied = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    if policy == confinement::Policy::Move {
+        let source = root.pinned_fd();
+        let target = destination.as_ref().map(Workspace::pinned_fd).unwrap_or(source);
+        // Empty names cannot cause a side effect even if the policy is broken.
+        // EPERM, rather than ENOENT, attests the syscall argument filter.
+        let rejected = |from: i32, to: i32, flags: u32| unsafe {
+            libc::syscall(libc::SYS_renameat2, from, c"".as_ptr(), to, c"".as_ptr(), flags) < 0 && denied()
+        };
+        // A missing close guard would destroy only this worker's private
+        // descriptor; abort before GO in that case.
+        for fd in [source, target, lock_fd] {
+            if unsafe { libc::close(fd) } == 0 || !denied() {
+                return Err(Error::Isolation);
+            }
+        }
+        if !rejected(source, target, 0)
+            || !rejected(source, target, libc::RENAME_EXCHANGE)
+            || !rejected(lock_fd, target, libc::RENAME_NOREPLACE)
+            || !rejected(source, lock_fd, libc::RENAME_NOREPLACE)
+            || (source != target && !rejected(target, source, libc::RENAME_NOREPLACE))
+        {
+            return Err(Error::Isolation);
+        }
+    }
+
     let filesystem_denial_verified = std::fs::File::open("/proc/self/status").is_err();
     let network_denial_verified = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) } < 0 && denied();
     let process_creation_denial_verified =
@@ -643,7 +758,7 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
         return Err(Error::Authentication);
     }
     let mut authorized = false;
-    let result = input.operation.apply_guarded(&root, |event| {
+    let result = input.operation.apply_guarded(&root, destination.as_ref(), |event| {
         let reply = match event {
             StageEvent::Authorize => Reply::CommitReady,
             StageEvent::Prepared(inode) => Reply::StagePrepared { inode: inode.clone() },
@@ -912,6 +1027,137 @@ mod tests {
         );
         assert!(matches!(r, Err(Error::MutationOutcomeUnknown)));
         assert!(root.join("created").is_dir());
+        runtime.block_on(async {
+            journal.close().await;
+            let j = Journal::open_mutation(&store.profile_dir(profile), profile)
+                .await
+                .unwrap();
+            assert_eq!(j.recover_after_process_restart().await.unwrap(), 1);
+            assert!(j.mutation_authorized(job).await.unwrap());
+            assert!(j.accept_new(job, &digest).await.is_err());
+            assert_eq!(j.unknown_jobs().await.unwrap(), vec![job]);
+        });
+    }
+
+    #[test]
+    #[ignore = "requires real delegated systemd and Landlock"]
+    fn cross_parent_move_revalidates_both_parents_and_tree_and_recovers_unknown() {
+        let (_tmp, store, root, backend) = setup();
+        for path in ["source", "target", "source/tree"] {
+            fs::create_dir(root.join(path)).unwrap();
+            fs::set_permissions(root.join(path), fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let source = root.join("source/tree/child");
+        fs::write(&source, "original").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+        let mv = || Mutation::Move {
+            path: "source/tree".into(),
+            destination: "target/tree".into(),
+        };
+        let prepared = backend.prepare(&root, mv(), &store).unwrap();
+        let old_target = root.join("old-target");
+        let r = backend.run(
+            prepared,
+            &store,
+            &MutationControl::default(),
+            Instant::now() + WALL,
+            |_| {
+                fs::rename(root.join("target"), &old_target)?;
+                fs::create_dir(root.join("target"))?;
+                fs::set_permissions(root.join("target"), fs::Permissions::from_mode(0o700))?;
+                Ok(())
+            },
+        );
+        assert!(matches!(r, Err(Error::Conflict)), "{r:?}");
+        assert!(source.is_file() && !old_target.join("tree").exists() && !root.join("target/tree").exists());
+        let prepared = backend.prepare(&root, mv(), &store).unwrap();
+        let r = backend
+            .run(
+                prepared,
+                &store,
+                &MutationControl::default(),
+                Instant::now() + WALL,
+                |_| {
+                    fs::write(&source, "changed after scan")?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(r.state, TerminalState::Failed);
+        assert!(source.is_file() && !root.join("target/tree").exists());
+        let prepared = backend.prepare(&root, mv(), &store).unwrap();
+        let r = backend
+            .run(
+                prepared,
+                &store,
+                &MutationControl::default(),
+                Instant::now() + WALL,
+                |_| {
+                    fs::create_dir(root.join("target/tree"))?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(r.state, TerminalState::Failed);
+        assert!(source.is_file() && root.join("target/tree").is_dir());
+        fs::remove_dir(root.join("target/tree")).unwrap();
+        let prepared = backend.prepare(&root, mv(), &store).unwrap();
+        let old_source = root.join("old-source");
+        let r = backend.run(
+            prepared,
+            &store,
+            &MutationControl::default(),
+            Instant::now() + WALL,
+            |_| {
+                fs::rename(root.join("source"), &old_source)?;
+                fs::create_dir(root.join("source"))?;
+                fs::set_permissions(root.join("source"), fs::Permissions::from_mode(0o700))?;
+                Ok(())
+            },
+        );
+        assert!(matches!(r, Err(Error::Conflict)), "{r:?}");
+        assert!(old_source.join("tree/child").is_file() && !root.join("target/tree").exists());
+        fs::remove_dir(root.join("source")).unwrap();
+        fs::rename(old_source, root.join("source")).unwrap();
+
+        let profile = store
+            .create("https://example.test", "Cross-parent fault QA")
+            .unwrap()
+            .id;
+        let job = identity();
+        let runtime = rt();
+        let journal = runtime
+            .block_on(Journal::open_mutation(&store.profile_dir(profile), profile))
+            .unwrap();
+        let prepared = backend.prepare(&root, mv(), &store).unwrap();
+        let digest = prepared.digest(profile, job).unwrap();
+        runtime.block_on(async {
+            journal.accept_new(job, &digest).await.unwrap();
+            journal.mark_running(job).await.unwrap();
+        });
+        let r = backend.run_inner(
+            prepared,
+            &store,
+            &MutationControl::default(),
+            Instant::now() + WALL,
+            |_| runtime.block_on(journal.authorize_mutation(job, &digest)),
+            |_| {
+                let end = Instant::now() + Duration::from_secs(3);
+                while !root.join("target/tree/child").is_file() {
+                    if Instant::now() >= end {
+                        return Err(Error::Transport);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(Error::Transport)
+            },
+        );
+        assert!(matches!(r, Err(Error::MutationOutcomeUnknown)));
+        assert!(!root.join("source/tree").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("target/tree/child")).unwrap(),
+            "changed after scan"
+        );
         runtime.block_on(async {
             journal.close().await;
             let j = Journal::open_mutation(&store.profile_dir(profile), profile)

@@ -88,8 +88,8 @@ pub(super) fn register_tools() {
                 TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::CreateDirectory{path:i.path}).await
             }).await
         }));
-    ::mcp::register(base("move","Submit a same-parent no-overwrite rename of one regular single-link file or empty directory. No cross-parent or recursive moves in this pilot.")
-        .text("destination","New relative path with exactly the same parent; must not exist")
+    ::mcp::register(base("move","Submit a same-workspace no-overwrite move of an owned regular single-link file or bounded safe directory tree. Existing source and destination parents required. No cross-workspace, cross-filesystem or deletion.")
+        .text("destination","New workspace-relative path; destination must not exist")
         .handle_with(|i:MoveInput|async move{
             scoped("files.write",async |p|{
                 create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,

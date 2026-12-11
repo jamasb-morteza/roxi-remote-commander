@@ -4384,23 +4384,52 @@ async fn directory_oauth_fixture(
         serde_json::from_str::<Value>(r["receipt"]["stdout"].as_str().unwrap()).unwrap(),
         json!({"kind":"created","path":"nested/new"})
     );
+    fs::write(root.join("nested/new/child.txt"), "tree payload").unwrap();
+    fs::set_permissions(root.join("nested/new/child.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir(root.join("destination")).unwrap();
+    fs::set_permissions(root.join("destination"), fs::Permissions::from_mode(0o700)).unwrap();
     let mut move_args = args("nested/new");
-    move_args["destination"] = json!("nested/moved");
+    move_args["destination"] = json!("destination/new");
     let mut session = connect().await;
-    let moved = submit("move", move_args).await;
+    let moved = submit("move", move_args.clone()).await;
+    assert_eq!(submit("move", move_args).await, moved);
     let offer = session.offer(moved).await.unwrap();
     let receipt = Box::pin(owner.execute_managed(session, offer, root, Arc::new(MutationControl::default())))
         .await
         .unwrap();
     assert_eq!(receipt.state, TerminalState::Succeeded, "{receipt:?}");
-    assert!(!root.join("nested/new").exists() && root.join("nested/moved").is_dir());
+    assert!(!root.join("nested/new").exists() && root.join("destination/new").is_dir());
     let r = result(moved).await;
     assert_eq!(r["status"]["state"], "succeeded");
     assert_eq!(
         serde_json::from_str::<Value>(r["receipt"]["stdout"].as_str().unwrap()).unwrap(),
-        json!({"kind":"moved","path":"nested/new","destination":"nested/moved","entry_kind":"directory"})
+        json!({"kind":"moved","path":"nested/new","destination":"destination/new","entry_kind":"directory"})
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("destination/new/child.txt")).unwrap(),
+        "tree payload"
     );
     Box::pin(owner.reconcile_managed(connect().await, moved)).await.unwrap();
+    let mut file_args = args("destination/new/child.txt");
+    file_args["destination"] = json!("nested/child.txt");
+    let mut session = connect().await;
+    let file = submit("move", file_args).await;
+    let offer = session.offer(file).await.unwrap();
+    let r = Box::pin(owner.execute_managed(session, offer, root, Arc::new(MutationControl::default())))
+        .await
+        .unwrap();
+    assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
+    assert!(!root.join("destination/new/child.txt").exists());
+    assert_eq!(
+        fs::read_to_string(root.join("nested/child.txt")).unwrap(),
+        "tree payload"
+    );
+    let r = result(file).await;
+    assert_eq!(r["status"]["state"], "succeeded");
+    assert_eq!(
+        serde_json::from_str::<Value>(r["receipt"]["stdout"].as_str().unwrap()).unwrap(),
+        json!({"kind":"moved","path":"destination/new/child.txt","destination":"nested/child.txt","entry_kind":"file"})
+    );
     let _session = connect().await;
     let cancelled = submit("create_directory", args("nested/cancelled")).await;
     cancel_intent::execute(a.id, org, project, &cancelled.to_string()).await?;
@@ -4411,12 +4440,12 @@ async fn directory_oauth_fixture(
         "cancelled"
     );
     assert!(!root.join("nested/cancelled").exists());
-    let mut invalid = args("nested/moved");
-    invalid["destination"] = json!("elsewhere");
+    let mut invalid = args("destination/new");
+    invalid["destination"] = json!("destination/new/child");
     let denied = call("move", invalid).await;
     assert!(denied.get("error").is_some() || denied["result"]["isError"] == true);
-    assert_eq!(request_quota::own_usage(a.id, org).await?.used, before + 4);
-    for id in [created, moved] {
+    assert_eq!(request_quota::own_usage(a.id, org).await?.used, before + 5);
+    for id in [created, moved, file] {
         let id = id.to_string();
         let events = db::query!(
             "SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id} AS uuid)"
@@ -4431,7 +4460,7 @@ async fn directory_oauth_fixture(
         "beta scoped result"
     );
     println!(
-        "Directory acceptance: local OAuth PKCE, MCP list/create/move, real confined workers over mTLS, lane fence, quota replay and audit passed"
+        "Directory acceptance: local OAuth PKCE, MCP list/create/cross-parent tree/file move, real confined workers over mTLS, lane fence, quota replay and audit passed"
     );
     Ok(())
 }

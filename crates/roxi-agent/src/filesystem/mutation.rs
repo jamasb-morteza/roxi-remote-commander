@@ -48,7 +48,7 @@ impl Mutation {
             return Err(Error::Invalid);
         }
         if let Self::Move { path, destination } = self {
-            if !directory::same_parent(path, destination) {
+            if !directory::valid_move(path, destination) {
                 return Err(Error::Invalid);
             }
         }
@@ -70,7 +70,7 @@ impl Mutation {
         if matches!(self, Self::CreateDirectory { .. } | Self::Move { .. }) {
             return Err(Error::Invalid);
         }
-        match self.apply_guarded(workspace, |_| Ok(()))? {
+        match self.apply_guarded(workspace, None, |_| Ok(()))? {
             MutationReceipt::File(receipt) => Ok(receipt),
             _ => Err(Error::Invalid),
         }
@@ -79,9 +79,17 @@ impl Mutation {
     pub(crate) fn apply_guarded(
         &self,
         workspace: &Workspace,
+        destination_parent: Option<&Workspace>,
         mut gate: impl FnMut(StageEvent<'_>) -> Result<()>,
     ) -> Result<MutationReceipt> {
-        self.validate_paths()?;
+        if destination_parent.is_some() {
+            if !matches!(self,Self::Move{path,destination} if directory::valid_path(path)&&directory::valid_path(destination)&&!path.contains('/')&&!destination.contains('/'))
+            {
+                return Err(Error::Invalid);
+            }
+        } else {
+            self.validate_paths()?;
+        }
         match self {
             Self::WriteFile {
                 path,
@@ -102,7 +110,7 @@ impl Mutation {
                 .create_directory_guarded(path, || gate(StageEvent::Authorize))
                 .map(MutationReceipt::Directory),
             Self::Move { path, destination } => workspace
-                .move_guarded(path, destination, || gate(StageEvent::Authorize))
+                .move_guarded(destination_parent, path, destination, || gate(StageEvent::Authorize))
                 .map(MutationReceipt::Directory),
         }
     }

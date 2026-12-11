@@ -231,5 +231,39 @@ fn descriptor_channel_preserves_owner_lock_and_rejects_missing_fds() {
     assert!(Store::open(&state).is_ok());
     let (mut a, b) = UnixStream::pair().unwrap();
     a.write_all(&[1]).unwrap();
-    assert!(channel::recv_fds(&b).is_err());
+    assert!(channel::recv_fds::<2>(&b).is_err());
+}
+
+#[test]
+fn descriptor_channel_requires_exact_cross_parent_shape() {
+    let (_tmp, store, root) = setup();
+    let workspace = Workspace::open(&root).unwrap();
+    let dest = root.join("destination");
+    std::fs::create_dir(&dest).unwrap();
+    let destination = Workspace::open(&dest).unwrap();
+    let (a, b) = UnixStream::pair().unwrap();
+    channel::send_fds(
+        &a,
+        [workspace.pinned_fd(), store.worker_lock_fd(), destination.pinned_fd()],
+    )
+    .unwrap();
+    let [source, _lock, target] = channel::recv_fds::<3>(&b).unwrap();
+    assert_eq!(
+        Workspace::from_pinned_fd(source).unwrap().lease_identity().unwrap(),
+        workspace.lease_identity().unwrap()
+    );
+    assert_eq!(
+        Workspace::from_pinned_fd(target).unwrap().lease_identity().unwrap(),
+        destination.lease_identity().unwrap()
+    );
+    let (a, b) = UnixStream::pair().unwrap();
+    channel::send_fds(&a, [workspace.pinned_fd(), store.worker_lock_fd()]).unwrap();
+    assert!(channel::recv_fds::<3>(&b).is_err());
+    let (a, b) = UnixStream::pair().unwrap();
+    channel::send_fds(
+        &a,
+        [workspace.pinned_fd(), store.worker_lock_fd(), destination.pinned_fd()],
+    )
+    .unwrap();
+    assert!(channel::recv_fds::<2>(&b).is_err());
 }

@@ -106,6 +106,9 @@ impl Workspace {
             .find_map(|line| line.strip_prefix("mnt_id:").and_then(|v| v.trim().parse().ok()))
             .ok_or(Error::Isolation)
     }
+    pub(super) fn directory_file(&self) -> &File {
+        &self.root
+    }
     pub(crate) fn pinned_fd(&self) -> std::os::fd::RawFd {
         self.root.as_raw_fd()
     }

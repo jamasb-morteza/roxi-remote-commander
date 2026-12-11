@@ -256,11 +256,29 @@ async fn isolated_directory_mutations_are_typed_bounded_and_no_overwrite() {
     assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
     assert_eq!(fs::read_to_string(root.join("src/moved")).unwrap(), "source");
     fs::write(root.join("src/renamed/child"), "keep").unwrap();
+    fs::set_permissions(root.join("src/renamed/child"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::create_dir(root.join("target")).unwrap();
+    fs::set_permissions(root.join("target"), fs::Permissions::from_mode(0o700)).unwrap();
+    let r = run(identity(), rename("src/moved", "target/moved")).await.unwrap();
+    assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
+    assert_eq!(fs::read_to_string(root.join("target/moved")).unwrap(), "source");
+    assert!(!root.join("src/moved").exists());
+    let r = run(identity(), rename("src/renamed", "target/renamed")).await.unwrap();
+    assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
+    assert_eq!(fs::read_to_string(root.join("target/renamed/child")).unwrap(), "keep");
+    assert!(!root.join("src/renamed").exists());
+    // Move from nested source to ancestor, then back into a descendant parent.
+    let r = run(identity(), rename("target/renamed", "renamed")).await.unwrap();
+    assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
+    let r = run(identity(), rename("renamed", "target/renamed")).await.unwrap();
+    assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
+    assert_eq!(fs::read_to_string(root.join("target/renamed/child")).unwrap(), "keep");
+
     let outside = tmp.path().join("outside");
     fs::write(&outside, "untouched").unwrap();
     std::os::unix::fs::symlink(&outside, root.join("src/link")).unwrap();
     fs::hard_link(&outside, root.join("src/hard")).unwrap();
-    for path in ["src/renamed", "src/link", "src/hard"] {
+    for path in ["src/link", "src/hard"] {
         assert_eq!(
             run(identity(), rename(path, "src/denied")).await.unwrap().state,
             TerminalState::Failed
@@ -268,7 +286,8 @@ async fn isolated_directory_mutations_are_typed_bounded_and_no_overwrite() {
         assert!(!root.join("src/denied").exists());
     }
     for op in [
-        rename("src/moved", "other"),
+        rename("target/renamed", "target/renamed/child/moved"),
+        rename("target/moved", "missing/other"),
         rename("src/moved", "src/../outside"),
         create("src/.roxi-edit-hidden"),
         create("missing/child"),
@@ -287,5 +306,90 @@ async fn isolated_directory_mutations_are_typed_bounded_and_no_overwrite() {
     );
     assert!(!root.join("src/cancel").exists());
     assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
-    assert_eq!(fs::read_to_string(root.join("src/renamed/child")).unwrap(), "keep");
+    assert_eq!(fs::read_to_string(root.join("target/renamed/child")).unwrap(), "keep");
+    std::os::unix::fs::symlink(&outside, root.join("target/renamed/link")).unwrap();
+    let r = run(identity(), rename("target/renamed", "src/denied")).await.unwrap();
+    assert_eq!(r.state, TerminalState::Failed);
+    fs::remove_file(root.join("target/renamed/link")).unwrap();
+    fs::hard_link(&outside, root.join("target/renamed/hard")).unwrap();
+    assert_eq!(
+        run(identity(), rename("target/renamed", "src/denied"))
+            .await
+            .unwrap()
+            .state,
+        TerminalState::Failed
+    );
+    fs::remove_file(root.join("target/renamed/hard")).unwrap();
+    fs::write(root.join("target/renamed/.roxi-edit-hidden"), "staging").unwrap();
+    assert_eq!(
+        run(identity(), rename("target/renamed", "src/denied"))
+            .await
+            .unwrap()
+            .state,
+        TerminalState::Failed
+    );
+    fs::remove_file(root.join("target/renamed/.roxi-edit-hidden")).unwrap();
+    let mut deep = root.join("target/renamed");
+    for _ in 0..17 {
+        deep = deep.join("d");
+        fs::create_dir(&deep).unwrap();
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(
+        run(identity(), rename("target/renamed", "src/denied"))
+            .await
+            .unwrap()
+            .state,
+        TerminalState::Failed
+    );
+    fs::remove_dir_all(root.join("target/renamed/d")).unwrap();
+    let unsafe_child = root.join("target/renamed/writable");
+    fs::write(&unsafe_child, "shared").unwrap();
+    fs::set_permissions(&unsafe_child, fs::Permissions::from_mode(0o660)).unwrap();
+    assert_eq!(
+        run(identity(), rename("target/renamed", "src/denied"))
+            .await
+            .unwrap()
+            .state,
+        TerminalState::Failed
+    );
+    fs::remove_file(unsafe_child).unwrap();
+    let control = Arc::new(MutationControl::default());
+    control.cancel().unwrap();
+    assert_eq!(
+        owner
+            .execute(
+                profile,
+                identity(),
+                &root,
+                rename("target/renamed", "src/cancelled"),
+                control
+            )
+            .await
+            .unwrap()
+            .state,
+        TerminalState::Cancelled
+    );
+    assert!(!root.join("src/cancelled").exists());
+    std::os::unix::fs::symlink(&tmp.path(), root.join("escape-parent")).unwrap();
+    assert!(
+        run(identity(), rename("target/renamed", "escape-parent/escaped"))
+            .await
+            .is_err()
+    );
+    assert!(!tmp.path().join("escaped").exists());
+    for i in 0..256 {
+        let path = root.join(format!("target/renamed/item-{i}"));
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(
+        run(identity(), rename("target/renamed", "src/denied"))
+            .await
+            .unwrap()
+            .state,
+        TerminalState::Failed
+    );
+    assert!(!root.join("src/denied").exists());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
 }

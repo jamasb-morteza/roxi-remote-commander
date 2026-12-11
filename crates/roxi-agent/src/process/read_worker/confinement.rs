@@ -24,11 +24,11 @@ pub(in crate::process) fn landlock_abi() -> Result<i64> {
     Ok(abi)
 }
 pub(in crate::process) fn apply(root: RawFd) -> Result<i64> {
-    apply_policy(root, None, Policy::Read)
+    apply_policy(root, None, Policy::Read, None)
 }
 
-/// A distinct policy for a typed, trusted mutation worker. No arbitrary code,
-/// truncation, cross-directory referral, directory creation or execution.
+/// Separate policies for fixed read, create, file mutation and move operations.
+/// No arbitrary code, truncation or execution; REFER is cross-parent move only.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::process) enum Policy {
     Read,
@@ -38,20 +38,30 @@ pub(in crate::process) enum Policy {
     Move,
 }
 pub(in crate::process) fn apply_listing(root: RawFd) -> Result<i64> {
-    apply_policy(root, None, Policy::List)
+    apply_policy(root, None, Policy::List, None)
 }
 pub(in crate::process) fn apply_mutation(root: RawFd, owner_lock: RawFd, policy: Policy) -> Result<i64> {
     if owner_lock <= 2 || owner_lock == root {
         return Err(Error::Isolation);
     }
-    apply_policy(root, Some(owner_lock), policy)
+    apply_policy(root, Some(owner_lock), policy, None)
 }
 
-fn apply_policy(root: RawFd, owner_lock: Option<RawFd>, policy: Policy) -> Result<i64> {
+pub(in crate::process) fn apply_move(source: RawFd, destination: Option<RawFd>, owner_lock: RawFd) -> Result<i64> {
+    if owner_lock <= 2
+        || source <= 2
+        || owner_lock == source
+        || destination.is_some_and(|fd| fd <= 2 || fd == source || fd == owner_lock)
+    {
+        return Err(Error::Isolation);
+    }
+    apply_policy(source, Some(owner_lock), Policy::Move, destination)
+}
+fn apply_policy(root: RawFd, owner_lock: Option<RawFd>, policy: Policy, destination: Option<RawFd>) -> Result<i64> {
     let abi = landlock_abi()?;
     // ABI 3 includes truncate; ABI 4 adds TCP bind/connect. Read workers
-    // receive only READ. Mutation workers may create/remove regular files
-    // within the approved parent; no REFER, TRUNCATE, EXECUTE or network.
+    // receive only READ. Only cross-parent moves receive REFER; all
+    // policies deny TRUNCATE, EXECUTE and network.
     let attr = Ruleset {
         fs: (1 << 15) - 1,
         net: 3,
@@ -74,22 +84,45 @@ fn apply_policy(root: RawFd, owner_lock: Option<RawFd>, policy: Policy) -> Resul
                 Policy::Read | Policy::List => 0,
                 Policy::FileMutation => (1 << 1) | (1 << 5) | (1 << 8),
                 Policy::CreateDirectory => 1 << 7,
-                Policy::Move => (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8),
+                Policy::Move => {
+                    (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8) | if destination.is_some() { 1 << 13 } else { 0 }
+                }
             },
         parent: root,
     };
-    if unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 1u32, &rule, 0u32) } != 0
-        || unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0
+    if unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 1u32, &rule, 0u32) } != 0 {
+        return Err(Error::Isolation);
+    }
+    if let Some(target) = destination {
+        // Source has a superset of destination rights so REFER cannot
+        // increase privileges of the relocated tree. Seccomp pins direction.
+        let rule = PathRule {
+            access: READ | (1 << 7) | (1 << 8) | (1 << 13),
+            parent: target,
+        };
+        if unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 1u32, &rule, 0u32) } != 0 {
+            return Err(Error::Isolation);
+        }
+    }
+    if unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0
         || unsafe { libc::syscall(libc::SYS_landlock_restrict_self, fd.as_raw_fd(), 0u32) } != 0
     {
         return Err(Error::Isolation);
     }
     drop(fd);
-    seccomp(owner_lock, policy)?;
+    seccomp(
+        owner_lock,
+        policy,
+        if policy == Policy::Move {
+            Some((root, destination.unwrap_or(root)))
+        } else {
+            None
+        },
+    )?;
     Ok(abi)
 }
 #[cfg(target_arch = "x86_64")]
-fn seccomp(owner_lock: Option<RawFd>, policy: Policy) -> Result<()> {
+fn seccomp(owner_lock: Option<RawFd>, policy: Policy, move_fds: Option<(RawFd, RawFd)>) -> Result<()> {
     // Narrow allowlist for the reviewed read/search implementation and Rust
     // allocation/stdio. No clone/exec/socket/ptrace/ioctl or mutation syscalls.
     const LD: u16 = 0x20;
@@ -113,6 +146,17 @@ fn seccomp(owner_lock: Option<RawFd>, policy: Policy) -> Result<()> {
             code.push(stmt(RET, ALLOW));
             code.push(stmt(RET, ERRNO));
         }
+    }
+    if let Some((source, destination)) = move_fds {
+        // Keep the numeric parent FD slots pinned until kernel process exit.
+        // Otherwise close + open could reuse a permitted renameat2 dirfd.
+        code.push(jump(libc::SYS_close as u32, 0, 6));
+        code.push(stmt(LD, 16));
+        code.push(jump(source as u32, 3, 0));
+        code.push(jump(destination as u32, 2, 0));
+        code.push(jump(owner_lock.ok_or(Error::Isolation)? as u32, 1, 0));
+        code.push(stmt(RET, ALLOW));
+        code.push(stmt(RET, ERRNO));
     }
     let syscalls = [
         libc::SYS_read,
@@ -163,7 +207,12 @@ fn seccomp(owner_lock: Option<RawFd>, policy: Policy) -> Result<()> {
     if let Some(lock) = owner_lock {
         // Do not duplicate, unlock, chmod, or sync the inherited owner lock.
         // The fixed implementation uses fcntl only to clone directory FDs.
-        for nr in [libc::SYS_fcntl, libc::SYS_flock, libc::SYS_fchmod, libc::SYS_fsync] {
+        let guarded: &[i64] = if policy == Policy::Move {
+            &[libc::SYS_flock, libc::SYS_fsync]
+        } else {
+            &[libc::SYS_fcntl, libc::SYS_flock, libc::SYS_fchmod, libc::SYS_fsync]
+        };
+        for &nr in guarded {
             code.push(jump(nr as u32, 0, 4));
             code.push(stmt(LD, 16));
             code.push(jump(lock as u32, 0, 1));
@@ -171,8 +220,14 @@ fn seccomp(owner_lock: Option<RawFd>, policy: Policy) -> Result<()> {
             code.push(stmt(RET, ALLOW));
         }
         if policy == Policy::Move {
-            // The move lane cannot use renameat2 to overwrite or exchange.
-            code.push(jump(libc::SYS_renameat2 as u32, 0, 4));
+            let (source, destination) = move_fds.ok_or(Error::Isolation)?;
+            // Only renameat2(source_fd, leaf, destination_fd, leaf, NOREPLACE).
+            // dirfd arguments and flags are kernel 32-bit values.
+            code.push(jump(libc::SYS_renameat2 as u32, 0, 8));
+            code.push(stmt(LD, 16));
+            code.push(jump(source as u32, 0, 5));
+            code.push(stmt(LD, 32));
+            code.push(jump(destination as u32, 0, 3));
             code.push(stmt(LD, 48));
             code.push(jump(libc::RENAME_NOREPLACE as u32, 0, 1));
             code.push(stmt(RET, ALLOW));
@@ -206,6 +261,6 @@ fn seccomp(owner_lock: Option<RawFd>, policy: Policy) -> Result<()> {
     Ok(())
 }
 #[cfg(not(target_arch = "x86_64"))]
-fn seccomp(_owner_lock: Option<RawFd>, _policy: Policy) -> Result<()> {
+fn seccomp(_owner_lock: Option<RawFd>, _policy: Policy, _move_fds: Option<(RawFd, RawFd)>) -> Result<()> {
     Err(Error::Isolation)
 }
