@@ -719,6 +719,35 @@ async fn run() -> Result<()> {
                 return Err(Error::ProcessExited);
             }
         }
+        [cmd, root, image, seconds, entry, args @ ..] if cmd == "run-developer-local" => {
+            use std::io::IsTerminal;
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(Error::Authentication);
+            }
+            let seconds = seconds.parse().map_err(|_| Error::Invalid)?;
+            let receipt =
+                roxi_agent::process::start_developer_local(Path::new(root), image, entry, args, seconds, |approval| {
+                    println!(
+                        "{}\nApprove this exact isolated executable and argv? Type YES.",
+                        serde_json::to_string_pretty(approval).map_err(|_| Error::Invalid)?
+                    );
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if answer.trim() != "YES" {
+                        return Err(Error::Authentication);
+                    }
+                    Ok(())
+                })?
+                .wait_interruptible()
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&receipt).map_err(|_| Error::Invalid)?
+            );
+            if receipt.exit_code != Some(0) || receipt.outer_timeout {
+                return Err(Error::ProcessExited);
+            }
+        }
         [cmd, dir, id, job, root] if cmd == "run-managed-mutation" => {
             use roxi_agent::{
                 connections::managed_mutation::ManagedMutationSession, jobs::mutation::LocalMutationOwner,
@@ -1017,7 +1046,7 @@ async fn run() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | daemon-read-pilot[-isolated] DIR (loopback testing only) | daemon-process-pilot-isolated DIR | process-pilot-inspect DIR PROFILE JOB ROOT | process-pilot-status/close DIR PROFILE | process-pilot-reconcile DIR PROFILE JOB | process-pilot-approve DIR PROFILE CONSENT | daemon-mutation-pilot-isolated DIR | pilot-switch DIR PROFILE read|mutation | mutation-pilot-inspect/reconcile DIR PROFILE JOB | mutation-pilot-open/status/close DIR PROFILE | mutation-pilot-approve DIR PROFILE CONSENT ROOT | mutation-pilot-cancel DIR PROFILE PROJECT JOB | read-pilot-open/status/close/reconcile DIR PROFILE_ID | read-pilot-inspect DIR PROFILE_ID JOB_ID | read-pilot-approve DIR PROFILE_ID CONSENT_ID ROOT | read-pilot-cancel DIR PROFILE_ID PROJECT_ID JOB_ID | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | run-managed-process DIR PROFILE JOB ROOT | reconcile-managed-process DIR PROFILE JOB | run-process-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR ROOT CWD RUNTIME_MS OUTPUT_BYTES | process-receipt-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR | mutate-file-isolated-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR ROOT (typed JSON stdin, local operator only) | mutate-file-local ROOT (typed JSON stdin, local operator only) | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | sandbox-status | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-managed-mutation DIR PROFILE_ID JOB_ID ROOT (interactive local loopback pilot) | reconcile-managed-mutation DIR PROFILE_ID JOB_ID | run-read-intent[-isolated] DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | reconcile-read-receipts DIR PROFILE_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
+                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | daemon-read-pilot[-isolated] DIR (loopback testing only) | daemon-process-pilot-isolated DIR | process-pilot-inspect DIR PROFILE JOB ROOT | process-pilot-status/close DIR PROFILE | process-pilot-reconcile DIR PROFILE JOB | process-pilot-approve DIR PROFILE CONSENT | daemon-mutation-pilot-isolated DIR | pilot-switch DIR PROFILE read|mutation | mutation-pilot-inspect/reconcile DIR PROFILE JOB | mutation-pilot-open/status/close DIR PROFILE | mutation-pilot-approve DIR PROFILE CONSENT ROOT | mutation-pilot-cancel DIR PROFILE PROJECT JOB | read-pilot-open/status/close/reconcile DIR PROFILE_ID | read-pilot-inspect DIR PROFILE_ID JOB_ID | read-pilot-approve DIR PROFILE_ID CONSENT_ID ROOT | read-pilot-cancel DIR PROFILE_ID PROJECT_ID JOB_ID | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | run-managed-process DIR PROFILE JOB ROOT | reconcile-managed-process DIR PROFILE JOB | run-process-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR ROOT CWD RUNTIME_MS OUTPUT_BYTES | process-receipt-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR | mutate-file-isolated-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR ROOT (typed JSON stdin, local operator only) | mutate-file-local ROOT (typed JSON stdin, local operator only) | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | sandbox-status | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-developer-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] (interactive local approval only) | run-managed-mutation DIR PROFILE_ID JOB_ID ROOT (interactive local loopback pilot) | reconcile-managed-mutation DIR PROFILE_ID JOB_ID | run-read-intent[-isolated] DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | reconcile-read-receipts DIR PROFILE_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
             );
             return Err(Error::Invalid);
         }

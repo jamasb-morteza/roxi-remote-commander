@@ -51,3 +51,17 @@ fn process_pilot_approval_requires_interactive_terminal() {
     assert!(!result.status.success());
     assert!(String::from_utf8_lossy(&result.stderr).contains("authentication rejected"));
 }
+
+#[test]
+fn developer_execution_requires_interactive_approval_before_runtime_admission() {
+    let tmp = tempfile::tempdir().unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+        .arg("run-developer-local")
+        .arg(tmp.path())
+        .args([&format!("sha256:{}", "ab".repeat(32)), "10", "/usr/bin/git", "status"])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("authentication rejected"));
+}

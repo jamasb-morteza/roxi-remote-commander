@@ -1,5 +1,6 @@
 //! Explicit local operator pilot only. The host's Podman configuration and
 //! pinned image are trusted; no remote shell or writable project mounts.
+//! Developer execution uses a bounded private snapshot, never a live host bind.
 use crate::{Error, Result};
 use serde::Serialize;
 use std::{
@@ -16,6 +17,7 @@ use tokio::{
 };
 use uuid::Uuid;
 mod admission;
+mod snapshot;
 pub use admission::{SandboxCapabilities, SlotStatus, capabilities as sandbox_capabilities, slots as sandbox_slots};
 const CAP: usize = 32768;
 const OUTPUT_BUDGET: usize = 1024 * 1024;
@@ -136,6 +138,7 @@ struct Plan {
     entry: String,
     args: Vec<String>,
     seconds: u64,
+    snapshot: Option<crate::filesystem::Workspace>,
 }
 impl Plan {
     fn new(root: &Path, image: &str, entry: &str, args: &[String], seconds: u64) -> Result<Self> {
@@ -166,9 +169,14 @@ impl Plan {
             entry: entry.into(),
             args: args.to_vec(),
             seconds,
+            snapshot: None,
         })
     }
-    fn create(&self, name: &str) -> Command {
+    fn prepare_developer(mut self) -> Result<Self> {
+        self.snapshot = Some(crate::filesystem::Workspace::open(&self.root)?);
+        Ok(self)
+    }
+    fn create(&self, name: &str, mount: &Path) -> Command {
         let mut cmd = podman();
         cmd.args([
             "create",
@@ -203,12 +211,22 @@ impl Plan {
         .arg("--mount")
         .arg(format!(
             "type=bind,source={},target=/workspace,ro,bind-propagation=private,bind-nonrecursive",
-            self.root.display()
-        ))
-        .arg("--entrypoint")
-        .arg(&self.entry)
-        .arg(&self.image)
-        .args(&self.args);
+            mount.display()
+        ));
+        if self.snapshot.is_some() {
+            cmd.args([
+                "--tmpfs",
+                "/build:rw,exec,nosuid,nodev,size=32m",
+                "--env",
+                "HOME=/tmp",
+                "--env",
+                "PATH=/usr/bin:/bin",
+            ]);
+        }
+        cmd.arg("--entrypoint")
+            .arg(&self.entry)
+            .arg(&self.image)
+            .args(&self.args);
         cmd
     }
 }
@@ -229,6 +247,20 @@ impl SandboxJob {
             .await
             .map_err(|_| Error::Isolation)?
     }
+    /// First Ctrl-C requests cancellation and waits for verified cleanup.
+    pub async fn wait_interruptible(mut self) -> Result<SandboxReceipt> {
+        let cancel = self.cancel.clone();
+        let task = self.task.as_mut().ok_or(Error::Conflict)?;
+        tokio::select! {
+            result = &mut *task => result.map_err(|_| Error::Isolation)?,
+            signal = tokio::signal::ctrl_c() => {
+                cancel.send_replace(true);
+                let result = task.await.map_err(|_| Error::Isolation)?;
+                signal?;
+                result
+            }
+        }
+    }
 }
 impl Drop for SandboxJob {
     fn drop(&mut self) {
@@ -237,6 +269,52 @@ impl Drop for SandboxJob {
 }
 pub fn start_local(root: &Path, image: &str, entry: &str, args: &[String], seconds: u64) -> Result<SandboxJob> {
     let plan = Plan::new(root, image, entry, args, seconds)?;
+    spawn_plan(plan)
+}
+/// Exact local execution consent. The snapshot pins workspace identity, not
+/// an immutable revision of every source file. Image ID and argv are literal.
+#[derive(Debug, Serialize)]
+pub struct DeveloperApproval {
+    pub body: serde_json::Value,
+    pub digest: String,
+}
+/// Never call this from remote dispatch before its independent admission gate.
+pub fn start_developer_local(
+    root: &Path,
+    image: &str,
+    entry: &str,
+    args: &[String],
+    seconds: u64,
+    approve: impl FnOnce(&DeveloperApproval) -> Result<()>,
+) -> Result<SandboxJob> {
+    // Refuse ambiguous aliases for developer approval; the root is selected
+    // locally and the pinned identity is displayed before starting anything.
+    if root.canonicalize()? != root {
+        return Err(Error::Invalid);
+    }
+    let plan = Plan::new(root, image, entry, args, seconds)?.prepare_developer()?;
+    let pinned = plan.snapshot.as_ref().ok_or(Error::Isolation)?;
+    let body = serde_json::json!({
+        "contract": "roxi-local-developer-v1",
+        "root": plan.root,
+        "root_identity": pinned.lease_identity()?,
+        "root_mount": pinned.lease_mount_id()?,
+        "image": plan.image,
+        "executable": plan.entry,
+        "argv": plan.args,
+        "runtime_seconds": plan.seconds,
+        "workspace": "bounded_readonly_snapshot",
+        "network": "none",
+        "scratch_bytes": 48 * 1024 * 1024,
+    });
+    let digest = hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &serde_json::to_vec(&body).map_err(|_| Error::Invalid)?,
+    ));
+    approve(&DeveloperApproval { body, digest })?;
+    spawn_plan(plan)
+}
+fn spawn_plan(plan: Plan) -> Result<SandboxJob> {
     let (cancel, rx) = watch::channel(false);
     let task = tokio::spawn(run(plan, rx));
     Ok(SandboxJob {
@@ -278,8 +356,32 @@ async fn run(plan: Plan, mut cancel: watch::Receiver<bool>) -> Result<SandboxRec
     }
     let work_dir = admission::work_dir(run_id)?;
     let started = Instant::now();
+    let staged = work_dir.join("workspace");
+    let mount = if let Some(workspace) = plan.snapshot.as_ref() {
+        let dest = staged.clone();
+        let result = match workspace.clone_pinned() {
+            Ok(pinned) => tokio::task::spawn_blocking(move || snapshot::copy(&pinned, &dest))
+                .await
+                .map_err(|_| Error::Isolation)
+                .and_then(|r| r),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            std::fs::remove_dir_all(&work_dir)?;
+            slot.release()?;
+            return Err(error);
+        }
+        if *cancel.borrow() {
+            std::fs::remove_dir_all(&work_dir)?;
+            slot.release()?;
+            return Err(Error::Conflict);
+        }
+        staged.as_path()
+    } else {
+        plan.root.as_path()
+    };
     // Do not retry an ambiguous create. A marker survives if cleanup is uncertain.
-    let create = bounded_command(plan.create(&name).current_dir(&work_dir), 4096).await;
+    let create = bounded_command(plan.create(&name, mount).current_dir(&work_dir), 4096).await;
     if create.is_err() {
         // A failed or timed-out create is ambiguous. Attempt exact-name cleanup
         // but retain the fence for operator review, even if it appears absent.
@@ -320,7 +422,11 @@ async fn run(plan: Plan, mut cancel: watch::Receiver<bool>) -> Result<SandboxRec
         termination,
         cleanup_verified: true,
         output_limit_bytes: OUTPUT_BUDGET * 2,
-        scratch_limit_bytes: 16 * 1024 * 1024,
+        scratch_limit_bytes: if plan.snapshot.is_some() {
+            48 * 1024 * 1024
+        } else {
+            16 * 1024 * 1024
+        },
     })
 }
 type Outcome = (Option<i32>, String, String, bool, Termination);
