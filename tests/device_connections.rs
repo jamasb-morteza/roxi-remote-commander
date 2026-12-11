@@ -4622,28 +4622,104 @@ async fn process_oauth_fixture(
         execution.pump(paused).await.unwrap();
         assert_eq!(execution.counts(), (0, 0));
         assert_eq!(result(scheduled).await["status"]["state"], "pending_approval");
-        let mut session = ManagedProcessSession::connect(execution.store(), aid, access_a, tls_a.clone())
+        execution.shutdown().await.unwrap();
+    }
+    {
+        use roxi_agent::daemon::{control, process_pilot::Request as Process};
+        use std::time::Duration;
+        let daemon_root = state.to_path_buf();
+        let executable = binary.clone();
+        let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+        let daemon = laravel::task::spawn(async move {
+            roxi_agent::daemon::run_isolated_process_pilot(&daemon_root, &executable, async {
+                let _ = rx.await;
+            })
             .await
-            .unwrap();
-        let offer = session.offer(scheduled).await.unwrap();
-        execution.enqueue_process(session, offer, root, |_| Ok(())).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(8), async {
-            while execution.counts() != (0, 0) {
-                execution.pump(execution.local_admission().unwrap()).await.unwrap();
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        });
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !state.join("control.sock").exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
         .unwrap();
-        assert_eq!(result(scheduled).await["status"]["state"], "succeeded");
-        execution.shutdown().await.unwrap();
+        let local = async |request: Process| {
+            control::request(state, &control::Request::ProcessPilot { request })
+                .await
+                .unwrap()
+        };
+        assert!(
+            local(Process::Inspect {
+                profile_id: aid,
+                job_id: scheduled,
+                root: root.to_str().unwrap().into()
+            })
+            .await
+            .ok
+        );
+        let consent = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let status = local(Process::Status { profile_id: aid }).await.data.unwrap();
+                if let Some(consent) = status["consent"].as_object() {
+                    break consent.clone();
+                }
+                assert_ne!(status["state"], "rejected");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(consent["approval"]["body"]["job"], scheduled.to_string());
+        assert_eq!(result(scheduled).await["status"]["state"], "pending_approval");
+        assert!(
+            !control::request(state, &control::Request::Connect { profile_id: aid })
+                .await
+                .unwrap()
+                .ok
+        );
+        let consent_id = Uuid::parse_str(consent["id"].as_str().unwrap()).unwrap();
+        let approve = Process::Approve {
+            profile_id: aid,
+            consent_id,
+            digest: consent["approval"]["digest"].as_str().unwrap().into(),
+        };
+        assert!(
+            !local(Process::Approve {
+                profile_id: aid,
+                consent_id,
+                digest: "0".repeat(64)
+            })
+            .await
+            .ok
+        );
+        assert!(local(approve.clone()).await.ok);
+        assert!(!local(approve).await.ok);
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if result(scheduled).await["status"]["state"] == "succeeded" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(()).unwrap();
+        daemon.await.unwrap().unwrap();
     }
     let owner = LocalProcessOwner::new(Store::open(state).unwrap(), &binary).unwrap();
+    // Daemon inspection refreshed the credential, so the pre-daemon access is no longer current.
+    let config = owner.store().managed_config(aid).unwrap().unwrap();
+    let access_a = roxi_agent::connections::credentials::CredentialClient::new(&config.issuer_origin, (*tls_a).clone())
+        .unwrap()
+        .refresh_managed(owner.store(), aid)
+        .await
+        .unwrap();
     let connect = async || {
         Box::pin(ManagedProcessSession::connect(
             owner.store(),
             aid,
-            access_a,
+            &access_a,
             tls_a.clone(),
         ))
         .await

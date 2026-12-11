@@ -137,6 +137,16 @@ impl ReadSupervisor {
         Ok(())
     }
 
+    pub(crate) fn preview_process(
+        &self,
+        session: &ManagedProcessSession,
+        offer: &ManagedOffer,
+        root: &Path,
+    ) -> Result<Approval> {
+        let backend = self.processes.backend.clone().ok_or(Error::Isolation)?;
+        LocalProcessOwner::with_backend(self.store.clone(), backend).preview_managed(session, offer, root)
+    }
+
     pub fn enqueue_process(
         &mut self,
         session: ManagedProcessSession,

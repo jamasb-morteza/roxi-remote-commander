@@ -12,3 +12,5 @@ pub mod enrollment;
 pub mod read_pilot;
 
 pub mod mutation_pilot;
+
+pub mod process_pilot;

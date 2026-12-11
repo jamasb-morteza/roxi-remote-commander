@@ -33,6 +33,9 @@ pub enum Request {
     ReadPilot {
         request: super::read_pilot::Request,
     },
+    ProcessPilot {
+        request: super::process_pilot::Request,
+    },
     MutationPilot {
         request: super::mutation_pilot::Request,
     },

@@ -36,3 +36,18 @@ fn managed_process_cli_requires_interactive_approval_before_opening_store() {
     assert!(!state.exists());
     assert!(String::from_utf8_lossy(&result.stderr).contains("authentication rejected"));
 }
+
+#[test]
+fn process_pilot_approval_requires_interactive_terminal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let result = Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+        .arg("process-pilot-approve")
+        .arg(tmp.path())
+        .args([&id, &id])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("authentication rejected"));
+}

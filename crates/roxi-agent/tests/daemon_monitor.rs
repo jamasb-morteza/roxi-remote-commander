@@ -135,6 +135,15 @@ async fn local_control_denies_unpaired_connect_and_reports_status() {
     assert!(r.ok);
     assert_eq!(r.profiles.len(), 1);
     assert!(!r.profiles[0].enabled);
+    let r = control::request(
+        &root,
+        &Request::ProcessPilot {
+            request: roxi_agent::daemon::process_pilot::Request::Status { profile_id: p.id },
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!r.ok && r.data.is_none(), "normal daemon cannot expose process pilot");
     let r = control::request(&root, &Request::Connect { profile_id: p.id })
         .await
         .unwrap();
