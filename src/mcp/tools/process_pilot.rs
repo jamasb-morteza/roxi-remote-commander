@@ -83,7 +83,7 @@ pub(super) fn register_tools() {
                     Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes}).await
             }).await
         }));
-    ::mcp::register(::mcp::Tool::new("read_process_output", "Read a bounded UTF-8 page from your own durable fixed-process receipt. Pending jobs have no output; this is not live terminal access.")
+    ::mcp::register(::mcp::Tool::new("read_process_output", "Read a bounded UTF-8 page from your own observed process output or final receipt. Follow next_cursor on the same stream. A live or partial observed prefix does not prove process completion. No arbitrary terminal access.")
         .text("organization_id", "Organization UUID")
         .text("project_id", "Resolved project UUID")
         .text("job_id", "Process request UUID")

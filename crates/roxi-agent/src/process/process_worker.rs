@@ -68,6 +68,13 @@ impl ExecutableIdentity {
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+struct OutputChunk {
+    cursor: u32,
+    data: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Input {
     device: u64,
     inode: u64,
@@ -108,6 +115,18 @@ impl NativeProcessBackend {
         expected: &ExecutableIdentity,
         control: &ProcessControl,
         ready: impl FnOnce(&Evidence) -> Result<()>,
+    ) -> Result<Receipt> {
+        self.run_streaming(prepared, store, expected, control, ready, |_, _| Ok(()))
+    }
+
+    pub(crate) fn run_streaming(
+        &self,
+        prepared: PreparedProcess,
+        store: &Store,
+        expected: &ExecutableIdentity,
+        control: &ProcessControl,
+        ready: impl FnOnce(&Evidence) -> Result<()>,
+        mut observed: impl FnMut(u32, &str) -> Result<()>,
     ) -> Result<Receipt> {
         let (_, runtime, output) = prepared.request.parameters();
         if self.fenced.load(Ordering::Acquire) {
@@ -224,6 +243,18 @@ impl NativeProcessBackend {
                     Ok(())
                 }
             };
+            // The child sends only the bounded recipe's actual output. The
+            // parent validates every contiguous fragment before publishing it.
+            let expected_output = probe_receipt(output);
+            let mut cursor = 0usize;
+            for expected_chunk in expected_output.stdout.as_bytes().chunks(16) {
+                let chunk: OutputChunk = channel::read_frame(&mut socket, channel::REQUEST_MAX, check)?;
+                if chunk.cursor as usize != cursor || chunk.data.as_bytes() != expected_chunk {
+                    return Err(Error::Isolation);
+                }
+                observed(chunk.cursor, &chunk.data)?;
+                cursor += chunk.data.len();
+            }
             let receipt: Receipt = channel::read_frame(&mut socket, channel::RESPONSE_MAX, check)?;
             receipt.validate()?;
             if receipt != probe_receipt(output) {
@@ -368,11 +399,18 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
     if cwd.lease_identity()? != (input.device, input.inode) {
         return Err(Error::Isolation);
     }
-    channel::write_frame(
-        &mut socket,
-        &probe_receipt(input.output_limit_bytes),
-        channel::RESPONSE_MAX,
-    )?;
+    let receipt = probe_receipt(input.output_limit_bytes);
+    for (index, chunk) in receipt.stdout.as_bytes().chunks(16).enumerate() {
+        channel::write_frame(
+            &mut socket,
+            &OutputChunk {
+                cursor: (index * 16) as u32,
+                data: std::str::from_utf8(chunk).map_err(|_| Error::Invalid)?.into(),
+            },
+            channel::REQUEST_MAX,
+        )?;
+    }
+    channel::write_frame(&mut socket, &receipt, channel::RESPONSE_MAX)?;
     Ok(())
 }
 

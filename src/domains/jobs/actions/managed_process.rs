@@ -96,6 +96,27 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                 audit(tx,&id,"process_authorized").await?;
                 Ok(Outcome::Authorized)
             },
+            Command::Output{dispatch_id,cursor,data,..}=>{
+                let dispatch=dispatch_id.to_string();
+                offer.validate_output_chunk(cursor,&data)?;
+                local_mcp::verify_process_origin(&id).await?;
+                let prior=db::query!(tx,"SELECT process_observed_stdout FROM remote_job_intents
+                    WHERE id=CAST({id} AS uuid) AND state='claimed' AND process_managed
+                    AND process_authorized_at IS NOT NULL AND cancel_requested_at IS NULL
+                    AND dispatch_id=CAST({dispatch} AS uuid) AND managed_session_id=CAST({session} AS uuid)
+                    AND lease_expires_at>clock_timestamp()").scalar::<String>().await?.or_abort(409)?;
+                let start=cursor as usize;
+                let end=start+data.len();
+                if start<prior.len(){
+                    laravel::abort_unless(prior.get(start..end)==Some(data.as_str()),409)?;
+                    return Ok(Outcome::OutputAccepted{next_cursor:end as u32});
+                }
+                laravel::abort_unless(start==prior.len(),409)?;
+                let n=db::query!(tx,"UPDATE remote_job_intents SET process_observed_stdout=process_observed_stdout||{data}
+                    WHERE id=CAST({id} AS uuid) AND state='claimed' AND lease_expires_at>clock_timestamp()").update().await?;
+                laravel::abort_unless(n==1,409)?;
+                Ok(Outcome::OutputAccepted{next_cursor:end as u32})
+            },
             Command::CancelAck{dispatch_id,..}|Command::Unknown{dispatch_id,..}=>{
                 let state=if matches!(command,Command::CancelAck{..}){"cancelled"}else{"unknown"};
                 let dispatch=dispatch_id.to_string();

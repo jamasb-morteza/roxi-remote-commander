@@ -6,4 +6,4 @@ The tool requires a current `process.request` credential and existing job-owner,
 
 The real isolated OAuth/mTLS/native fixture reconstructs the fixed output from multiple pages and rejects an out-of-range cursor. The process MCP contract test covers discovery, no output before a receipt, actor/scope denial, grant downgrade, and generic-result bypass denial.
 
-Remaining ALPHA-04D: live incremental transport and reviewed lifecycle/interaction semantics. This checkpoint introduces no command input, host PID access, unrestricted terminal or production enablement.
+The subsequent live-output implementation and acceptance are documented in [alpha-04d1-live-process-output.md](alpha-04d1-live-process-output.md). Reviewed lifecycle/interaction semantics and general process support remain open. No arbitrary command input, host PID access, unrestricted terminal or production enablement.

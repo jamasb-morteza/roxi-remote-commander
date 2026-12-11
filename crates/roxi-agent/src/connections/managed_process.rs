@@ -37,6 +37,12 @@ enum Command<'a> {
         job_id: Uuid,
         dispatch_id: Uuid,
     },
+    Output {
+        job_id: Uuid,
+        dispatch_id: Uuid,
+        cursor: u32,
+        data: &'a str,
+    },
     Unknown {
         job_id: Uuid,
         dispatch_id: Uuid,
@@ -74,6 +80,7 @@ enum Outcome {
     Offer(Offer),
     Lease(Lease),
     Authorized,
+    OutputAccepted { next_cursor: u32 },
     Current,
     CancelRequested,
     Completion(Completion),
@@ -316,6 +323,31 @@ impl ManagedProcessSession {
             _ => Err(Error::Authentication),
         }
     }
+    pub async fn append_output(&mut self, job_id: Uuid, dispatch_id: Uuid, cursor: u32, data: &str) -> Result<()> {
+        if data.is_empty() || data.len() > 16 {
+            return Err(Error::Invalid);
+        }
+        let end = cursor.checked_add(data.len() as u32).ok_or(Error::Invalid)?;
+        match timeout(
+            std::time::Duration::from_secs(2),
+            self.request(Command::Output {
+                job_id,
+                dispatch_id,
+                cursor,
+                data,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(Outcome::OutputAccepted { next_cursor })) if next_cursor == end => Ok(()),
+            Ok(Err(e)) => Err(e),
+            _ => {
+                self.usable = false;
+                Err(Error::Transport)
+            }
+        }
+    }
+
     pub async fn unknown(&mut self, job_id: Uuid, dispatch_id: Uuid) -> Result<Completion> {
         match self.request(Command::Unknown { job_id, dispatch_id }).await? {
             Outcome::Completion(c) if c.state == "unknown" => Ok(c),

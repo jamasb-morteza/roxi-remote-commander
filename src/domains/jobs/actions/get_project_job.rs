@@ -10,6 +10,10 @@ pub struct Status {
     pub project_target: serde_json::Value,
     #[serde(skip)]
     receipt_json: Option<String>,
+    #[serde(skip)]
+    pub(super) observed_stdout: String,
+    #[serde(skip)]
+    pub(super) process_output_limit: i32,
 }
 #[derive(Clone, Copy)]
 enum ProcessFilter {
@@ -36,6 +40,8 @@ async fn load(
     let exclude_process = matches!(process, ProcessFilter::Exclude);
     db::query!("SELECT j.id::text AS id,CASE WHEN j.state='claimed' AND j.lease_expires_at<=clock_timestamp() THEN 'unknown' ELSE j.state END AS state,
         j.cancel_requested_at IS NOT NULL AS cancellation_requested,j.project_target,
+        CASE WHEN {process_only} THEN j.process_observed_stdout ELSE '' END AS observed_stdout,
+        CASE WHEN {process_only} AND j.operation->>'kind'='start_process' THEN CAST(j.operation->>'output_limit_bytes' AS integer) ELSE 0 END AS process_output_limit,
         CASE WHEN {include_receipt} AND j.state IN ('succeeded','failed') THEN j.receipt::text ELSE NULL END AS receipt_json
         FROM remote_job_intents j JOIN workspace_device_bindings b ON b.organization_id=j.organization_id AND b.project_id=j.project_id AND b.id=j.binding_id AND b.device_id=j.device_id
         JOIN workspace_grants g ON g.organization_id=b.organization_id AND g.project_id=b.project_id AND g.binding_id=b.id AND g.user_id={actor}

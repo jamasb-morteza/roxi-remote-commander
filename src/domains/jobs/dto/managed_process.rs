@@ -61,6 +61,20 @@ impl ProcessOffer {
             crypto::digest_hex(&self.requested_root)
         )
     }
+    /// The reviewed recipe emits ASCII only. Never accept user-supplied log text.
+    pub fn validate_output_chunk(&self, cursor: u32, data: &str) -> laravel::Result<()> {
+        let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
+            return Err(laravel::abort(422));
+        };
+        let expected = "workspace_probe_v1: ready\n";
+        let limit = (*output_limit_bytes as usize).min(expected.len());
+        let start = cursor as usize;
+        let end = start.checked_add(data.len()).ok_or_else(|| laravel::abort(422))?;
+        laravel::abort_unless(
+            !data.is_empty() && data.len() <= 16 && end <= limit && expected.get(start..end) == Some(data),
+            422,
+        )
+    }
     pub fn validate_receipt(&self, receipt: &ReadReceipt) -> laravel::Result<()> {
         receipt.validate()?;
         let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
@@ -110,6 +124,12 @@ pub enum Command {
         job_id: Uuid,
         dispatch_id: Uuid,
     },
+    Output {
+        job_id: Uuid,
+        dispatch_id: Uuid,
+        cursor: u32,
+        data: String,
+    },
     CancelAck {
         job_id: Uuid,
         dispatch_id: Uuid,
@@ -131,6 +151,7 @@ impl Command {
             | Self::Claim { job_id, .. }
             | Self::Check { job_id, .. }
             | Self::Authorize { job_id, .. }
+            | Self::Output { job_id, .. }
             | Self::CancelAck { job_id, .. }
             | Self::Unknown { job_id, .. }
             | Self::Complete { job_id, .. } => *job_id,
@@ -151,6 +172,7 @@ pub enum Outcome {
     Offer(ProcessOffer),
     Lease(Lease),
     Authorized,
+    OutputAccepted { next_cursor: u32 },
     Current,
     CancelRequested,
     Completion(Completion),

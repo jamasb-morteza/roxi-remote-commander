@@ -419,13 +419,65 @@ impl LocalProcessOwner {
             let _slot = slot;
             let mut attempted = false;
             let mut confirmed = false;
-            let outcome = backend.run(prepared, &store, &executable, &control, |_| {
-                attempted = true;
-                runtime.block_on(session.authorize(job.id, dispatch))?;
-                confirmed = true;
-                Ok(())
-            });
+            let mut session = Some(session);
+            let mut publisher = None;
+            // The fixed probe produces at most two frames. No network wait
+            // is allowed on the native output capture path.
+            let (send, mut receive) = tokio::sync::mpsc::channel::<(u32, String)>(2);
+            let outcome = backend.run_streaming(
+                prepared,
+                &store,
+                &executable,
+                &control,
+                |_| {
+                    attempted = true;
+                    runtime.block_on(session.as_mut().ok_or(Error::Conflict)?.authorize(job.id, dispatch))?;
+                    confirmed = true;
+                    let mut connected = session.take().ok_or(Error::Conflict)?;
+                    publisher = Some(runtime.spawn(async move {
+                        while let Some((cursor, data)) = receive.recv().await {
+                            if connected.append_output(job.id, dispatch, cursor, &data).await.is_err() {
+                                break;
+                            }
+                        }
+                        connected
+                    }));
+                    Ok(())
+                },
+                |cursor, data| {
+                    // If the connection was lost, capture still proceeds to a
+                    // verified terminal receipt. Never retry execution for output.
+                    let _ = send.try_send((cursor, data.to_owned()));
+                    Ok(())
+                },
+            );
+            drop(send);
             runtime.block_on(async {
+                // Capture and cleanup are complete. Persist the verified
+                // result before joining a potentially stalled publisher.
+                let saved = if confirmed {
+                    match &outcome {
+                        Ok(receipt) => journal.complete(job, receipt).await,
+                        Err(_) => journal.mark_unknown(job).await,
+                    }
+                } else {
+                    Ok(())
+                };
+                let mut session = match publisher {
+                    Some(task) => match task.await {
+                        Ok(s) => s,
+                        Err(_) => {
+                            journal.mark_unknown(job).await?;
+                            return Err(Error::ProcessOutcomeUnknown);
+                        }
+                    },
+                    None => session.ok_or(Error::Conflict)?,
+                };
+                if saved.is_err() {
+                    let _ = journal.mark_unknown(job).await;
+                    let _ = session.unknown(job.id, dispatch).await;
+                    return Err(Error::ProcessOutcomeUnknown);
+                }
                 let mut receipt = match outcome {
                     Ok(r) => r,
                     Err(_) => {
@@ -446,7 +498,7 @@ impl LocalProcessOwner {
                         }
                     }
                 }
-                if journal.complete(job, &receipt).await.is_err() {
+                if !confirmed && journal.complete(job, &receipt).await.is_err() {
                     let _ = journal.mark_unknown(job).await;
                     let _ = session.unknown(job.id, dispatch).await;
                     return Err(Error::ProcessOutcomeUnknown);

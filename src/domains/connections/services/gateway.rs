@@ -53,6 +53,8 @@ pub enum MutationFault {
     PauseFailedCompletion(Arc<MutationGate>),
     LoseAuthorizeReply,
     LoseCompletionReply,
+    PauseOutput(Arc<MutationGate>),
+    LoseOutputReply,
     StallCheck,
 }
 #[derive(Default)]
@@ -88,6 +90,10 @@ impl MutationFaults {
                 Command::Authorize { .. }
             ) | (MutationFault::LoseCompletionReply, Command::Complete { .. })
                 | (MutationFault::StallCheck, Command::Check { .. })
+                | (
+                    MutationFault::PauseOutput(_) | MutationFault::LoseOutputReply,
+                    Command::Output { .. }
+                )
         );
         if matched { jobs.remove(&job) } else { None }
     }
@@ -493,8 +499,14 @@ async fn run_session(
                         Err(_)=>return "transport_error",
                     };
                     #[cfg(feature="qa-mutation-faults")]
+                    if let (Some(MutationFault::PauseOutput(gate)),Outcome::OutputAccepted{..})=(&fault,&result){
+                        gate.entered.notify_one();
+                        if timeout(Duration::from_secs(4),gate.release.notified()).await.is_err(){return "transport_error";}
+                    }
+                    #[cfg(feature="qa-mutation-faults")]
                     if matches!((&fault,&result),
                         (Some(MutationFault::LoseAuthorizeReply),Outcome::Authorized)
+                        |(Some(MutationFault::LoseOutputReply),Outcome::OutputAccepted{..})
                         |(Some(MutationFault::LoseCompletionReply),Outcome::Completion(_))){
                         return "transport_error";
                     }

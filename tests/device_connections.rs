@@ -5088,6 +5088,8 @@ async fn process_recovery_fixture(
     let fault = match mode.as_str() {
         "crash" | "cancel" => gateway::MutationFault::PauseAuthorize(crash_gate.clone()),
         "completion" => gateway::MutationFault::LoseCompletionReply,
+        "output" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
+        "output_loss" | "output_policy" => gateway::MutationFault::LoseOutputReply,
         "authorize" => gateway::MutationFault::LoseAuthorizeReply,
         "stall" => gateway::MutationFault::StallCheck,
         _ => panic!("unsupported recovery fixture"),
@@ -5107,6 +5109,90 @@ async fn process_recovery_fixture(
         "{result}"
     );
     let id = Uuid::parse_str(result["result"]["structuredContent"]["intent"]["id"].as_str().unwrap()).unwrap();
+    let page = async |cursor: u32, stream: &str| {
+        let response=qa_http(app.post("/api/mcp/projects").header("authorization",format!("Bearer {token}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_process_output","arguments":{
+                "organization_id":org,"project_id":project,"job_id":id.to_string(),"stream":stream,"cursor":cursor,"max_bytes":4096
+            }}}))).await;
+        response.assert_ok();
+        let body = response.json();
+        assert_ne!(body["result"]["isError"], true, "{body}");
+        body["result"]["structuredContent"].clone()
+    };
+    if mode == "output_policy" {
+        use roxi_agent::connections::managed_process::ManagedProcessSession;
+        pilot.shutdown().await.unwrap();
+        drop(pilot);
+        let store = Store::open(state).unwrap();
+        let mut session = ManagedProcessSession::open_local(&store, profile).await.unwrap();
+        let offer = session.offer(id).await.unwrap();
+        let (lease, _) = session.claim(&store, &offer).await.unwrap();
+        let dispatch = lease.dispatch_id;
+        assert!(
+            session
+                .append_output(id, dispatch, 0, "workspace_probe_")
+                .await
+                .is_err()
+        );
+        session.authorize(id, dispatch).await.unwrap();
+        assert!(
+            session
+                .append_output(id, Uuid::new_v4(), 0, "workspace_probe_")
+                .await
+                .is_err()
+        );
+        assert!(session.append_output(id, dispatch, 16, "v1: ready\n").await.is_err());
+        assert!(session.append_output(id, dispatch, 0, "unexpected").await.is_err());
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        session
+            .append_output(id, dispatch, 0, "workspace_probe_")
+            .await
+            .unwrap();
+        session
+            .append_output(id, dispatch, 0, "workspace_probe_")
+            .await
+            .unwrap();
+        assert!(session.append_output(id, dispatch, 15, "_v1").await.is_err());
+        let first = page(0, "stdout").await;
+        assert_eq!(first["data"], "workspace_probe_");
+        assert_eq!(first["next_cursor"], 16);
+        manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "read").await?;
+        assert!(
+            app::domains::jobs::actions::read_process_output::execute(
+                actor.id,
+                org,
+                project,
+                &id.to_string(),
+                app::domains::jobs::actions::read_process_output::Stream::Stdout,
+                0,
+                4096
+            )
+            .await
+            .is_err()
+        );
+        assert!(session.append_output(id, dispatch, 16, "v1: ready\n").await.is_err());
+        manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "execute").await?;
+        let mut fresh = ManagedProcessSession::open_local(&store, profile).await.unwrap();
+        assert!(fresh.append_output(id, dispatch, 16, "v1: ready\n").await.is_err());
+        fresh.unknown(id, dispatch).await.unwrap();
+        assert!(fresh.append_output(id, dispatch, 16, "v1: ready\n").await.is_err());
+        let final_page = page(0, "stdout").await;
+        assert_eq!(final_page["state"], "unknown");
+        assert_eq!(final_page["source"], "observed");
+        assert_eq!(final_page["data"], "workspace_probe_");
+        assert_eq!(final_page["eof"], true);
+        assert!(
+            get_project_job::result(actor.id, org, project, &id.to_string())
+                .await?
+                .receipt
+                .is_none()
+        );
+        assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+        println!(
+            "Process output policy: no pre-GO, gap, wrong dispatch, forged text, partial replay, revoked grant, stale generation or post-terminal append; unknown prefix preserved"
+        );
+        return Ok(());
+    }
     faults.arm(id, fault);
     pilot.shutdown().await.unwrap();
     drop(pilot);
@@ -5234,6 +5320,25 @@ async fn process_recovery_fixture(
             app::domains::jobs::actions::cancel_intent::execute(actor.id, org, project, &id.to_string()).await?;
             crash_gate.release();
         }
+        if mode == "output" {
+            tokio::time::timeout(Duration::from_secs(8), crash_gate.entered())
+                .await
+                .unwrap();
+            let first = page(0, "stdout").await;
+            assert_eq!(first["state"], "claimed");
+            assert_eq!(first["source"], "observed");
+            assert_eq!(first["data"], "workspace_probe_");
+            assert_eq!(first["next_cursor"], 16);
+            assert_eq!(first["eof"], false);
+            let tail = page(16, "stdout").await;
+            assert_eq!(tail["data"], "");
+            assert_eq!(tail["next_cursor"], 16);
+            assert_eq!(tail["eof"], false);
+            let stderr = page(0, "stderr").await;
+            assert_eq!(stderr["available"], false);
+            assert_eq!(stderr["eof"], false);
+            crash_gate.release();
+        }
         until("idle").await;
         let (stop, daemon) = normal.unwrap();
         stop.send(()).unwrap();
@@ -5251,7 +5356,13 @@ async fn process_recovery_fixture(
         let journal = Journal::open_process(&store.profile_dir(profile), profile)
             .await
             .unwrap();
-        if mode == "completion" {
+        if mode == "output" {
+            assert_eq!(
+                journal.receipt(identity).await.unwrap().unwrap().state,
+                TerminalState::Succeeded
+            );
+            assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
+        } else if matches!(mode.as_str(), "completion" | "output_loss") {
             let receipts = journal.unreconciled_receipts().await.unwrap();
             assert_eq!(receipts.len(), 1);
             assert_eq!(receipts[0].identity, identity);
@@ -5260,8 +5371,15 @@ async fn process_recovery_fixture(
                 get_project_job::status(actor.id, org, project, &id.to_string())
                     .await?
                     .state,
-                "succeeded"
+                if mode == "output_loss" { "claimed" } else { "succeeded" }
             );
+            if mode == "output_loss" {
+                let first = page(0, "stdout").await;
+                assert_eq!(first["source"], "observed");
+                assert_eq!(first["data"], "workspace_probe_");
+                assert_eq!(first["next_cursor"], 16);
+                assert_eq!(first["eof"], false);
+            }
         } else if mode == "cancel" {
             assert_eq!(
                 journal.receipt(identity).await.unwrap().unwrap().state,
@@ -5322,7 +5440,7 @@ async fn process_recovery_fixture(
     stop.send(()).unwrap();
     daemon.await.unwrap().unwrap();
     let expected = match mode.as_str() {
-        "completion" => "succeeded",
+        "completion" | "output" | "output_loss" => "succeeded",
         "cancel" => "cancelled",
         _ => "unknown",
     };
@@ -5351,11 +5469,30 @@ async fn process_recovery_fixture(
         assert_eq!(
             events,
             match mode.as_str() {
-                "completion" => "created,claimed,process_authorized,succeeded",
+                "completion" | "output" | "output_loss" => "created,claimed,process_authorized,succeeded",
                 "authorize" => "created,claimed,process_authorized,unknown",
                 "cancel" => "created,claimed,cancel_requested,cancelled",
                 _ => "created,claimed,unknown",
             }
+        );
+    }
+    if matches!(mode.as_str(), "output" | "output_loss") {
+        let final_page = page(16, "stdout").await;
+        assert_eq!(final_page["state"], "succeeded");
+        assert_eq!(final_page["source"], "receipt");
+        assert_eq!(final_page["data"], "v1: ready\n");
+        assert_eq!(final_page["eof"], true);
+        assert!(final_page["next_cursor"].is_null());
+        let id_str = id.to_string();
+        assert!(
+            db::transaction(async |tx| db::query!(
+                tx,
+                "UPDATE remote_job_intents SET process_observed_stdout='' WHERE id=CAST({id_str} AS uuid)"
+            )
+            .update()
+            .await)
+            .await
+            .is_err()
         );
     }
     assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
