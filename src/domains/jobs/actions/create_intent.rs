@@ -7,7 +7,7 @@ use crate::domains::{
 use laravel::{db, prelude::*};
 /// Durable intent only. Pending bindings cannot be dispatched. No command execution.
 pub async fn execute(actor: u64, org: &str, project: &str, input: CreateIntent) -> laravel::Result<Intent> {
-    execute_with_target(actor, org, project, input, None).await
+    execute_with_target(actor, org, project, input, None, None).await
 }
 pub(crate) async fn execute_with_target(
     actor: u64,
@@ -15,6 +15,7 @@ pub(crate) async fn execute_with_target(
     project: &str,
     input: CreateIntent,
     target: Option<&ResolvedTarget>,
+    origin: Option<&crate::domains::jobs::dto::process::OAuthOrigin>,
 ) -> laravel::Result<Intent> {
     let project_target = target
         .map(serde_json::to_string)
@@ -27,6 +28,9 @@ pub(crate) async fn execute_with_target(
     input.operation.validate()?;
     let mutation = input.operation.is_mutation();
     let process = input.operation.is_process();
+    laravel::abort_unless(origin.is_none() || process, 422)?;
+    let oauth_binding = origin.map(|o| o.binding_id.as_str());
+    let oauth_grant = origin.map(|o| o.grant_id);
     if process {
         laravel::abort_unless(
             laravel::config().app.env.as_str() == "testing"
@@ -75,7 +79,15 @@ pub(crate) async fn execute_with_target(
   }
   request_quota::lock(tx,org,actor).await?;
   let prior:Option<Intent>=db::query!(tx,"SELECT id::text AS id,state,binding_id::text AS binding_id,request_id::text AS request_id,operation_digest,project_target FROM remote_job_intents WHERE organization_id=CAST({org} AS uuid) AND project_id=CAST({project} AS uuid) AND actor_id={actor} AND request_id=CAST({request} AS uuid)").select_one_as().await?;
-  if let Some(prior)=prior{laravel::abort_unless(prior.binding_id==*binding && prior.operation_digest==digest,409)?;return Ok(prior)}
+  if let Some(prior)=prior{
+    laravel::abort_unless(prior.binding_id==*binding && prior.operation_digest==digest,409)?;
+    if process {
+        let id=&prior.id;
+        let same=db::query!(tx,"SELECT process_oauth_binding_id IS NOT DISTINCT FROM CAST({oauth_binding} AS uuid) AND process_oauth_grant_id IS NOT DISTINCT FROM CAST({oauth_grant} AS bigint) FROM remote_job_intents WHERE id=CAST({id} AS uuid)").scalar::<bool>().await?.unwrap_or(false);
+        laravel::abort_unless(same,409)?;
+    }
+    return Ok(prior)
+  }
   let count=db::query!(tx,"SELECT count(*) FROM remote_job_intents WHERE binding_id=CAST({binding} AS uuid) AND state='pending_approval'").scalar::<i64>().await?.unwrap_or(0);
   if count>=100 {return Err(laravel::abort_with(429,"pending_request_capacity_exceeded"));}
   let total=db::query!(tx,"SELECT count(*) FROM remote_job_intents WHERE binding_id=CAST({binding} AS uuid)").scalar::<i64>().await?.unwrap_or(0);
@@ -83,7 +95,7 @@ pub(crate) async fn execute_with_target(
   let usage=request_quota::snapshot(tx,org,actor).await?;
   if usage.exhausted(){return Err(laravel::abort_with(429,"request_quota_exhausted"));}
   let accepted_at=&usage.accepted_at;
-  let intent:Intent=db::query!(tx,"INSERT INTO remote_job_intents(organization_id,project_id,binding_id,device_id,actor_id,request_id,operation_digest,operation,created_at,project_target) VALUES(CAST({org} AS uuid),CAST({project} AS uuid),CAST({binding} AS uuid),CAST({device} AS uuid),{actor},CAST({request} AS uuid),{digest},CAST({operation} AS jsonb),CAST({accepted_at} AS timestamptz),CAST({project_target} AS jsonb)) ON CONFLICT(organization_id,project_id,actor_id,request_id) DO NOTHING RETURNING id::text AS id,state,binding_id::text AS binding_id,request_id::text AS request_id,operation_digest,project_target").select_one_as().await?.or_abort(409)?;
+  let intent:Intent=db::query!(tx,"INSERT INTO remote_job_intents(organization_id,project_id,binding_id,device_id,actor_id,request_id,operation_digest,operation,created_at,project_target,process_oauth_binding_id,process_oauth_grant_id) VALUES(CAST({org} AS uuid),CAST({project} AS uuid),CAST({binding} AS uuid),CAST({device} AS uuid),{actor},CAST({request} AS uuid),{digest},CAST({operation} AS jsonb),CAST({accepted_at} AS timestamptz),CAST({project_target} AS jsonb),CAST({oauth_binding} AS uuid),{oauth_grant}) ON CONFLICT(organization_id,project_id,actor_id,request_id) DO NOTHING RETURNING id::text AS id,state,binding_id::text AS binding_id,request_id::text AS request_id,operation_digest,project_target").select_one_as().await?.or_abort(409)?;
   let id=&intent.id;
   db::query!(tx,"INSERT INTO remote_job_intent_events(intent_id,event) VALUES(CAST({id} AS uuid),'created')").insert().await?;
   Ok(intent)

@@ -25,3 +25,11 @@ pub fn validate_request(cwd: &str, runtime_ms: u32, output_limit_bytes: u32) -> 
         422,
     )
 }
+
+// Non-secret admission provenance. Not a bearer token or a local execution
+// grant. Only the trusted first-party OAuth path may construct this value.
+#[derive(Clone, Debug, PartialEq, Eq, laravel::db::FromRow)]
+pub(crate) struct OAuthOrigin {
+    pub binding_id: String,
+    pub grant_id: i64,
+}

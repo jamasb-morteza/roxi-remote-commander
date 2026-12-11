@@ -27,6 +27,18 @@ pub async fn execute(
     request_id: String,
     operation: Operation,
 ) -> laravel::Result<RoutedIntent> {
+    execute_with_origin(actor, org, project, target, request_id, operation, None).await
+}
+
+pub(crate) async fn execute_with_origin(
+    actor: u64,
+    org: &str,
+    project: &str,
+    target: TargetSelector,
+    request_id: String,
+    operation: Operation,
+    origin: Option<&crate::domains::jobs::dto::process::OAuthOrigin>,
+) -> laravel::Result<RoutedIntent> {
     db::transaction(async |_tx| {
         let resolved = project_context::resolve(actor, org, project, &target).await?;
         let intent = create_intent::execute_with_target(
@@ -39,6 +51,7 @@ pub async fn execute(
                 operation,
             },
             Some(&resolved),
+            origin,
         )
         .await?;
         // Exact retries return the original snapshot; never rewrite history.

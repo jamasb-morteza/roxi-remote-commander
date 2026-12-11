@@ -42,9 +42,8 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
 
 async fn principal(ability: &str) -> laravel::Result<Principal> {
     if super::oauth::selected() {
-        // Terminal admission is not part of existing OAuth grants.
-        laravel::abort_unless(ability != "process.request", 403)?;
-        if ability == "files.write" {
+        // Privileged pilot scopes are available only to first-party OAuth.
+        if matches!(ability, "files.write" | "process.request") {
             #[cfg(feature = "local-mcp-oauth")]
             if crate::mcp::local_oauth::enabled() {
                 return super::oauth::principal(ability).await;
@@ -197,6 +196,7 @@ pub fn register_oauth() {
     register_tools(mutation);
     if mutation {
         super::mutation_pilot::register_tools();
+        super::process_pilot::register_tools();
     }
 }
 fn register_tools(mutation: bool) {
@@ -344,11 +344,18 @@ fn register_tools(mutation: bool) {
         "cancel_job",
     ];
     if mutation {
-        tools.extend(["write_file", "edit_file", "create_directory", "move"]);
+        tools.extend([
+            "write_file",
+            "edit_file",
+            "create_directory",
+            "move",
+            "start_process",
+            "list_processes",
+        ]);
     }
     ::mcp::endpoint(::mcp::Endpoint::new("projects")
         .only(tools)
         .requires("projects.read")
-        .instructions(if mutation{"Isolated project pilot; explicit write scope and local consent required. No production execution or terminal."}
+        .instructions(if mutation{"Isolated project pilot; explicit write/process scopes and local consent required. Process requests are pending-only. No production execution or arbitrary terminal."}
             else{"Isolated project read/search pilot. Local consent is mandatory. No filesystem mutation or terminal."}));
 }

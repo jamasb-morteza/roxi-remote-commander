@@ -616,3 +616,308 @@ async fn local_oauth_mutation_requires_explicit_account_scope_and_workspace_gran
         .assert_status(401);
     Ok(())
 }
+
+#[laravel::test(app=pilot)]
+async fn process_oauth_scope_is_explicit_and_pending_only(app: Application) -> laravel::Result<()> {
+    use app::domains::{projects::actions::manage_grant, quota::actions::request_quota};
+    let origin = laravel::config().app.url.clone();
+    let resource = format!("{origin}/api/mcp/projects");
+    let user = User::factory().create().await?;
+    let normal = User::factory().create().await?;
+    let org = create_organization::execute(
+        user.id,
+        CreateOrganization {
+            name: "OAuth process QA".into(),
+        },
+    )
+    .await?;
+    let normal_org = create_organization::execute(
+        normal.id,
+        CreateOrganization {
+            name: "Ordinary OAuth QA".into(),
+        },
+    )
+    .await?;
+    let project = create_project::execute(user.id, &org, "Process source").await?;
+    let workspace = fixture_project::workspace(&user, &org, &project).await?;
+    let binding = laravel::db::query!(
+        "SELECT id::text FROM workspace_device_bindings WHERE workspace_id=CAST({workspace} AS uuid)"
+    )
+    .scalar::<String>()
+    .await?
+    .unwrap();
+    local_mcp::admit_process(user.id, &org).await?;
+    local_mcp::admit(normal.id, &normal_org, true).await?;
+    assert!(local_mcp::admit_process(normal.id, &normal_org).await.is_err());
+    let client = local_mcp::register_public_client("Process consent fixture", &[REDIRECT.into()]).await?;
+    app::mcp::tools::read_pilot::register_oauth();
+    let metadata = app.get("/.well-known/oauth-protected-resource/api/mcp/projects").await;
+    metadata.assert_ok();
+    assert!(
+        metadata.json()["scopes_supported"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "process.request")
+    );
+    let verifier = "w".repeat(64);
+    let url =
+        authorize_url(&origin, &resource, &client, &verifier).replace("jobs.cancel", "jobs.cancel+process.request");
+    let issue = async |actor: &User, scopes: &[&str]| -> serde_json::Value {
+        let consent = app
+            .get(&url)
+            .acting_as(actor)
+            .header("accept", "application/json")
+            .await;
+        consent.assert_ok();
+        let page = consent.json();
+        let approval = app
+            .post("/oauth/authorize")
+            .acting_as(actor)
+            .with_cookies_from(&consent)
+            .json(json!({"authorization":page["authorization"],"scopes":scopes}))
+            .await;
+        approval.assert_ok();
+        let callback = reqwest::Url::parse(approval.json()["redirect_to"].as_str().unwrap()).unwrap();
+        let code = callback
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .unwrap()
+            .1
+            .into_owned();
+        let token = app
+            .post("/oauth/token")
+            .form([
+                ("client_id", client.as_str()),
+                ("grant_type", "authorization_code"),
+                ("redirect_uri", REDIRECT),
+                ("resource", resource.as_str()),
+                ("code", code.as_str()),
+                ("code_verifier", verifier.as_str()),
+            ])
+            .await;
+        token.assert_ok();
+        token.json()
+    };
+
+    let ordinary = issue(
+        &normal,
+        &[
+            "projects.read",
+            "jobs.read",
+            "jobs.submit",
+            "jobs.cancel",
+            "process.request",
+        ],
+    )
+    .await;
+    let without_scope = issue(&user, &["projects.read", "jobs.read", "jobs.submit", "jobs.cancel"]).await;
+    let with_scope = issue(
+        &user,
+        &[
+            "projects.read",
+            "jobs.read",
+            "jobs.submit",
+            "jobs.cancel",
+            "process.request",
+        ],
+    )
+    .await;
+    let ordinary = ordinary["access_token"].as_str().unwrap().to_owned();
+    let without_scope = without_scope["access_token"].as_str().unwrap().to_owned();
+    let refresh = with_scope["refresh_token"].as_str().unwrap().to_owned();
+    let with_scope = with_scope["access_token"].as_str().unwrap().to_owned();
+    let tools = async |token: &str| {
+        let r = app
+            .post("/api/mcp/projects")
+            .header("authorization", format!("Bearer {token}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+            .await;
+        r.assert_ok();
+        r.json()["result"]["tools"].clone()
+    };
+    for token in [&ordinary, &without_scope] {
+        assert!(
+            !tools(token)
+                .await
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| matches!(t["name"].as_str(), Some("start_process" | "list_processes")))
+        );
+    }
+    let names = tools(&with_scope).await;
+    assert_eq!(names.as_array().unwrap().len(), 11);
+    assert!(names.as_array().unwrap().iter().any(|t| t["name"] == "start_process"
+        && t["securitySchemes"][0]["scopes"] == json!(["projects.read", "process.request"])));
+    assert!(!names.as_array().unwrap().iter().any(|t| t["name"] == "write_file"));
+    let args = json!({"organization_id":org,"project":project,"machine":"dev","workspace":workspace,"request_id":uuid::Uuid::new_v4().to_string(),"recipe":"workspace_probe_v1","cwd":".","runtime_ms":1000,"output_limit_bytes":4096});
+    let call = async |token: &str, name: &str, args: serde_json::Value| {
+        let r = app
+            .post("/api/mcp/projects")
+            .header("authorization", format!("Bearer {token}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))
+            .await;
+        r.assert_ok();
+        r.json()
+    };
+    let denied = |body: serde_json::Value| {
+        assert!(
+            body.get("error").is_some() || body["result"]["isError"] == true,
+            "{body}"
+        )
+    };
+    let before = request_quota::own_usage(user.id, &org).await?.used;
+    denied(call(&with_scope, "start_process", args.clone()).await);
+    manage_grant::set(user.id, &org, &project, &binding, &user.id.to_string(), "write").await?;
+    denied(call(&with_scope, "start_process", args.clone()).await);
+    manage_grant::set(user.id, &org, &project, &binding, &user.id.to_string(), "execute").await?;
+    denied(call(&ordinary, "start_process", args.clone()).await);
+    denied(call(&without_scope, "start_process", args.clone()).await);
+    assert_eq!(request_quota::own_usage(user.id, &org).await?.used, before);
+    let response = call(&with_scope, "start_process", args.clone()).await;
+    let job = &response["result"]["structuredContent"]["intent"];
+    assert_eq!(job["state"], "pending_approval", "{response}");
+    let id = job["id"].as_str().unwrap();
+    assert_eq!(
+        call(&with_scope, "start_process", args.clone()).await["result"]["structuredContent"]["intent"]["id"],
+        id
+    );
+    local_mcp::verify_process_origin(id).await?;
+    let rotated = app
+        .post("/oauth/token")
+        .form([
+            ("client_id", client.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("resource", resource.as_str()),
+        ])
+        .await;
+    rotated.assert_ok();
+    let rotated = rotated.json();
+    let new_access = rotated["access_token"].as_str().unwrap().to_owned();
+    let refresh = rotated["refresh_token"].as_str().unwrap().to_owned();
+    app.post("/api/mcp/projects")
+        .header("authorization", format!("Bearer {with_scope}"))
+        .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .await
+        .assert_status(401);
+    local_mcp::verify_process_origin(id).await?;
+    assert_eq!(
+        call(&new_access, "start_process", args.clone()).await["result"]["structuredContent"]["intent"]["id"],
+        id
+    );
+    let with_scope = new_access;
+
+    let another = issue(
+        &user,
+        &[
+            "projects.read",
+            "jobs.read",
+            "jobs.submit",
+            "jobs.cancel",
+            "process.request",
+        ],
+    )
+    .await;
+    let another = another["access_token"].as_str().unwrap().to_owned();
+    denied(call(&another, "start_process", args.clone()).await);
+    // An already admitted legacy request may not acquire an OAuth origin
+    // by retrying under a new consent grant.
+    let mut legacy = args.clone();
+    legacy["request_id"] = json!(uuid::Uuid::new_v4().to_string());
+    let legacy_intent=app::domains::jobs::actions::create_project_intent::execute(user.id,&org,&project,
+        app::domains::projects::dto::context::TargetSelector{machine:"dev".into(),workspace:Some(workspace.clone())},
+        legacy["request_id"].as_str().unwrap().into(),serde_json::from_value(json!({"kind":"start_process","recipe":"workspace_probe_v1","cwd":".","runtime_ms":1000,"output_limit_bytes":4096})).unwrap()).await?;
+    assert!(
+        local_mcp::verify_process_origin(&legacy_intent.intent.id)
+            .await
+            .is_err()
+    );
+    denied(call(&with_scope, "start_process", legacy).await);
+    assert!(laravel::db::transaction(async |tx|{
+        laravel::db::query!(tx,"UPDATE remote_job_intents SET process_oauth_grant_id=process_oauth_grant_id+1 WHERE id=CAST({id} AS uuid)").update().await
+    }).await.is_err());
+    let list = call(
+        &with_scope,
+        "list_processes",
+        json!({"organization_id":org,"project_id":project}),
+    )
+    .await;
+    assert_eq!(list["result"]["structuredContent"]["execution_enabled"], false);
+    assert_eq!(
+        list["result"]["structuredContent"]["requests"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(request_quota::own_usage(user.id, &org).await?.used, before + 2);
+    let binding_id = local_mcp::binding(normal.id).await?.unwrap().id;
+    assert!(
+        laravel::db::transaction(async |tx| {
+            laravel::db::query!(
+                tx,
+                "UPDATE mcp_local_account_bindings SET can_request_process=true WHERE id=CAST({binding_id} AS uuid)"
+            )
+            .update()
+            .await
+        })
+        .await
+        .is_err()
+    );
+    let cancelled = call(
+        &with_scope,
+        "cancel_job",
+        json!({"organization_id":org,"project_id":project,"job_id":id}),
+    )
+    .await;
+    assert_eq!(cancelled["result"]["structuredContent"]["state"], "cancelled");
+    let narrowed = app
+        .post("/oauth/token")
+        .form([
+            ("client_id", client.as_str()),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("resource", resource.as_str()),
+            ("scope", "projects.read jobs.read"),
+        ])
+        .await;
+    narrowed.assert_ok();
+    let narrowed = narrowed.json();
+    let narrowed_access = narrowed["access_token"].as_str().unwrap();
+    assert!(local_mcp::verify_process_origin(id).await.is_err());
+    assert!(
+        !tools(narrowed_access)
+            .await
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "start_process")
+    );
+    app.post("/oauth/revoke")
+        .form([("client_id", client.as_str()), ("token", narrowed_access)])
+        .await
+        .assert_ok();
+    assert!(local_mcp::verify_process_origin(id).await.is_err());
+    // Another still-active grant does not revive the original.
+    assert!(
+        local_mcp::current(
+            laravel_rust_api_tokens::ApiToken::find_token(&another)
+                .await?
+                .unwrap()
+                .id,
+            "process.request",
+            &resource
+        )
+        .await
+        .is_ok()
+    );
+    local_mcp::revoke_binding(user.id, &org).await?;
+    app.post("/api/mcp/projects")
+        .header("authorization", format!("Bearer {another}"))
+        .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+        .await
+        .assert_status(401);
+    Ok(())
+}
