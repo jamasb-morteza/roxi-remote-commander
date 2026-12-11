@@ -10,12 +10,18 @@ pub struct Scope {
     pub project: Uuid,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Lane {
+    Read,
+    Mutation,
+    Process,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Request {
     pub id: Uuid,
     pub scope: Scope,
     pub actor: Uuid,
     pub workspace: Uuid,
-    pub write_heavy: bool,
+    pub lane: Lane,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
@@ -131,6 +137,9 @@ impl Scheduler {
         {
             return Err(Error::Invalid);
         }
+        if req.lane == Lane::Process && self.workspaces.is_none() {
+            return Err(Error::Isolation);
+        }
         if self.known.contains(&req.id) {
             return Err(Error::Conflict);
         }
@@ -207,7 +216,7 @@ impl Scheduler {
                 }
                 let q = self.queues.get(&scope)?;
                 if let Some(index) = q.iter().position(|req| {
-                    (!req.write_heavy || admission.disk_free.is_some_and(|d| d >= self.limits.min_disk_free))
+                    (req.lane == Lane::Read || admission.disk_free.is_some_and(|d| d >= self.limits.min_disk_free))
                         && self
                             .running
                             .values()

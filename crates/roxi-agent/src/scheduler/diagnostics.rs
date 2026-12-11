@@ -21,7 +21,11 @@ pub struct ProbeReceipt {
 /// Diagnostic fixture only. No shell, filesystem mutations, commands or external scripts.
 /// All input is trusted local test metadata; do not expose this entrypoint through MCP.
 pub async fn run(limits: Limits, probes: Vec<Probe>) -> Result<Vec<ProbeReceipt>> {
-    if probes.len() > 128 || probes.iter().any(|p| p.delay_ms > 250 || p.request.write_heavy) {
+    if probes.len() > 128
+        || probes
+            .iter()
+            .any(|p| p.delay_ms > 250 || p.request.lane != super::Lane::Read)
+    {
         return Err(Error::Invalid);
     }
     let mut scheduler = Scheduler::new(limits)?;

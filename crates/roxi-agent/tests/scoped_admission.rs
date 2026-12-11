@@ -1,6 +1,6 @@
 use roxi_agent::{
     Error,
-    scheduler::{Admission, Limits, QueueLimits, Request, Scheduler, Scope},
+    scheduler::{Admission, Lane, Limits, QueueLimits, Request, Scheduler, Scope},
 };
 use std::{fs, os::unix::fs::symlink, path::Path};
 use uuid::Uuid;
@@ -43,7 +43,7 @@ fn req(scope: Scope, workspace: Uuid, actor: Uuid) -> Request {
         scope,
         workspace,
         actor,
-        write_heavy: false,
+        lane: Lane::Read,
     }
 }
 fn root(s: &mut Scheduler, scope: Scope, path: &Path) -> Uuid {
@@ -229,4 +229,64 @@ fn project_queue_limit_is_not_multiplied_by_multiple_profiles() {
     assert!(matches!(s.enqueue(req(b, rb, Uuid::new_v4())), Err(Error::Capacity)));
     s.enqueue(req(c, rc, Uuid::new_v4())).unwrap();
     assert_eq!(s.queued(), 9);
+}
+
+#[test]
+fn process_lane_shares_exclusive_workspace_leases_with_read_and_mutation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = dir(tmp.path(), "parent");
+    let child = dir(&parent, "child");
+    let sibling = dir(tmp.path(), "sibling");
+    let mut s = scheduler(2, 8, 4);
+    let p = scope(Uuid::new_v4());
+    let a = scope(Uuid::new_v4());
+    let b = scope(Uuid::new_v4());
+    let process = Request {
+        lane: Lane::Process,
+        ..req(p, root(&mut s, p, &parent), Uuid::new_v4())
+    };
+    let mutation = Request {
+        lane: Lane::Mutation,
+        ..req(a, root(&mut s, a, &child), Uuid::new_v4())
+    };
+    let read = req(b, root(&mut s, b, &sibling), Uuid::new_v4());
+    for r in [process, mutation, read] {
+        s.enqueue(r).unwrap();
+    }
+    let low_disk = Admission {
+        disk_free: None,
+        ..admission()
+    };
+    assert_eq!(s.take(low_disk), Some(read));
+    assert_eq!(s.take(low_disk), None);
+    assert_eq!(s.take(admission()), Some(process));
+    s.finish(read.scope, read.id).unwrap();
+    assert_eq!(s.take(admission()), None);
+    assert!(s.unregister_workspace(process.scope, process.workspace).is_err());
+    s.finish(process.scope, process.id).unwrap();
+    assert_eq!(s.take(admission()), Some(mutation));
+}
+
+#[test]
+fn process_lane_requires_a_locally_registered_workspace() {
+    let a = scope(Uuid::new_v4());
+    let process = Request {
+        lane: Lane::Process,
+        ..req(a, Uuid::new_v4(), Uuid::new_v4())
+    };
+    assert!(matches!(
+        scheduler(1, 4, 2).enqueue(process),
+        Err(Error::Authentication)
+    ));
+    let mut unscoped = Scheduler::new(Limits {
+        host: 1,
+        per_profile: 1,
+        per_project: 1,
+        per_actor: 1,
+        queue_per_project: 1,
+        queue_total: 1,
+        min_disk_free: 100,
+    })
+    .unwrap();
+    assert!(matches!(unscoped.enqueue(process), Err(Error::Isolation)));
 }

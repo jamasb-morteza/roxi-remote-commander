@@ -349,7 +349,7 @@ impl ReadSupervisor {
             workspace: offer.workspace_id,
             // Actor quota is profile-local. Numeric IDs map injectively into UUID space.
             actor: Uuid::from_u128(u128::from(offer.actor_id)),
-            write_heavy: false,
+            lane: crate::scheduler::Lane::Read,
         };
         let journal = self.recover_profile(profile).await?;
         // Never reuse an accepted ID even if the exact signed lease is replayed.
@@ -529,9 +529,16 @@ impl ReadSupervisor {
             self.revoked_workspaces.remove(&(scope, workspace));
         }
         while let Some(req) = self.scheduler.take(admission) {
-            if req.write_heavy {
-                self.mutations.start(req, &self.scheduler, self.store.clone())?;
-                continue;
+            match req.lane {
+                crate::scheduler::Lane::Read => {}
+                crate::scheduler::Lane::Mutation => {
+                    self.mutations.start(req, &self.scheduler, self.store.clone())?;
+                    continue;
+                }
+                crate::scheduler::Lane::Process => {
+                    self.scheduler.finish(req.scope, req.id)?;
+                    return Err(Error::Isolation);
+                }
             }
             let q = self.queued.remove(&req.id).ok_or(Error::Conflict)?;
             let identity = q.offer.identity();

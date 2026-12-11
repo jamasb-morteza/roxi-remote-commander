@@ -34,7 +34,7 @@ async fn shared_host_scheduler_isolates_failures_and_runs_projects_concurrently(
                     scope: Scope { profile, project },
                     actor: Uuid::new_v4(),
                     workspace: Uuid::new_v4(),
-                    write_heavy: false,
+                    lane: roxi_agent::scheduler::Lane::Read,
                 })
                 .unwrap();
         }

@@ -145,7 +145,11 @@ fn request(scope: Scope, actor: Uuid, workspace: Uuid, write_heavy: bool) -> Req
         scope,
         actor,
         workspace,
-        write_heavy,
+        lane: if write_heavy {
+            roxi_agent::scheduler::Lane::Mutation
+        } else {
+            roxi_agent::scheduler::Lane::Read
+        },
     }
 }
 #[test]

@@ -264,7 +264,7 @@ impl ReadSupervisor {
             },
             workspace: offer.workspace_id,
             actor: Uuid::from_u128(u128::from(offer.actor_id)),
-            write_heavy: true,
+            lane: crate::scheduler::Lane::Mutation,
         };
         self.scheduler.enqueue(req)?;
         self.mutations.results.remove(&profile);
