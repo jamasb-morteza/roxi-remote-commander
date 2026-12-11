@@ -61,6 +61,15 @@ impl ProcessOffer {
             crypto::digest_hex(&self.requested_root)
         )
     }
+    pub fn executable(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::StartProcess {
+                recipe: super::process::ProcessRecipe::WorkspaceExecutableV1,
+                ..
+            }
+        )
+    }
     pub fn expected_streams(&self) -> laravel::Result<(&'static str, &'static str, bool)> {
         let Operation::StartProcess {
             recipe,
@@ -73,6 +82,20 @@ impl ProcessOffer {
         Ok(super::process::expected_streams(*recipe, *output_limit_bytes as usize))
     }
     pub fn validate_output_chunk(&self, stderr: bool, cursor: u32, data: &str) -> laravel::Result<()> {
+        if self.executable() {
+            let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
+                return Err(laravel::abort(422));
+            };
+            return laravel::abort_unless(
+                !data.is_empty()
+                    && !data.contains('\0')
+                    && data.len() <= super::process::EXECUTABLE_CHUNK_BYTES
+                    && (cursor as usize)
+                        .checked_add(data.len())
+                        .is_some_and(|end| end <= *output_limit_bytes as usize),
+                422,
+            );
+        }
         if matches!(
             self.operation,
             Operation::StartProcess {
@@ -96,6 +119,12 @@ impl ProcessOffer {
         )
     }
     pub fn validate_receipt(&self, receipt: &ReadReceipt) -> laravel::Result<()> {
+        if self.executable() {
+            let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
+                return Err(laravel::abort(422));
+            };
+            return super::process::validate_executable_receipt(receipt, *output_limit_bytes as usize);
+        }
         if matches!(
             self.operation,
             Operation::StartProcess {

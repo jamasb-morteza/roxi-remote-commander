@@ -54,4 +54,17 @@ C
 git -C "$qa/workspace" init -q
 git -C "$qa/workspace" add Makefile source.txt program.c
 git -C "$qa/workspace" -c user.name=Roxi -c user.email=qa@invalid commit -qm 'real developer fixture'
+if [[ "${1:-}" == "--managed" ]]; then
+    repo=$(cd "$here/../../../../.." && pwd)
+    cargo build --manifest-path "$here/../../../Cargo.toml" --locked -j 2 --bin roxi-agent
+    install -m 700 "$repo/crates/roxi-agent/target/debug/roxi-agent" "$qa/roxi-agent"
+    export ROXI_NATIVE_QA_BINARY="$qa/roxi-agent" ROXI_QA_PROCESS_ONLY=1 ROXI_QA_DEVELOPER_IMAGE="$id" ROXI_QA_DEVELOPER_ROOT="$qa/workspace"
+    shift
+    cd "$repo"
+    for mode in "${@:-executable_live}"; do
+        export ROXI_QA_PROCESS_RECOVERY="$mode"
+        bash scripts/test.sh --features local-mcp-oauth,qa-mutation-faults --test device_connections managed_issuer_real_https_auto_renewal_and_bound_credentials -- --nocapture
+    done
+    exit
+fi
 ROXI_QA_DEVELOPER_IMAGE="$id" ROXI_QA_DEVELOPER_ROOT="$qa/workspace" cargo test --manifest-path "$here/../../../Cargo.toml" --locked --test developer_sandbox -j 2 -- --ignored --nocapture

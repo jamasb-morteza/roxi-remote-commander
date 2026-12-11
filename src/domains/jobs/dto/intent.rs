@@ -15,6 +15,8 @@ pub enum Operation {
         cwd: String,
         runtime_ms: u32,
         output_limit_bytes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executable: Option<super::process::ExecutableSpec>,
     },
     ListDirectory {
         path: String,
@@ -77,7 +79,19 @@ impl Operation {
                 cwd,
                 runtime_ms,
                 output_limit_bytes,
+                executable,
             } => {
+                if *recipe == super::process::ProcessRecipe::WorkspaceExecutableV1 {
+                    return laravel::abort_unless(
+                        cwd == "."
+                            && (1000..=30000).contains(runtime_ms)
+                            && runtime_ms % 1000 == 0
+                            && (1..=super::process::EXECUTABLE_OUTPUT_BYTES).contains(output_limit_bytes)
+                            && executable.as_ref().is_some_and(super::process::ExecutableSpec::valid),
+                        422,
+                    );
+                }
+                laravel::abort_unless(executable.is_none(), 422)?;
                 super::process::validate_request(cwd, *runtime_ms, *output_limit_bytes)?;
                 laravel::abort_unless(
                     *recipe != super::process::ProcessRecipe::WorkspaceManifestCheckV1

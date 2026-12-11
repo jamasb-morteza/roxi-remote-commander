@@ -15,6 +15,12 @@ use crate::domains::{
 };
 use laravel::{db, prelude::*};
 
+#[derive(db::FromRow)]
+struct ExecutableObserved {
+    stdout: String,
+    stderr: String,
+    authorized: bool,
+}
 async fn load(
     tx: &mut db::AnyTransaction<'_>,
     p: &DevicePrincipal,
@@ -102,7 +108,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                 local_mcp::verify_process_origin(&id).await?;
                 let action=db::query!(tx,"SELECT COALESCE(process_control_request,'current') FROM remote_job_intents
                     WHERE id=CAST({id} AS uuid) AND state='claimed' AND process_managed
-                    AND operation->>'recipe' IN ('workspace_probe_hold_v1','workspace_manifest_check_v1') AND process_authorized_at IS NOT NULL
+                    AND operation->>'recipe' IN ('workspace_probe_hold_v1','workspace_manifest_check_v1','workspace_executable_v1') AND process_authorized_at IS NOT NULL
                     AND dispatch_id=CAST({dispatch} AS uuid) AND managed_session_id=CAST({session} AS uuid)
                     AND lease_expires_at>clock_timestamp()").scalar::<String>().await?.or_abort(409)?;
                 Ok(match action.as_str(){"continue"=>Outcome::ContinueRequested,"stop"=>Outcome::StopRequested,"current"=>Outcome::Current,_=>return Err(laravel::abort(409))})
@@ -117,15 +123,20 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     AND process_authorized_at IS NOT NULL AND cancel_requested_at IS NULL
                     AND dispatch_id=CAST({dispatch} AS uuid) AND (
                        (NOT {recovery} AND managed_session_id=CAST({session} AS uuid))
-                       OR ({recovery} AND managed_session_id<>CAST({session} AS uuid) AND operation->>'recipe' IN ('workspace_probe_dual_v1','workspace_manifest_check_v1')))
+                       OR ({recovery} AND managed_session_id<>CAST({session} AS uuid) AND operation->>'recipe' IN ('workspace_probe_dual_v1','workspace_manifest_check_v1','workspace_executable_v1')))
                     AND lease_expires_at>clock_timestamp()").scalar::<String>().await?.or_abort(409)?;
                 let start=cursor as usize;
                 let end=start+data.len();
+                let mut data=data;
                 if start<prior.len(){
-                    laravel::abort_unless(prior.get(start..end)==Some(data.as_str()),409)?;
-                    return Ok(Outcome::OutputAccepted{next_cursor:end as u32});
+                    let common=end.min(prior.len());
+                    laravel::abort_unless(prior.get(start..common).is_some_and(|prefix| Some(prefix)==data.get(..common-start)),409)?;
+                    if end<=prior.len(){return Ok(Outcome::OutputAccepted{next_cursor:end as u32});}
+                    laravel::abort_unless(recovery && offer.executable(),409)?;
+                    data=data.get(common-start..).ok_or_else(||laravel::abort(409))?.to_owned();
+                } else {
+                    laravel::abort_unless(start==prior.len(),409)?;
                 }
-                laravel::abort_unless(start==prior.len(),409)?;
                 let n=db::query!(tx,"UPDATE remote_job_intents SET process_observed_stdout=process_observed_stdout||CASE WHEN {stderr} THEN '' ELSE {data} END,process_observed_stderr=process_observed_stderr||CASE WHEN {stderr} THEN {data} ELSE '' END
                     WHERE id=CAST({id} AS uuid) AND state='claimed' AND lease_expires_at>clock_timestamp()").update().await?;
                 laravel::abort_unless(n==1,409)?;
@@ -170,6 +181,10 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     }
                 }
                 let success=state=="succeeded";
+                if offer.executable() {
+                    let observed:ExecutableObserved=db::query!(tx,"SELECT process_observed_stdout AS stdout,process_observed_stderr AS stderr,process_authorized_at IS NOT NULL AS authorized FROM remote_job_intents WHERE id=CAST({id} AS uuid)").select_one_as().await?.or_abort(409)?;
+                    laravel::abort_unless(observed.authorized && receipt.stdout==observed.stdout && receipt.stderr==observed.stderr,409)?;
+                }
                 let n=db::query!(tx,"UPDATE remote_job_intents SET state={state},receipt=CAST({body} AS jsonb),
                     receipt_digest={digest},finished_at=clock_timestamp()
                     WHERE id=CAST({id} AS uuid) AND state='claimed' AND process_managed AND dispatch_id=CAST({dispatch} AS uuid)

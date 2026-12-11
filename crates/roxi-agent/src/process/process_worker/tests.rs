@@ -24,6 +24,7 @@ fn request(runtime_ms: u32, output_limit_bytes: u32) -> ProcessRequest {
         cwd: "src".into(),
         runtime_ms,
         output_limit_bytes,
+        executable: None,
     }
 }
 fn identity() -> JobIdentity {
@@ -113,6 +114,7 @@ fn local_owner_consent_pinned_cwd_bounded_receipt_and_replay() {
             cwd: "link".into(),
             runtime_ms: 1000,
             output_limit_bytes: 100,
+            executable: None,
         };
         assert!(
             owner
@@ -221,6 +223,7 @@ fn process_crash_helper() {
             cwd: "src".into(),
             runtime_ms: 3000,
             output_limit_bytes: 100,
+            executable: None,
         };
         let _ = backend.run_streaming(
             PreparedProcess::new(&base.join("workspace"), request).unwrap(),
@@ -467,5 +470,47 @@ fn process_spool_v0_upgrade_preserves_existing_rows_and_expands_bound() {
         let journal=Journal::open_process(&dir,profile).await.unwrap();
         assert_eq!(journal.process_spool(job,&proof).await.unwrap(),Some(("workspace_probe_".into(),String::new())));
         assert_eq!(journal.process_spool(manifest,&proof).await.unwrap().unwrap().0.len(),128);
+    });
+}
+
+#[test]
+fn executable_spool_v2_upgrade_preserves_utf8_and_enforces_combined_budget() {
+    let (_tmp, store, _root, profile) = setup();
+    let legacy = identity();
+    let job = identity();
+    let proof = "bc".repeat(32);
+    runtime().block_on(async {
+        let dir = store.profile_dir(profile);
+        let journal = Journal::open_process(&dir, profile).await.unwrap();
+        journal.accept_new(legacy, &proof).await.unwrap();
+        journal.mark_running(legacy).await.unwrap();
+        journal.append_process_output(legacy, &proof, false, 0, "legacy", 128).await.unwrap();
+        journal.close().await;
+        let pool=sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("process-journal.sqlite"))).await.unwrap();
+        let mut tx=pool.begin().await.unwrap();
+        sqlx::query("CREATE TABLE old_spool(job_id TEXT PRIMARY KEY REFERENCES jobs(id),stdout TEXT NOT NULL DEFAULT '',stderr TEXT NOT NULL DEFAULT '',CHECK(length(CAST(stdout AS BLOB))+length(CAST(stderr AS BLOB))<=128))").execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO old_spool SELECT job_id,stdout,stderr FROM process_output_spool").execute(&mut *tx).await.unwrap();
+        sqlx::query("DROP TABLE process_output_spool").execute(&mut *tx).await.unwrap();
+        sqlx::query("ALTER TABLE old_spool RENAME TO process_output_spool").execute(&mut *tx).await.unwrap();
+        sqlx::query("PRAGMA user_version=1").execute(&mut *tx).await.unwrap();
+        tx.commit().await.unwrap(); pool.close().await;
+        let journal = Journal::open_process(&dir, profile).await.unwrap();
+        assert_eq!(journal.process_spool(legacy, &proof).await.unwrap().unwrap().0,"legacy");
+        journal.accept_new(job, &proof).await.unwrap();
+        journal.mark_running(job).await.unwrap();
+        let chunk = "é".repeat(2048);
+        for i in 0..7 {
+            journal.append_executable_output(job, &proof, false, i*4096, &chunk, 32768).await.unwrap();
+        }
+        journal.append_executable_output(job,&proof,true,0,&chunk,32768).await.unwrap();
+        assert!(journal.append_executable_output(job,&proof,true,4096,"x",32768).await.is_err());
+        assert!(journal.append_executable_output(job,&"de".repeat(32),true,4096,"x",32768).await.is_err());
+        journal.close().await;
+        let journal = Journal::open_process(&dir, profile).await.unwrap();
+        assert_eq!(journal.recover_after_process_restart().await.unwrap(),2);
+        let (out,err)=journal.process_spool(job,&proof).await.unwrap().unwrap();
+        assert_eq!(out.len()+err.len(),32768);
+        assert_eq!(out,chunk.repeat(7)); assert_eq!(err,chunk);
+        assert!(journal.append_executable_output(job,&proof,true,4096,"x",32768).await.is_err());
     });
 }

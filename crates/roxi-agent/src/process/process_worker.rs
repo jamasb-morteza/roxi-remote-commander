@@ -145,6 +145,9 @@ impl NativeProcessBackend {
         ready: impl FnOnce(&Evidence) -> Result<()>,
         mut observed: impl FnMut(bool, u32, &str) -> Result<()>,
     ) -> Result<Receipt> {
+        if prepared.request.executable().is_some() {
+            return Err(Error::Invalid);
+        }
         let (_, runtime, output) = prepared.request.parameters();
         if self.fenced.load(Ordering::Acquire) {
             return Err(Error::Isolation);

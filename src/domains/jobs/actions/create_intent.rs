@@ -26,6 +26,18 @@ pub(crate) async fn execute_with_target(
         validate_id(id)?;
     }
     input.operation.validate()?;
+    if matches!(
+        &input.operation,
+        crate::domains::jobs::dto::intent::Operation::StartProcess {
+            recipe: crate::domains::jobs::dto::process::ProcessRecipe::WorkspaceExecutableV1,
+            ..
+        }
+    ) {
+        #[cfg(feature = "local-mcp-oauth")]
+        laravel::abort_unless(origin.is_some() && crate::mcp::local_oauth::enabled(), 404)?;
+        #[cfg(not(feature = "local-mcp-oauth"))]
+        return Err(laravel::abort(404));
+    }
     let mutation = input.operation.is_mutation();
     let process = input.operation.is_process();
     laravel::abort_unless(origin.is_none() || process, 422)?;

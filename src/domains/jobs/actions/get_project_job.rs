@@ -20,6 +20,8 @@ pub struct Status {
     #[serde(skip)]
     pub(super) manifest_check: bool,
     #[serde(skip)]
+    pub(super) executable: bool,
+    #[serde(skip)]
     pub(super) process_output_limit: i32,
 }
 #[derive(Clone, Copy)]
@@ -51,6 +53,7 @@ async fn load(
         CASE WHEN {process_only} THEN j.process_observed_stderr ELSE '' END AS observed_stderr,
         COALESCE(j.operation->>'kind'='start_process' AND j.operation->>'recipe'='workspace_probe_dual_v1',false) AS dual_stream,
         COALESCE(j.operation->>'kind'='start_process' AND j.operation->>'recipe'='workspace_manifest_check_v1',false) AS manifest_check,
+        COALESCE(j.operation->>'kind'='start_process' AND j.operation->>'recipe'='workspace_executable_v1',false) AS executable,
         CASE WHEN j.operation->>'kind'='start_process' THEN CAST(j.operation->>'output_limit_bytes' AS integer) ELSE 0 END AS process_output_limit,
         CASE WHEN {include_receipt} AND j.state IN ('succeeded','failed') THEN j.receipt::text ELSE NULL END AS receipt_json
         FROM remote_job_intents j JOIN workspace_device_bindings b ON b.organization_id=j.organization_id AND b.project_id=j.project_id AND b.id=j.binding_id AND b.device_id=j.device_id
@@ -100,7 +103,13 @@ fn decode_result(mut status: Status) -> laravel::Result<ResultPage> {
     let receipt = if matches!(status.state.as_str(), "succeeded" | "failed") {
         let body = status.receipt_json.take().or_abort(500)?;
         let receipt: ReadReceipt = serde_json::from_str(&body).map_err(|_| laravel::abort(500))?;
-        if status.manifest_check && receipt.state == "succeeded" {
+        if status.executable {
+            crate::domains::jobs::dto::process::validate_executable_receipt(
+                &receipt,
+                status.process_output_limit as usize,
+            )
+            .map_err(|_| laravel::abort(500))?;
+        } else if status.manifest_check && receipt.state == "succeeded" {
             laravel::abort_unless(
                 receipt.exit_code == 0
                     && receipt.stderr.is_empty()

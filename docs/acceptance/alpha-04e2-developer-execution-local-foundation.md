@@ -1,6 +1,6 @@
 # ALPHA-04E.2 — Real executable/argv: local foundation (partial)
 
-The milestone remains open. This checkpoint introduces an actual, explicitly approved local developer workload through the existing rootless Podman backend. It is not a new managed MCP admission path.
+Historical checkpoint: managed completion is recorded in [ALPHA-04E.2 managed executable acceptance](alpha-04e2-managed-executable-execution.md). This checkpoint introduces an actual, explicitly approved local developer workload through the existing rootless Podman backend. It is not a new managed MCP admission path.
 
 ## Contract and isolation
 

@@ -13,6 +13,7 @@ use std::{
     sync::Arc,
 };
 use uuid::Uuid;
+mod executable;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -21,7 +22,38 @@ pub enum ProcessRecipe {
     WorkspaceProbeHoldV1,
     WorkspaceProbeDualV1,
     WorkspaceManifestCheckV1,
+    WorkspaceExecutableV1,
 }
+
+/// Exact local image and executable contract; no shell expansion or host env.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutableSpec {
+    pub image: String,
+    pub entry: String,
+    pub argv: Vec<String>,
+}
+impl ExecutableSpec {
+    pub fn valid(&self) -> bool {
+        self.image
+            .strip_prefix("sha256:")
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+            && self.entry.starts_with('/')
+            && self.entry.len() <= 1024
+            && !self.entry.chars().any(char::is_control)
+            && self.entry[1..]
+                .split('/')
+                .all(|c| !c.is_empty() && c != "." && c != "..")
+            && self.argv.len() <= 64
+            && self
+                .argv
+                .iter()
+                .all(|a| a.len() <= 4096 && !a.chars().any(char::is_control))
+            && self.argv.iter().map(|a| a.len()).sum::<usize>() <= 8192
+    }
+}
+pub const EXECUTABLE_CHUNK_BYTES: usize = 4096;
+pub const EXECUTABLE_OUTPUT_BYTES: u32 = 32768;
 
 pub const MANIFEST_FILES: [&str; 4] = ["composer.json", "composer.lock", "package.json", "package-lock.json"];
 pub const MANIFEST_RECORD_BYTES: usize = 32;
@@ -55,6 +87,8 @@ pub enum ProcessRequest {
         cwd: String,
         runtime_ms: u32,
         output_limit_bytes: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executable: Option<ExecutableSpec>,
     },
 }
 impl ProcessRequest {
@@ -85,8 +119,18 @@ impl ProcessRequest {
             }
         )
     }
+    pub(crate) fn executable(&self) -> Option<&ExecutableSpec> {
+        match self {
+            Self::StartProcess {
+                recipe: ProcessRecipe::WorkspaceExecutableV1,
+                executable,
+                ..
+            } => executable.as_ref(),
+            _ => None,
+        }
+    }
     pub(crate) fn durable_output(&self) -> bool {
-        self.dual_stream() || self.manifest_check()
+        self.dual_stream() || self.manifest_check() || self.executable().is_some()
     }
     pub(crate) fn parameters(&self) -> (&str, u32, u32) {
         match self {
@@ -100,7 +144,20 @@ impl ProcessRequest {
     }
     pub fn validate(&self) -> Result<()> {
         let (cwd, runtime, output) = self.parameters();
-        if (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
+        let Self::StartProcess { recipe, executable, .. } = self;
+        if *recipe == ProcessRecipe::WorkspaceExecutableV1 {
+            if cwd != "."
+                || !(1000..=30000).contains(&runtime)
+                || runtime % 1000 != 0
+                || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
+                || !executable.as_ref().is_some_and(ExecutableSpec::valid)
+            {
+                return Err(Error::Invalid);
+            }
+            return Ok(());
+        }
+        if executable.is_some()
+            || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
             || !(100..=8000).contains(&runtime)
             || !(1..=32768).contains(&output)
             || (self.manifest_check() && output < MANIFEST_REPORT_BYTES as u32)
@@ -414,6 +471,12 @@ impl LocalProcessOwner {
         }
         let job = offer.identity();
         let prepared = PreparedProcess::new(root, offer.operation.clone())?;
+        if prepared.request.executable().is_some() {
+            let private = self.store.root().canonicalize()?;
+            if private.starts_with(root) || root.starts_with(&private) {
+                return Err(Error::Authentication);
+            }
+        }
         let executable = self.backend.identity()?;
         let mut approval = prepared.approval(profile, job, &executable)?;
         approval.body["contract"] = "roxi-managed-process-v1".into();
@@ -446,8 +509,19 @@ impl LocalProcessOwner {
         if self.backend.identity()? != executable {
             return Err(Error::Isolation);
         }
+        let sandbox = if let Some(spec) = prepared.request.executable() {
+            Some(crate::process::ManagedSandbox::prepare(
+                &prepared.root_path,
+                &prepared.root,
+                spec,
+                (prepared.request.parameters().1 / 1000) as u64,
+            )?)
+        } else {
+            None
+        };
         let journal = Arc::new(Journal::open_process(&self.store.profile_dir(profile), profile).await?);
         journal.recover_after_process_restart().await?;
+        crate::process::recover_managed_sandboxes(&journal).await?;
         if !journal.audit(job).await?.is_empty() {
             return Err(Error::Conflict);
         }
@@ -469,6 +543,14 @@ impl LocalProcessOwner {
             }
         }
         let output = offer.operation.parameters().2;
+        if let Some(sandbox) = sandbox {
+            return tokio::spawn(async move {
+                let _slot = slot;
+                executable::execute(sandbox, session, journal, job, dispatch, proof, output, control).await
+            })
+            .await
+            .map_err(|_| Error::ProcessOutcomeUnknown)?;
+        }
         let interactive = offer.operation.holds_for_interaction();
         let dual = offer.operation.durable_output();
         let manifest = offer.operation.manifest_check();
@@ -647,7 +729,7 @@ impl LocalProcessOwner {
                     let _ = session.unknown(job.id, dispatch).await;
                     return Err(Error::ProcessOutcomeUnknown);
                 }
-                let state = deliver_process(&mut session, job.id, dispatch, &receipt)
+                let state = deliver_process(&mut session, job.id, dispatch, &receipt, false)
                     .await
                     .map_err(|_| Error::ProcessOutcomeUnknown)?;
                 journal.mark_reconciled(job.id).await?;
@@ -676,6 +758,7 @@ impl LocalProcessOwner {
         let profile = session.profile();
         let journal = Journal::open_process(&self.store.profile_dir(profile), profile).await?;
         journal.recover_after_process_restart().await?;
+        crate::process::recover_managed_sandboxes(&journal).await?;
         let offer = session.offer(job).await?;
         let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
         let identity = offer.identity();
@@ -690,6 +773,21 @@ impl LocalProcessOwner {
                     16
                 };
                 'replay: for (err, data) in [(false, stdout), (true, stderr)] {
+                    if offer.operation.executable().is_some() {
+                        let mut cursor = 0;
+                        while cursor < data.len() {
+                            let end = data.floor_char_boundary((cursor + EXECUTABLE_CHUNK_BYTES).min(data.len()));
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            if !session
+                                .recover_stream(job, dispatch, err, cursor as u32, &data[cursor..end])
+                                .await?
+                            {
+                                break 'replay;
+                            }
+                            cursor = end;
+                        }
+                        continue;
+                    }
                     for (i, chunk) in data.as_bytes().chunks(chunk_size).enumerate() {
                         if !session
                             .recover_stream(
@@ -711,7 +809,14 @@ impl LocalProcessOwner {
             }
         }
         if let Some(receipt) = receipt {
-            deliver_process(&mut session, job, dispatch, &receipt).await?;
+            deliver_process(
+                &mut session,
+                job,
+                dispatch,
+                &receipt,
+                offer.operation.executable().is_some(),
+            )
+            .await?;
             journal.mark_reconciled(job).await?;
         } else if unknown && matches!(offer.state.as_str(), "claimed" | "unknown") {
             session.unknown(job, dispatch).await?;
@@ -727,6 +832,7 @@ async fn deliver_process(
     job: Uuid,
     dispatch: Uuid,
     receipt: &Receipt,
+    real_exit: bool,
 ) -> Result<crate::journal::TerminalState> {
     use crate::journal::TerminalState;
     if receipt.state == TerminalState::Cancelled {
@@ -743,7 +849,9 @@ async fn deliver_process(
             "failed"
         }
         .into(),
-        exit_code: if receipt.state == TerminalState::Succeeded {
+        exit_code: if real_exit {
+            receipt.exit_code.unwrap_or(-1)
+        } else if receipt.state == TerminalState::Succeeded {
             0
         } else {
             1

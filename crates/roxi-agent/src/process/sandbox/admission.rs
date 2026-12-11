@@ -134,6 +134,18 @@ pub(super) fn work_dir(run: Uuid) -> Result<PathBuf> {
     private_dir(&dir)?;
     Ok(dir)
 }
+pub(super) fn clean_work_dir(run: Uuid) -> Result<()> {
+    let dir = slot_dir()?.join(format!("run-{run}"));
+    match fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => {
+            private_dir(&dir)?;
+            fs::remove_dir_all(&dir)?;
+            Ok(())
+        }
+    }
+}
 pub(super) struct Slot {
     file: File,
 }
@@ -173,6 +185,38 @@ impl Slot {
             return Ok(Self { file });
         }
         Err(Error::Capacity)
+    }
+    /// Only reacquire the exact durable run marker. Never clear a sibling
+    /// slot or a slot that still has a live owner.
+    pub(super) fn recover(run: Uuid) -> Result<Option<Self>> {
+        let dir = slot_dir()?;
+        for i in 0..SLOTS {
+            let mut file = match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(dir.join(format!("slot-{i}")))
+            {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let m = file.metadata()?;
+            if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 || m.nlink() != 1 {
+                return Err(Error::Isolation);
+            }
+            let lock = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            let mut marker = String::new();
+            (&mut file).take(37).read_to_string(&mut marker)?;
+            if Uuid::parse_str(&marker).ok() != Some(run) {
+                continue;
+            }
+            if lock != 0 {
+                return Err(Error::Conflict);
+            }
+            return Ok(Some(Self { file }));
+        }
+        Ok(None)
     }
     pub(super) fn release(self) -> Result<()> {
         self.file.set_len(0)?;

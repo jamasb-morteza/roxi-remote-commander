@@ -17,8 +17,10 @@ use tokio::{
 };
 use uuid::Uuid;
 mod admission;
+mod managed_output;
 mod snapshot;
 pub use admission::{SandboxCapabilities, SlotStatus, capabilities as sandbox_capabilities, slots as sandbox_slots};
+pub(crate) use managed_output::DeveloperOutput;
 const CAP: usize = 32768;
 const OUTPUT_BUDGET: usize = 1024 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(8);
@@ -176,7 +178,7 @@ impl Plan {
         self.snapshot = Some(crate::filesystem::Workspace::open(&self.root)?);
         Ok(self)
     }
-    fn create(&self, name: &str, mount: &Path) -> Command {
+    fn create(&self, name: &str, mount: &Path, output: Option<&DeveloperOutput>) -> Command {
         let mut cmd = podman();
         cmd.args([
             "create",
@@ -223,6 +225,10 @@ impl Plan {
                 "PATH=/usr/bin:/bin",
             ]);
         }
+        if let Some(output) = output {
+            cmd.arg("--label")
+                .arg(format!("io.roxi.managed-proof={}", output.proof));
+        }
         cmd.arg("--entrypoint")
             .arg(&self.entry)
             .arg(&self.image)
@@ -237,6 +243,9 @@ pub struct SandboxJob {
     task: Option<JoinHandle<Result<SandboxReceipt>>>,
 }
 impl SandboxJob {
+    pub(crate) fn cancellation(&self) -> watch::Sender<bool> {
+        self.cancel.clone()
+    }
     pub fn cancel(&self) {
         self.cancel.send_replace(true);
     }
@@ -314,9 +323,33 @@ pub fn start_developer_local(
     approve(&DeveloperApproval { body, digest })?;
     spawn_plan(plan)
 }
+/// Only created from the already pinned and locally approved managed root.
+pub(crate) struct ManagedSandbox(Plan);
+impl ManagedSandbox {
+    pub(crate) fn prepare(
+        root: &Path,
+        pinned: &crate::filesystem::Workspace,
+        spec: &crate::jobs::process::ExecutableSpec,
+        seconds: u64,
+    ) -> Result<Self> {
+        if !spec.valid() || root.canonicalize()? != root {
+            return Err(Error::Invalid);
+        }
+        let mut plan = Plan::new(root, &spec.image, &spec.entry, &spec.argv, seconds)?;
+        plan.snapshot = Some(pinned.clone_pinned()?);
+        Ok(Self(plan))
+    }
+    pub(crate) fn start(self, output: DeveloperOutput) -> SandboxJob {
+        let (cancel, rx) = watch::channel(false);
+        SandboxJob {
+            cancel,
+            task: Some(tokio::spawn(run(self.0, rx, Some(output)))),
+        }
+    }
+}
 fn spawn_plan(plan: Plan) -> Result<SandboxJob> {
     let (cancel, rx) = watch::channel(false);
-    let task = tokio::spawn(run(plan, rx));
+    let task = tokio::spawn(run(plan, rx, None));
     Ok(SandboxJob {
         cancel,
         task: Some(task),
@@ -325,19 +358,126 @@ fn spawn_plan(plan: Plan) -> Result<SandboxJob> {
 pub async fn run_local(root: &Path, image: &str, entry: &str, args: &[String], seconds: u64) -> Result<SandboxReceipt> {
     start_local(root, image, entry, args, seconds)?.wait().await
 }
-async fn run(plan: Plan, mut cancel: watch::Receiver<bool>) -> Result<SandboxReceipt> {
+async fn container_exists(id: &str) -> Result<bool> {
+    let status = timeout(
+        COMMAND_TIMEOUT,
+        podman()
+            .args(["container", "exists", id])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status(),
+    )
+    .await
+    .map_err(|_| Error::Transport)??;
+    match status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(Error::Isolation),
+    }
+}
+async fn verify_container(id: &str, name: &str, proof: Option<&str>) -> Result<()> {
+    let format = if proof.is_some() {
+        r#"{{.Name}}|{{index .Config.Labels "io.roxi.managed-proof"}}"#
+    } else {
+        "{{.Name}}"
+    };
+    let identity = bounded_command(podman().args(["container", "inspect", "--format", format, id]), 4096).await?;
+    let expected = match proof {
+        Some(proof) => format!("{name}|{proof}"),
+        None => name.to_owned(),
+    };
+    if std::str::from_utf8(&identity).map_err(|_| Error::Isolation)?.trim() != expected {
+        return Err(Error::Isolation);
+    }
+    Ok(())
+}
+/// The exclusive journal is held by the restarted owner. A known immutable
+/// container ID can be removed; ambiguous create is deliberately fenced.
+pub(crate) async fn recover_managed_sandboxes(journal: &crate::journal::Journal) -> Result<()> {
+    for record in journal.sandbox_runtimes().await? {
+        let slot = admission::Slot::recover(record.run)?;
+        let name = format!("roxi-local-pilot-{}", record.run);
+        match (record.phase.as_str(), record.container.as_deref()) {
+            ("staging", None) => {
+                if container_exists(&name).await? {
+                    return Err(Error::Isolation);
+                }
+            }
+            ("created", Some(id)) if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                if container_exists(id).await? {
+                    verify_container(id, &name, Some(&record.proof)).await?;
+                    remove(id).await?;
+                }
+                if container_exists(&name).await? {
+                    return Err(Error::Isolation);
+                }
+            }
+            _ => return Err(Error::Isolation),
+        }
+        admission::clean_work_dir(record.run)?;
+        if let Some(slot) = slot {
+            slot.release()?;
+        }
+        journal
+            .clear_sandbox_runtime(record.job, &record.proof, record.run)
+            .await?;
+    }
+    Ok(())
+}
+async fn clear_runtime(output: Option<&DeveloperOutput>, run: Uuid) -> Result<()> {
+    if let Some(output) = output {
+        output
+            .journal
+            .clear_sandbox_runtime(output.job, &output.proof, run)
+            .await?;
+    }
+    Ok(())
+}
+fn cancelled_before_create(run_id: Uuid, developer: bool) -> SandboxReceipt {
+    SandboxReceipt {
+        run_id,
+        exit_code: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: false,
+        elapsed_ms: 0,
+        outer_timeout: false,
+        io_limit_verified: false,
+        persistent_storage_quota_verified: false,
+        termination: Termination::Cancelled,
+        cleanup_verified: true,
+        output_limit_bytes: OUTPUT_BUDGET * 2,
+        scratch_limit_bytes: if developer { 48 * 1024 * 1024 } else { 16 * 1024 * 1024 },
+    }
+}
+async fn run(plan: Plan, mut cancel: watch::Receiver<bool>, output: Option<DeveloperOutput>) -> Result<SandboxReceipt> {
     let run_id = Uuid::new_v4();
     let name = format!("roxi-local-pilot-{run_id}");
-    let slot = admission::Slot::acquire(run_id)?;
+    if let Some(output) = output.as_ref() {
+        output
+            .journal
+            .record_sandbox_runtime(output.job, &output.proof, run_id)
+            .await?;
+    }
+    let slot = match admission::Slot::acquire(run_id) {
+        Ok(slot) => slot,
+        Err(error) => {
+            // A partial slot-marker write may have happened. Keep the staging
+            // record for restart recovery rather than forgetting its identity.
+            return Err(error);
+        }
+    };
     // Failure before creating a container is safe to release.
     let admitted = async { admission::capabilities().await?.admit(&plan.root) }.await;
     if let Err(e) = admitted {
         slot.release()?;
+        clear_runtime(output.as_ref(), run_id).await?;
         return Err(e);
     }
     if *cancel.borrow() {
         slot.release()?;
-        return Err(Error::Conflict);
+        clear_runtime(output.as_ref(), run_id).await?;
+        return Ok(cancelled_before_create(run_id, plan.snapshot.is_some()));
     }
     // Validate the selected local image before reserving any runtime object.
     let actual = bounded_command(
@@ -352,6 +492,7 @@ async fn run(plan: Plan, mut cancel: watch::Receiver<bool>) -> Result<SandboxRec
         })
     }) {
         slot.release()?;
+        clear_runtime(output.as_ref(), run_id).await?;
         return Err(Error::Isolation);
     }
     let work_dir = admission::work_dir(run_id)?;
@@ -369,19 +510,27 @@ async fn run(plan: Plan, mut cancel: watch::Receiver<bool>) -> Result<SandboxRec
         if let Err(error) = result {
             std::fs::remove_dir_all(&work_dir)?;
             slot.release()?;
+            clear_runtime(output.as_ref(), run_id).await?;
             return Err(error);
         }
         if *cancel.borrow() {
             std::fs::remove_dir_all(&work_dir)?;
             slot.release()?;
-            return Err(Error::Conflict);
+            clear_runtime(output.as_ref(), run_id).await?;
+            return Ok(cancelled_before_create(run_id, plan.snapshot.is_some()));
         }
         staged.as_path()
     } else {
         plan.root.as_path()
     };
     // Do not retry an ambiguous create. A marker survives if cleanup is uncertain.
-    let create = bounded_command(plan.create(&name, mount).current_dir(&work_dir), 4096).await;
+    if let Some(output) = output.as_ref() {
+        output
+            .journal
+            .advance_sandbox_runtime(output.job, &output.proof, run_id, None)
+            .await?;
+    }
+    let create = bounded_command(plan.create(&name, mount, output.as_ref()).current_dir(&work_dir), 4096).await;
     if create.is_err() {
         // A failed or timed-out create is ambiguous. Attempt exact-name cleanup
         // but retain the fence for operator review, even if it appears absent.
@@ -394,20 +543,23 @@ async fn run(plan: Plan, mut cancel: watch::Receiver<bool>) -> Result<SandboxRec
         let _ = remove(&name).await;
         return Err(Error::Isolation);
     }
-    let identity = bounded_command(
-        podman().args(["container", "inspect", "--format", "{{.Name}}", id]),
-        4096,
-    )
-    .await?;
-    if std::str::from_utf8(&identity).map_err(|_| Error::Isolation)?.trim() != name {
-        return Err(Error::Isolation);
+    verify_container(id, &name, output.as_ref().map(|o| o.proof.as_str())).await?;
+    if let Some(output) = output.as_ref() {
+        output
+            .journal
+            .advance_sandbox_runtime(output.job, &output.proof, run_id, Some(id))
+            .await?;
     }
     // Once created, use the immutable container ID, not a caller-selected name.
-    let result = execute(id, &mut cancel, plan.seconds, &work_dir).await;
+    let result = match output.as_ref() {
+        Some(output) => managed_output::execute(id, &mut cancel, plan.seconds, &work_dir, output).await,
+        None => execute(id, &mut cancel, plan.seconds, &work_dir).await,
+    };
     remove(id).await?;
     // Only this runner's private UUID-named directory, after confirmed cleanup.
     std::fs::remove_dir_all(&work_dir)?;
     slot.release()?;
+    clear_runtime(output.as_ref(), run_id).await?;
     let (exit, stdout, stderr, truncated, termination) = result?;
     Ok(SandboxReceipt {
         run_id,

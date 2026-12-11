@@ -5097,6 +5097,12 @@ async fn process_recovery_fixture(
     use serde_json::json;
     use std::time::Duration;
     let mode = std::env::var("ROXI_QA_PROCESS_RECOVERY").unwrap();
+    if mode.starts_with("executable_") {
+        return Box::pin(executable_process_fixture(
+            app, pilot, profile, actor, org, project, workspace, binding, root, state, binary, faults, &mode,
+        ))
+        .await;
+    }
     let crash_gate = Arc::new(gateway::MutationGate::default());
     let hold = mode.starts_with("hold_");
     let dual = mode.starts_with("dual_");
@@ -6598,6 +6604,564 @@ async fn process_mixed_fixture(
     assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
     println!(
         "Actual mixed daemon {mode}: independent sibling execution, revoked process refused at GO, quota and isolation passed"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "local-mcp-oauth", feature = "qa-mutation-faults"))]
+async fn executable_process_fixture(
+    app: &Application,
+    mut pilot: roxi_agent::jobs::managed_pilot::ManagedReadPilot,
+    profile: Uuid,
+    actor: &User,
+    org: &str,
+    project: &str,
+    workspace: &str,
+    binding: &str,
+    root: &std::path::Path,
+    state: &std::path::Path,
+    binary: &std::path::Path,
+    faults: Arc<gateway::MutationFaults>,
+    mode: &str,
+) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::actions::get_project_job, projects::actions::manage_grant, quota::actions::request_quota,
+    };
+    use laravel::testing::MakesHttpRequests;
+    use roxi_agent::{
+        daemon::{control, process_pilot::Request as Process},
+        journal::{JobIdentity, Journal, TerminalState},
+        profiles::Store,
+    };
+    use serde_json::json;
+    use std::time::Duration;
+    let image = std::env::var("ROXI_QA_DEVELOPER_IMAGE").expect("explicit offline image");
+    let fixture = std::path::PathBuf::from(std::env::var("ROXI_QA_DEVELOPER_ROOT").expect("explicit fixture root"));
+    for file in ["Makefile", "source.txt", "program.c"] {
+        std::fs::copy(fixture.join(file), root.join(file)).unwrap();
+    }
+    // A real repo scoped to the disposable test workspace, not a copied production checkout.
+    let git = |args: &[&str]| {
+        assert!(
+            std::process::Command::new("/usr/bin/git")
+                .current_dir(root)
+                .args(args)
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "Makefile", "source.txt", "program.c"]);
+    git(&[
+        "-c",
+        "user.name=Roxi",
+        "-c",
+        "user.email=qa@invalid",
+        "commit",
+        "-qm",
+        "managed developer fixture",
+    ]);
+    let mut make = std::fs::OpenOptions::new()
+        .append(true)
+        .open(root.join("Makefile"))
+        .unwrap();
+    use std::io::Write;
+    write!(make, "\n.PHONY: managed_hold managed_noisy\nmanaged_hold:\n\t@/bin/busybox echo HOLD_READY\n\t@/bin/busybox sleep 30\nmanaged_noisy:\n\t@/bin/busybox head -c 10000 /dev/zero | /bin/busybox tr '\\000' x\n\t@/bin/busybox printf 'سلام\\n' >&2\n").unwrap();
+    drop(make);
+    let (entry, argv) = match mode {
+        "executable_live" => ("/usr/bin/make", vec!["build", "test"]),
+        "executable_git" => ("/usr/bin/git", vec!["log", "-1", "--format=%s"]),
+        "executable_fail" => ("/usr/bin/make", vec!["fail"]),
+        "executable_stop" | "executable_crash" => ("/usr/bin/make", vec!["managed_hold"]),
+        "executable_loss" | "executable_truncated" => ("/usr/bin/make", vec!["managed_noisy"]),
+        "executable_policy" => ("/usr/bin/git", vec!["status"]),
+        _ => panic!("unsupported executable mode"),
+    };
+    manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "execute").await?;
+    let (token, _) = Box::pin(issue_local_operation_token(app, actor, org, true)).await?;
+    app::mcp::tools::read_pilot::register_oauth();
+    let before = request_quota::own_usage(actor.id, org).await?.used;
+    let call = async |name: &str, arguments: serde_json::Value| {
+        let response = qa_http(
+            app.post("/api/mcp/projects")
+                .header("authorization", format!("Bearer {token}"))
+                .json(
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}),
+                ),
+        )
+        .await;
+        response.assert_ok();
+        response.json()
+    };
+    let args = json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,"request_id":Uuid::new_v4().to_string(),
+        "recipe":"workspace_executable_v1","cwd":".","runtime_ms":15000,"output_limit_bytes":if mode=="executable_policy"{16}else if mode=="executable_truncated"{5001}else{32768},
+        "executable":{"image":image,"entry":entry,"argv":argv}});
+    let admitted = call("start_process", args.clone()).await;
+    assert_eq!(
+        admitted["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+        "{admitted}"
+    );
+    let id = Uuid::parse_str(
+        admitted["result"]["structuredContent"]["intent"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let retry = call("start_process", args.clone()).await;
+    assert_eq!(retry["result"]["structuredContent"]["intent"]["id"], id.to_string());
+    let mut changed = args.clone();
+    changed["executable"]["argv"] = json!(["different"]);
+    let rejected = call("start_process", changed).await;
+    assert!(rejected["result"]["isError"] == true || !rejected["error"].is_null());
+    let page = async |cursor: u32, stream: &str| {
+        let body=call("read_process_output",json!({"organization_id":org,"project_id":project,"job_id":id,"stream":stream,"cursor":cursor,"max_bytes":4096})).await;
+        assert_ne!(body["result"]["isError"], true, "{body}");
+        body["result"]["structuredContent"].clone()
+    };
+    let gate = Arc::new(gateway::MutationGate::default());
+    if matches!(
+        mode,
+        "executable_live" | "executable_stop" | "executable_loss" | "executable_crash"
+    ) {
+        faults.arm(id, gateway::MutationFault::PauseOutput(gate.clone()));
+    }
+    pilot.shutdown().await.unwrap();
+    drop(pilot);
+    if mode == "executable_policy" {
+        use roxi_agent::{connections::managed_process::ManagedProcessSession, jobs::read::WireReceipt};
+        let store = Store::open(state).unwrap();
+        let mut session = ManagedProcessSession::open_local(&store, profile).await.unwrap();
+        let offer = session.offer(id).await.unwrap();
+        let (lease, _) = session.claim(&store, &offer).await.unwrap();
+        let dispatch = lease.dispatch_id;
+        assert!(session.append_stream(id, dispatch, false, 0, "early").await.is_err());
+        session.authorize(id, dispatch).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(session.append_stream(id, dispatch, false, 1, "gap").await.is_err());
+        assert!(
+            session
+                .append_stream(id, dispatch, false, 0, "01234567890123456")
+                .await
+                .is_err()
+        );
+        session.append_stream(id, dispatch, true, 0, "سلام").await.unwrap();
+        session.append_stream(id, dispatch, false, 0, "abcd").await.unwrap();
+        session.append_stream(id, dispatch, false, 0, "abcd").await.unwrap();
+        assert!(session.append_stream(id, dispatch, false, 0, "bad!").await.is_err());
+        // Byte cursor 1 is inside the first UTF-8 codepoint.
+        assert!(session.append_stream(id, dispatch, true, 1, "x").await.is_err());
+        assert!(session.append_stream(id, dispatch, false, 4, "12345").await.is_err());
+        let id_text = id.to_string();
+        assert!(db::transaction(async |tx|db::query!(tx,"UPDATE remote_job_intents SET process_observed_stdout=process_observed_stdout||'12345' WHERE id=CAST({id_text} AS uuid)").update().await).await.is_err());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let mut receipt = WireReceipt {
+            state: "failed".into(),
+            exit_code: 2,
+            stdout: "abcd".into(),
+            stderr: "سلام".into(),
+            truncated: false,
+        };
+        receipt.stdout = "different".into();
+        assert!(session.complete(id, dispatch, &receipt).await.is_err());
+        receipt.stdout = "abcd".into();
+        receipt.exit_code = 0;
+        assert!(session.complete(id, dispatch, &receipt).await.is_err());
+        receipt.exit_code = 2;
+        assert_eq!(session.complete(id, dispatch, &receipt).await.unwrap().state, "failed");
+        assert!(session.complete(id, dispatch, &receipt).await.unwrap().duplicate);
+        assert!(session.append_stream(id, dispatch, false, 4, "x").await.is_err());
+        let result = get_project_job::result(actor.id, org, project, &id_text)
+            .await?
+            .receipt
+            .unwrap();
+        assert_eq!(result.exit_code, 2);
+        assert_eq!(result.stdout, "abcd");
+        assert_eq!(result.stderr, "سلام");
+        assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+        println!(
+            "Executable protocol policy: real auth, pre-GO/gap/UTF-8 cursor/over-budget/forged receipt/terminal append denied, exact replay accepted"
+        );
+        return Ok(());
+    }
+    let start = || {
+        let dir = state.to_owned();
+        let executable = binary.to_owned();
+        let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = laravel::task::spawn(async move {
+            roxi_agent::daemon::run_isolated_process_pilot(&dir, &executable, async {
+                let _ = rx.await;
+            })
+            .await
+        });
+        (stop, task)
+    };
+    let local = async |request: Process| {
+        control::request(state, &control::Request::ProcessPilot { request })
+            .await
+            .unwrap()
+    };
+    let ready = async || {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while control::request(
+                state,
+                &control::Request::ProcessPilot {
+                    request: Process::Status { profile_id: profile },
+                },
+            )
+            .await
+            .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let until = async |expected: &str| {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            loop {
+                let status = local(Process::Status { profile_id: profile }).await.data.unwrap();
+                if status["state"] == expected {
+                    return status;
+                }
+                assert_ne!(status["state"], "rejected", "{status}");
+                assert_ne!(status["state"], "reconcile_rejected", "{status}");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("daemon did not reach {expected} for {mode}"))
+    };
+    struct CrashChild(std::process::Child);
+    impl Drop for CrashChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = if mode == "executable_crash" {
+        Some(CrashChild(
+            std::process::Command::new(binary)
+                .arg("daemon-process-pilot-isolated")
+                .arg(state)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        ))
+    } else {
+        None
+    };
+    let normal = if child.is_none() { Some(start()) } else { None };
+    ready().await;
+    assert!(
+        local(Process::Inspect {
+            profile_id: profile,
+            job_id: id,
+            root: root.to_str().unwrap().into()
+        })
+        .await
+        .ok
+    );
+    let inspected = until("awaiting_consent").await;
+    let consent = &inspected["consent"];
+    assert_eq!(
+        consent["approval"]["body"]["operation"]["executable"],
+        args["executable"]
+    );
+    assert_eq!(consent["approval"]["body"]["job"], id.to_string());
+    let consent_id = Uuid::parse_str(consent["id"].as_str().unwrap()).unwrap();
+    assert!(
+        !local(Process::Approve {
+            profile_id: profile,
+            consent_id,
+            digest: "00".repeat(32)
+        })
+        .await
+        .ok
+    );
+    assert!(
+        local(Process::Approve {
+            profile_id: profile,
+            consent_id,
+            digest: consent["approval"]["digest"].as_str().unwrap().into()
+        })
+        .await
+        .ok
+    );
+    if matches!(
+        mode,
+        "executable_live" | "executable_stop" | "executable_loss" | "executable_crash"
+    ) {
+        tokio::time::timeout(Duration::from_secs(15), gate.entered())
+            .await
+            .unwrap();
+        let observed = page(0, "stdout").await;
+        assert_eq!(observed["state"], "claimed");
+        assert_eq!(observed["source"], "observed");
+        assert_eq!(observed["eof"], false);
+        if mode == "executable_crash" {
+            assert_eq!(observed["data"], "HOLD_READY\n");
+            let path = state
+                .join("profiles")
+                .join(profile.to_string())
+                .join("process-journal.sqlite");
+            let pool = sqlx::SqlitePool::connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new().filename(path).read_only(true),
+            )
+            .await
+            .unwrap();
+            let (run_id, container_id): (String, String) = sqlx::query_as(
+                "SELECT run_id,container_id FROM process_sandbox_runtime WHERE job_id=? AND phase='created'",
+            )
+            .bind(id.to_string())
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+            let podman = |args: &[&str]| {
+                std::process::Command::new("/usr/bin/podman")
+                    .arg("--remote=false")
+                    .args(args)
+                    .output()
+                    .unwrap()
+            };
+            let running = podman(&["container", "inspect", "--format", "{{.State.Running}}", &container_id]);
+            assert!(running.status.success() && running.stdout == b"true\n");
+            let child = child.as_mut().unwrap();
+            child.0.kill().unwrap();
+            child.0.wait().unwrap();
+            gate.release();
+            assert!(
+                roxi_agent::process::sandbox_slots()
+                    .unwrap()
+                    .iter()
+                    .any(|slot| slot.run_id == Some(Uuid::parse_str(&run_id).unwrap()) && slot.occupied_or_fenced)
+            );
+            let (stop, daemon) = start();
+            ready().await;
+            assert_eq!(podman(&["container", "exists", &container_id]).status.code(), Some(1));
+            assert!(
+                roxi_agent::process::sandbox_slots()
+                    .unwrap()
+                    .iter()
+                    .all(|slot| !slot.occupied_or_fenced)
+            );
+            for _ in 0..2 {
+                assert!(
+                    local(Process::Reconcile {
+                        profile_id: profile,
+                        job_id: id
+                    })
+                    .await
+                    .ok
+                );
+                assert_eq!(until("reconciled").await["job_id"], id.to_string());
+            }
+            stop.send(()).unwrap();
+            daemon.await.unwrap().unwrap();
+            let identity = JobIdentity {
+                id,
+                project_id: Uuid::parse_str(project).unwrap(),
+                workspace_id: Uuid::parse_str(workspace).unwrap(),
+                actor_id: actor.id,
+            };
+            let store = Store::open(state).unwrap();
+            let journal = Journal::open_process(&store.profile_dir(profile), profile)
+                .await
+                .unwrap();
+            assert_eq!(journal.unknown_jobs().await.unwrap(), vec![identity]);
+            assert!(journal.receipt(identity).await.unwrap().is_none());
+            journal.close().await;
+            let result = get_project_job::result(actor.id, org, project, &id.to_string()).await?;
+            assert_eq!(result.status.state, "unknown");
+            assert!(result.receipt.is_none());
+            let final_page = page(0, "stdout").await;
+            assert_eq!(final_page["data"], "HOLD_READY\n");
+            assert_eq!(final_page["source"], "observed");
+            assert_eq!(final_page["eof"], true);
+            assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+            println!(
+                "Actual managed executable owner crash: exact live container removed during startup, unknown prefix retained, no replay"
+            );
+            return Ok(());
+        } else if mode == "executable_stop" {
+            assert_eq!(observed["data"], "HOLD_READY\n");
+            let reply = call(
+                "kill_process",
+                json!({"organization_id":org,"project_id":project,"job_id":id}),
+            )
+            .await;
+            assert_eq!(
+                reply["result"]["structuredContent"]["process_control_request"], "stop",
+                "{reply}"
+            );
+            gate.release();
+        } else if mode == "executable_loss" {
+            // Withhold the first ACK past the real Runner timeout. The
+            // independently captured local receipt must survive disconnection.
+            let path = state
+                .join("profiles")
+                .join(profile.to_string())
+                .join("process-journal.sqlite");
+            let pool = sqlx::SqlitePool::connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new().filename(path).read_only(true),
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let n: i64 = sqlx::query_scalar("SELECT count(*) FROM job_receipts WHERE job_id=?")
+                        .bind(id.to_string())
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                    if n == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                }
+            })
+            .await
+            .unwrap();
+            pool.close().await;
+            tokio::time::sleep(Duration::from_millis(2100)).await;
+            gate.release();
+        } else {
+            assert!(observed["data"].as_str().unwrap().contains("BUILD_OK"));
+            gate.release();
+        }
+    }
+    until("idle").await;
+    let (stop, daemon) = normal.unwrap();
+    stop.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+    let identity = JobIdentity {
+        id,
+        project_id: Uuid::parse_str(project).unwrap(),
+        workspace_id: Uuid::parse_str(workspace).unwrap(),
+        actor_id: actor.id,
+    };
+    let expected = match mode {
+        "executable_stop" => TerminalState::Cancelled,
+        "executable_fail" => TerminalState::Failed,
+        _ => TerminalState::Succeeded,
+    };
+    let receipt = {
+        let store = Store::open(state).unwrap();
+        let journal = Journal::open_process(&store.profile_dir(profile), profile)
+            .await
+            .unwrap();
+        let receipt = journal
+            .receipt(identity)
+            .await
+            .unwrap()
+            .expect("verified local receipt");
+        assert_eq!(receipt.state, expected, "{receipt:?}");
+        let pending = journal.unreconciled_receipts().await.unwrap();
+        if mode == "executable_loss" {
+            assert_eq!(pending.len(), 1);
+            assert_eq!(
+                journal.process_spool(identity, &pending[0].digest).await.unwrap(),
+                Some((receipt.stdout.clone(), receipt.stderr.clone()))
+            );
+            assert_eq!(
+                get_project_job::status(actor.id, org, project, &id.to_string())
+                    .await?
+                    .state,
+                "claimed"
+            );
+        } else {
+            assert!(pending.is_empty(), "{pending:?}");
+        }
+        journal.close().await;
+        receipt
+    };
+    // Restart and reconcile twice, including after a real lost output ACK.
+    let (stop, daemon) = start();
+    ready().await;
+    for _ in 0..2 {
+        assert!(
+            local(Process::Reconcile {
+                profile_id: profile,
+                job_id: id
+            })
+            .await
+            .ok
+        );
+        assert_eq!(until("reconciled").await["job_id"], id.to_string());
+    }
+    stop.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+    let final_result = get_project_job::result(actor.id, org, project, &id.to_string()).await?;
+    if mode == "executable_stop" {
+        assert_eq!(final_result.status.state, "cancelled");
+        assert!(final_result.receipt.is_none());
+        assert_eq!(page(0, "stdout").await["data"], "HOLD_READY\n");
+    } else {
+        let hub = final_result.receipt.unwrap();
+        assert_eq!(hub.exit_code, receipt.exit_code.unwrap());
+        assert_eq!(hub.stdout, receipt.stdout);
+        assert_eq!(hub.stderr, receipt.stderr);
+        match mode {
+            "executable_live" => {
+                assert!(
+                    hub.stdout.contains("BUILD_OK")
+                        && hub.stdout.contains("COMPILED_OK")
+                        && hub.stdout.contains("TEST_OK"),
+                    "{hub:?}"
+                );
+                assert!(hub.stderr.contains("TEST_STDERR"));
+            }
+            "executable_git" => assert_eq!(hub.stdout, "managed developer fixture\n"),
+            "executable_fail" => assert_eq!(hub.exit_code, 2),
+            "executable_truncated" => {
+                assert!(hub.truncated);
+                assert!(hub.stdout.len() + hub.stderr.len() <= 5001);
+                assert!(hub.stdout.len() + hub.stderr.len() >= 4998);
+                assert!("x".repeat(10000).starts_with(&hub.stdout));
+                assert!("سلام\n".starts_with(&hub.stderr));
+            }
+            "executable_loss" => {
+                assert_eq!(hub.stdout, "x".repeat(10000));
+                assert_eq!(hub.stderr, "سلام\n");
+                let mut cursor = 0;
+                let mut out = String::new();
+                loop {
+                    let p = page(cursor, "stdout").await;
+                    out.push_str(p["data"].as_str().unwrap());
+                    if p["eof"] == true {
+                        break;
+                    }
+                    cursor = p["next_cursor"].as_u64().unwrap() as u32;
+                }
+                assert_eq!(out, hub.stdout);
+            }
+            _ => unreachable!(),
+        }
+    }
+    assert!(
+        roxi_agent::process::sandbox_slots()
+            .unwrap()
+            .iter()
+            .all(|slot| !slot.occupied_or_fenced)
+    );
+    assert!(!root.join("artifact").exists());
+    assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+    let id_text = id.to_string();
+    let audit=db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
+    assert_eq!(
+        audit,
+        match expected {
+            TerminalState::Succeeded => "created,claimed,process_authorized,succeeded",
+            TerminalState::Failed => "created,claimed,process_authorized,failed",
+            TerminalState::Cancelled => "created,claimed,process_authorized,process_stop_requested,cancelled",
+        }
+    );
+    println!(
+        "Actual managed executable acceptance: {mode}, local approval, signed GO, scoped result, exact quota, restart/reconcile and sandbox cleanup"
     );
     Ok(())
 }

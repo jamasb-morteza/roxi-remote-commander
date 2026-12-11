@@ -398,3 +398,58 @@ fn manifest_contract_is_identical_at_both_boundaries() {
             .is_err()
     );
 }
+
+#[test]
+fn executable_contract_is_versioned_and_matches_runner() {
+    use app::domains::jobs::dto::intent::Operation;
+    use roxi_agent::jobs::process::ProcessRequest;
+    let input = serde_json::json!({"kind":"start_process","recipe":"workspace_executable_v1","cwd":".","runtime_ms":10000,"output_limit_bytes":32768,
+        "executable":{"image":format!("sha256:{}","ab".repeat(32)),"entry":"/usr/bin/git","argv":["log","literal ; $(not-a-shell)","سلام"]}});
+    let hub: Operation = serde_json::from_value(input.clone()).unwrap();
+    let runner: ProcessRequest = serde_json::from_value(input.clone()).unwrap();
+    hub.validate().unwrap();
+    runner.validate().unwrap();
+    assert_eq!(serde_json::to_vec(&hub).unwrap(), serde_json::to_vec(&runner).unwrap());
+    for (field, value) in [
+        ("cwd", serde_json::json!("subdir")),
+        ("runtime_ms", serde_json::json!(10001)),
+        ("output_limit_bytes", serde_json::json!(32769)),
+        ("recipe", serde_json::json!("workspace_probe_v1")),
+        ("executable", serde_json::Value::Null),
+    ] {
+        let mut bad = input.clone();
+        bad[field] = value;
+        assert!(
+            serde_json::from_value::<Operation>(bad.clone())
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ProcessRequest>(bad)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+    for (field, value) in [
+        ("image", serde_json::json!("latest")),
+        ("entry", serde_json::json!("/usr/../bin/git")),
+        ("argv", serde_json::json!(["bad\0arg"])),
+    ] {
+        let mut bad = input.clone();
+        bad["executable"][field] = value;
+        assert!(
+            serde_json::from_value::<Operation>(bad.clone())
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+        assert!(
+            serde_json::from_value::<ProcessRequest>(bad)
+                .unwrap()
+                .validate()
+                .is_err()
+        );
+    }
+}

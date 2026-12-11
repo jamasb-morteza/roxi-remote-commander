@@ -31,7 +31,7 @@ pub async fn execute(
             JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id
             JOIN project_machine_context mc ON mc.project_id=j.project_id AND mc.organization_id=j.organization_id AND mc.device_id=j.device_id
             WHERE j.id=CAST({id} AS uuid) AND j.organization_id=CAST({org} AS uuid) AND j.project_id=CAST({project} AS uuid)
-            AND j.actor_id={actor} AND j.operation->>'kind'='start_process' AND (j.operation->>'recipe'='workspace_probe_hold_v1' OR (j.operation->>'recipe'='workspace_manifest_check_v1' AND {action}='stop'))
+            AND j.actor_id={actor} AND j.operation->>'kind'='start_process' AND (j.operation->>'recipe'='workspace_probe_hold_v1' OR (j.operation->>'recipe' IN ('workspace_manifest_check_v1','workspace_executable_v1') AND {action}='stop'))
             AND b.state='pending' AND g.capability='execute' AND m.role IN ('owner','developer') AND u.email_verified_at IS NOT NULL
             AND d.revoked_at IS NULL AND p.revoked_at IS NULL AND mc.environment IN ('development','testing')
             AND j.project_target->>'environment' IN ('development','testing')

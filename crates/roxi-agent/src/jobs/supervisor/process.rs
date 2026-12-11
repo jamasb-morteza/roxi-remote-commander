@@ -156,6 +156,7 @@ impl ReadSupervisor {
             let recovery = async {
                 let journal = Journal::open_process(&dir, profile).await?;
                 journal.recover_after_process_restart().await?;
+                crate::process::recover_managed_sandboxes(&journal).await?;
                 journal.close().await;
                 Ok::<(), Error>(())
             }

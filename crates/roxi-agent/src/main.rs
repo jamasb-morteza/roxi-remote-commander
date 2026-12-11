@@ -521,6 +521,7 @@ async fn run() -> Result<()> {
                 cwd: cwd.clone(),
                 runtime_ms: runtime_ms.parse().map_err(|_| Error::Invalid)?,
                 output_limit_bytes: output_limit.parse().map_err(|_| Error::Invalid)?,
+                executable: None,
             };
             let owner = LocalProcessOwner::new(Store::open(Path::new(dir))?, &std::env::current_exe()?)?;
             let control = Arc::new(ProcessControl::default());

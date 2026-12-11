@@ -9,7 +9,38 @@ pub enum ProcessRecipe {
     WorkspaceProbeHoldV1,
     WorkspaceProbeDualV1,
     WorkspaceManifestCheckV1,
+    WorkspaceExecutableV1,
 }
+
+/// Exact local image and executable contract; no shell expansion or host env.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExecutableSpec {
+    pub image: String,
+    pub entry: String,
+    pub argv: Vec<String>,
+}
+impl ExecutableSpec {
+    pub fn valid(&self) -> bool {
+        self.image
+            .strip_prefix("sha256:")
+            .is_some_and(|id| id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')))
+            && self.entry.starts_with('/')
+            && self.entry.len() <= 1024
+            && !self.entry.chars().any(char::is_control)
+            && self.entry[1..]
+                .split('/')
+                .all(|c| !c.is_empty() && c != "." && c != "..")
+            && self.argv.len() <= 64
+            && self
+                .argv
+                .iter()
+                .all(|a| a.len() <= 4096 && !a.chars().any(char::is_control))
+            && self.argv.iter().map(|a| a.len()).sum::<usize>() <= 8192
+    }
+}
+pub const EXECUTABLE_CHUNK_BYTES: usize = 4096;
+pub const EXECUTABLE_OUTPUT_BYTES: u32 = 32768;
 
 pub const MANIFEST_FILES: [&str; 4] = ["composer.json", "composer.lock", "package.json", "package-lock.json"];
 pub const MANIFEST_RECORD_BYTES: usize = 32;
@@ -92,4 +123,22 @@ impl Interaction {
             Self::Stop => "stop",
         }
     }
+}
+
+/// -1 means no verified workload exit code (deadline/output limit/runtime stop).
+pub(crate) fn validate_executable_receipt(
+    receipt: &super::read_lease::ReadReceipt,
+    limit: usize,
+) -> laravel::Result<()> {
+    laravel::abort_unless(
+        receipt.stdout.len() + receipt.stderr.len() <= limit
+            && !receipt.stdout.contains('\0')
+            && !receipt.stderr.contains('\0')
+            && match receipt.state.as_str() {
+                "succeeded" => receipt.exit_code == 0,
+                "failed" => receipt.exit_code == -1 || (1..=255).contains(&receipt.exit_code),
+                _ => false,
+            },
+        422,
+    )
 }

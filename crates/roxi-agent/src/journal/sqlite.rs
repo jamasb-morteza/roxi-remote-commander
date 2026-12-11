@@ -71,6 +71,14 @@ pub struct UnreconciledReceipt {
     pub digest: String,
     pub receipt: Receipt,
 }
+#[derive(Debug)]
+pub(crate) struct SandboxRuntime {
+    pub(crate) job: JobIdentity,
+    pub(crate) proof: String,
+    pub(crate) run: Uuid,
+    pub(crate) phase: String,
+    pub(crate) container: Option<String>,
+}
 pub struct Journal {
     pool: SqlitePool,
     profile: Uuid,
@@ -95,11 +103,94 @@ impl Journal {
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("PRAGMA user_version=1").execute(&mut *tx).await?;
-        } else if version != 1 {
+        }
+        if version <= 1 {
+            sqlx::query("CREATE TABLE process_output_spool_v2(job_id TEXT PRIMARY KEY REFERENCES jobs(id),stdout TEXT NOT NULL DEFAULT '',stderr TEXT NOT NULL DEFAULT '',CHECK(length(CAST(stdout AS BLOB))+length(CAST(stderr AS BLOB))<=32768))").execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO process_output_spool_v2 SELECT job_id,stdout,stderr FROM process_output_spool")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DROP TABLE process_output_spool").execute(&mut *tx).await?;
+            sqlx::query("ALTER TABLE process_output_spool_v2 RENAME TO process_output_spool")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("PRAGMA user_version=2").execute(&mut *tx).await?;
+        } else if version != 2 {
             return Err(Error::Invalid);
         }
+        sqlx::query("CREATE TABLE IF NOT EXISTS process_sandbox_runtime(job_id TEXT PRIMARY KEY REFERENCES jobs(id),run_id TEXT UNIQUE NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('staging','creating','created')),container_id TEXT,CHECK((phase='created' AND container_id IS NOT NULL AND length(container_id)=64) OR (phase<>'created' AND container_id IS NULL)))").execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(journal)
+    }
+    pub(crate) async fn record_sandbox_runtime(&self, job: JobIdentity, proof: &str, run: Uuid) -> Result<()> {
+        let n=sqlx::query("INSERT INTO process_sandbox_runtime(job_id,run_id,phase) SELECT id,?,'staging' FROM jobs WHERE id=? AND project_id=? AND workspace_id=? AND actor_id=? AND digest=? AND state='running'")
+            .bind(run.to_string()).bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(job.validate()?).bind(proof).execute(&self.pool).await?.rows_affected();
+        if n != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub(crate) async fn advance_sandbox_runtime(
+        &self,
+        job: JobIdentity,
+        proof: &str,
+        run: Uuid,
+        container: Option<&str>,
+    ) -> Result<()> {
+        if container.is_some_and(|id| id.len() != 64 || !id.bytes().all(|b| b.is_ascii_hexdigit())) {
+            return Err(Error::Invalid);
+        }
+        let (old, new) = if container.is_some() {
+            ("creating", "created")
+        } else {
+            ("staging", "creating")
+        };
+        let n=sqlx::query("UPDATE process_sandbox_runtime SET phase=?,container_id=? WHERE job_id=? AND run_id=? AND phase=? AND EXISTS(SELECT 1 FROM jobs WHERE id=job_id AND project_id=? AND workspace_id=? AND actor_id=? AND digest=? AND state='running')")
+            .bind(new).bind(container).bind(job.id.to_string()).bind(run.to_string()).bind(old).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(job.validate()?).bind(proof).execute(&self.pool).await?.rows_affected();
+        if n != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub(crate) async fn clear_sandbox_runtime(&self, job: JobIdentity, proof: &str, run: Uuid) -> Result<()> {
+        let n=sqlx::query("DELETE FROM process_sandbox_runtime WHERE job_id=? AND run_id=? AND EXISTS(SELECT 1 FROM jobs WHERE id=job_id AND project_id=? AND workspace_id=? AND actor_id=? AND digest=? AND state IN ('running','unknown'))")
+            .bind(job.id.to_string()).bind(run.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(job.validate()?).bind(proof).execute(&self.pool).await?.rows_affected();
+        if n != 1 {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+    pub(crate) async fn sandbox_runtimes(&self) -> Result<Vec<SandboxRuntime>> {
+        let rows:Vec<(String,String,String,i64,String,String,String,Option<String>,String)>=sqlx::query_as(
+            "SELECT j.id,j.project_id,j.workspace_id,j.actor_id,j.digest,r.run_id,r.phase,r.container_id,j.state FROM process_sandbox_runtime r JOIN jobs j ON j.id=r.job_id ORDER BY r.run_id LIMIT 3"
+        ).fetch_all(&self.pool).await?;
+        if rows.len() > 2 {
+            return Err(Error::Isolation);
+        }
+        rows.into_iter()
+            .map(|(id, project, workspace, actor, proof, run, phase, container, state)| {
+                if state != "unknown" {
+                    return Err(Error::Conflict);
+                }
+                let parse = |v: &str| Uuid::parse_str(v).map_err(|_| Error::Invalid);
+                let job = JobIdentity {
+                    id: parse(&id)?,
+                    project_id: parse(&project)?,
+                    workspace_id: parse(&workspace)?,
+                    actor_id: u64::try_from(actor).map_err(|_| Error::Invalid)?,
+                };
+                job.validate()?;
+                if proof.len() != 64 || !proof.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(Error::Invalid);
+                }
+                Ok(SandboxRuntime {
+                    job,
+                    proof,
+                    run: parse(&run)?,
+                    phase,
+                    container,
+                })
+            })
+            .collect()
     }
     /// One bounded, durable prefix per stream; no workspace file or raw host log.
     pub(crate) async fn append_process_output(
@@ -111,8 +202,34 @@ impl Journal {
         data: &str,
         limit: u32,
     ) -> Result<()> {
+        if data.len() > 32 || !data.is_ascii() || limit > 32768 || limit == 0 {
+            return Err(Error::Invalid);
+        }
+        self.append_output(job, digest, stderr, cursor, data, limit.min(128))
+            .await
+    }
+    pub(crate) async fn append_executable_output(
+        &self,
+        job: JobIdentity,
+        digest: &str,
+        stderr: bool,
+        cursor: u32,
+        data: &str,
+        limit: u32,
+    ) -> Result<()> {
+        self.append_output(job, digest, stderr, cursor, data, limit).await
+    }
+    async fn append_output(
+        &self,
+        job: JobIdentity,
+        digest: &str,
+        stderr: bool,
+        cursor: u32,
+        data: &str,
+        limit: u32,
+    ) -> Result<()> {
         let actor = job.validate()?;
-        if data.is_empty() || data.len() > 32 || !data.is_ascii() || limit > 32768 || limit == 0 {
+        if data.is_empty() || data.len() > 4096 || data.contains('\0') || limit > 32768 || limit == 0 {
             return Err(Error::Invalid);
         }
         let mut tx = self.pool.begin().await?;
@@ -136,7 +253,7 @@ impl Journal {
             return Err(Error::Conflict);
         }
         target.push_str(data);
-        if out.len() + err.len() > (limit as usize).min(128) {
+        if out.len() + err.len() > limit as usize {
             return Err(Error::Capacity);
         }
         sqlx::query("UPDATE process_output_spool SET stdout=?,stderr=? WHERE job_id=?")

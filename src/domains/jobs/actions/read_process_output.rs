@@ -46,6 +46,8 @@ pub async fn execute(
     let stdout_limit = limit.min(PROBE_STDOUT.len());
     let stderr_limit = limit.saturating_sub(stdout_limit).min(PROBE_STDERR.len());
     let (output, source, truncated) = match (stream, result.receipt) {
+        (Stream::Stdout, Some(receipt)) if result.status.executable => (receipt.stdout, "receipt", receipt.truncated),
+        (Stream::Stderr, Some(receipt)) if result.status.executable => (receipt.stderr, "receipt", receipt.truncated),
         (Stream::Stdout, Some(receipt)) if receipt.state == "succeeded" => {
             laravel::abort_unless(receipt.stdout.starts_with(&observed), 500)?;
             (
@@ -59,8 +61,10 @@ pub async fn execute(
             )
         }
         (Stream::Stdout, _) if !observed.is_empty() => {
-            let truncated =
-                !result.status.manifest_check && observed.len() == stdout_limit && stdout_limit < PROBE_STDOUT.len();
+            let truncated = !result.status.executable
+                && !result.status.manifest_check
+                && observed.len() == stdout_limit
+                && stdout_limit < PROBE_STDOUT.len();
             (observed, "observed", truncated)
         }
         (Stream::Stdout, Some(receipt)) => (receipt.stdout, "receipt", receipt.truncated),

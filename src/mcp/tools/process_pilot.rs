@@ -25,6 +25,7 @@ struct StartInput {
     cwd: String,
     runtime_ms: u32,
     output_limit_bytes: u32,
+    executable: Option<crate::domains::jobs::dto::process::ExecutableSpec>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -77,7 +78,7 @@ struct KillInput {
 pub(super) fn register_tools() {
     #[cfg(feature = "local-mcp-oauth")]
     if crate::mcp::local_oauth::enabled() {
-        ::mcp::register(::mcp::Tool::new("kill_process","Request stop of your own approved hold or manifest-check job after GO. Uses the job UUID, never a host PID. Request acceptance does not prove termination.")
+        ::mcp::register(::mcp::Tool::new("kill_process","Request stop of your own approved hold, manifest-check or executable job after GO. Uses the job UUID, never a host PID. Request acceptance does not prove termination.")
             .text("organization_id","Organization UUID").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
             .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
             .handle_with(|i:KillInput|async move{
@@ -86,7 +87,7 @@ pub(super) fn register_tools() {
                 }).await
             }));
         for name in ["interact_process", "interact_with_process"] {
-            ::mcp::register(::mcp::Tool::new(name,"Request continue of your own approved hold probe, or stop of a hold or manifest check after GO. A request is not proof of exit or stop. No free-form input or host PID.")
+            ::mcp::register(::mcp::Tool::new(name,"Request continue of your own approved hold probe, or stop of a hold, manifest check or executable after GO. A request is not proof of exit or stop. No free-form input or host PID.")
             .text("organization_id","Organization UUID").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
             .argument("interaction",json!({"type":"string","enum":["continue","stop"]}),true)
             .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
@@ -103,12 +104,13 @@ pub(super) fn register_tools() {
             "workspace_probe_v1",
             "workspace_probe_hold_v1",
             "workspace_probe_dual_v1",
-            "workspace_manifest_check_v1"
+            "workspace_manifest_check_v1",
+            "workspace_executable_v1"
         ])
     } else {
         json!(["workspace_probe_v1"])
     };
-    ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed workspace recipe (probe or JSON manifest validation). Returns a pending job; only an explicitly enabled native test Runner with local consent can execute it. Arbitrary commands, arguments, executable paths and stdin are not accepted.")
+    ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed workspace recipe (probe, JSON manifest validation or isolated executable/argv). Returns a pending job; only an explicitly enabled native test Runner with local consent can execute it. The executable recipe requires exact local image and argv approval; no host shell or stdin.")
         .text("organization_id","Organization UUID")
         .text("project","Project UUID or exact unique name")
         .text("machine","Alias, role:<role>, or id:<UUID>")
@@ -116,8 +118,9 @@ pub(super) fn register_tools() {
         .text("request_id","Client-generated UUID; reuse only for identical request")
         .argument("recipe",json!({"type":"string","enum":recipes}),true)
         .text("cwd","Workspace-relative directory or '.'")
-        .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":8000}),true)
-        .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":32768,"description":"Manifest check requires at least 128 bytes; probes accept smaller budgets."}),true)
+        .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":30000}),true)
+        .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":32768,"description":"Combined stdout/stderr byte budget. Manifest check requires at least 128 bytes."}),true)
+        .argument("executable",json!({"type":"object","additionalProperties":false,"required":["image","entry","argv"],"properties":{"image":{"type":"string","description":"Pinned local sha256 image ID"},"entry":{"type":"string","description":"Absolute executable path in approved image"},"argv":{"type":"array","maxItems":64,"items":{"type":"string"}}}}),false)
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).only_adds().idempotent().closed_world()
         .handle_with(|i:StartInput|async move{
             scoped("process.request",async |p|{
@@ -127,13 +130,13 @@ pub(super) fn register_tools() {
                     let origin=crate::domains::identity::actions::local_mcp::process_origin(actor,&p.organization_id).await?;
                     return create_project_intent::execute_with_origin(actor,&p.organization_id,&i.project,
                         TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes},
+                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable},
                         Some(&origin)).await;
                 }
                 laravel::abort_unless(i.recipe==ProcessRecipe::WorkspaceProbeV1,403)?;
                 create_project_intent::execute(actor,&p.organization_id,&i.project,
                     TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes}).await
+                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable}).await
             }).await
         }));
     ::mcp::register(::mcp::Tool::new("read_process_output", "Read a bounded UTF-8 page from your own observed process output or final receipt. Follow next_cursor on the same stream. A live or partial observed prefix does not prove process completion. No arbitrary terminal access.")
@@ -156,7 +159,7 @@ pub(super) fn register_tools() {
         .handle_with(|i:ListInput|async move{
             scoped("process.request",async |p|{
                 Ok(json!({"requests":list_process_intents::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project_id).await?,
-                    "execution_enabled":false,"production_execution_enabled":false,"isolated_managed_pilot":read_pilot::local_process_interaction_enabled(),"requires_local_approval":true}))
+                    "execution_enabled":false,"production_execution_enabled":false,"isolated_managed_pilot":read_pilot::local_process_interaction_enabled(),"isolated_executable_pilot":read_pilot::local_process_interaction_enabled(),"requires_local_approval":true}))
             }).await
         }));
 }
