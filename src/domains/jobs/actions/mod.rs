@@ -17,3 +17,5 @@ pub mod list_process_intents;
 
 #[cfg(feature = "local-mcp-oauth")]
 pub mod managed_process;
+
+pub mod read_process_output;

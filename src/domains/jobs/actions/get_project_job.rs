@@ -11,13 +11,29 @@ pub struct Status {
     #[serde(skip)]
     receipt_json: Option<String>,
 }
-pub async fn status(actor: u64, org: &str, project: &str, id: &str) -> laravel::Result<Status> {
-    load(actor, org, project, id, false).await
+#[derive(Clone, Copy)]
+enum ProcessFilter {
+    Any,
+    Only,
+    Exclude,
 }
-async fn load(actor: u64, org: &str, project: &str, id: &str, include_receipt: bool) -> laravel::Result<Status> {
+
+pub async fn status(actor: u64, org: &str, project: &str, id: &str) -> laravel::Result<Status> {
+    load(actor, org, project, id, false, ProcessFilter::Any).await
+}
+async fn load(
+    actor: u64,
+    org: &str,
+    project: &str,
+    id: &str,
+    include_receipt: bool,
+    process: ProcessFilter,
+) -> laravel::Result<Status> {
     for v in [org, project, id] {
         validate_id(v)?;
     }
+    let process_only = matches!(process, ProcessFilter::Only);
+    let exclude_process = matches!(process, ProcessFilter::Exclude);
     db::query!("SELECT j.id::text AS id,CASE WHEN j.state='claimed' AND j.lease_expires_at<=clock_timestamp() THEN 'unknown' ELSE j.state END AS state,
         j.cancel_requested_at IS NOT NULL AS cancellation_requested,j.project_target,
         CASE WHEN {include_receipt} AND j.state IN ('succeeded','failed') THEN j.receipt::text ELSE NULL END AS receipt_json
@@ -28,6 +44,8 @@ async fn load(actor: u64, org: &str, project: &str, id: &str, include_receipt: b
         JOIN users u ON u.id=m.user_id JOIN devices d ON d.id=j.device_id AND d.organization_id=j.organization_id
         LEFT JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id
         WHERE j.organization_id=CAST({org} AS uuid) AND j.project_id=CAST({project} AS uuid) AND j.id=CAST({id} AS uuid) AND j.actor_id={actor}
+        AND (NOT {process_only} OR (j.operation->>'kind'='start_process' AND p.id IS NOT NULL))
+        AND (NOT {exclude_process} OR j.operation->>'kind' IS DISTINCT FROM 'start_process')
         AND j.project_target IS NOT NULL AND u.email_verified_at IS NOT NULL AND b.state='pending' AND d.revoked_at IS NULL AND p.revoked_at IS NULL
         AND (g.capability='read' OR (g.capability IN ('execute','write') AND m.role IN ('owner','developer'))) AND (j.operation->>'kind' IS DISTINCT FROM 'start_process' OR
         (g.capability='execute' AND m.role IN ('owner','developer')))").select_one_as().await?.or_abort(404)
@@ -40,7 +58,29 @@ pub struct ResultPage {
 }
 pub async fn result(actor: u64, org: &str, project: &str, id: &str) -> laravel::Result<ResultPage> {
     // State, receipt and current grant are read in one authorized snapshot.
-    let mut status = load(actor, org, project, id, true).await?;
+    decode_result(load(actor, org, project, id, true, ProcessFilter::Any).await?)
+}
+
+pub(super) async fn process_result(actor: u64, org: &str, project: &str, id: &str) -> laravel::Result<ResultPage> {
+    decode_result(load(actor, org, project, id, true, ProcessFilter::Only).await?)
+}
+
+pub async fn mcp_result(
+    actor: u64,
+    org: &str,
+    project: &str,
+    id: &str,
+    can_read_process: bool,
+) -> laravel::Result<ResultPage> {
+    let process = if can_read_process {
+        ProcessFilter::Any
+    } else {
+        ProcessFilter::Exclude
+    };
+    decode_result(load(actor, org, project, id, true, process).await?)
+}
+
+fn decode_result(mut status: Status) -> laravel::Result<ResultPage> {
     let receipt = if matches!(status.state.as_str(), "succeeded" | "failed") {
         let body = status.receipt_json.take().or_abort(500)?;
         let receipt: ReadReceipt = serde_json::from_str(&body).map_err(|_| laravel::abort(500))?;

@@ -2,7 +2,10 @@
 use super::read_pilot::{self, scope, scoped};
 use crate::domains::{
     jobs::{
-        actions::{create_project_intent, list_process_intents},
+        actions::{
+            create_project_intent, list_process_intents,
+            read_process_output::{self, Stream},
+        },
         dto::{intent::Operation, process::ProcessRecipe},
     },
     projects::dto::context::TargetSelector,
@@ -29,6 +32,17 @@ struct ListInput {
     organization_id: String,
     project_id: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OutputInput {
+    organization_id: String,
+    project_id: String,
+    job_id: String,
+    stream: Stream,
+    #[serde(default)]
+    cursor: usize,
+    max_bytes: Option<usize>,
+}
 pub fn register() {
     if !read_pilot::allowed() {
         return;
@@ -36,7 +50,7 @@ pub fn register() {
     read_pilot::register();
     register_tools();
     ::mcp::endpoint(::mcp::Endpoint::new("process-admission")
-        .only(["start_process","list_processes","get_job_status","get_job_result","cancel_job"])
+        .only(["start_process","list_processes","read_process_output","get_job_status","get_job_result","cancel_job"])
         .requires("process.request")
         .instructions("Isolated pending-only process contract. No remote process dispatch, host PID or arbitrary shell. Local Runner consent and operation-specific worker acceptance are future gates."));
 }
@@ -67,6 +81,20 @@ pub(super) fn register_tools() {
                 create_project_intent::execute(actor,&p.organization_id,&i.project,
                     TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
                     Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes}).await
+            }).await
+        }));
+    ::mcp::register(::mcp::Tool::new("read_process_output", "Read a bounded UTF-8 page from your own durable fixed-process receipt. Pending jobs have no output; this is not live terminal access.")
+        .text("organization_id", "Organization UUID")
+        .text("project_id", "Resolved project UUID")
+        .text("job_id", "Process request UUID")
+        .argument("stream", json!({"type":"string","enum":["stdout","stderr"]}), true)
+        .argument("cursor", json!({"type":"integer","minimum":0,"maximum":32768}), false)
+        .argument("max_bytes", json!({"type":"integer","minimum":4,"maximum":4096}), false)
+        .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).idempotent().closed_world()
+        .handle_with(|i: OutputInput| async move {
+            scoped("process.request", async |p| {
+                read_process_output::execute(scope(&p, &i.organization_id)?, &p.organization_id, &i.project_id,
+                    &i.job_id, i.stream, i.cursor, i.max_bytes.unwrap_or(4096)).await
             }).await
         }));
     ::mcp::register(::mcp::Tool::new("list_processes","List at most 100 own process requests in a granted project. This is not a host process list.")

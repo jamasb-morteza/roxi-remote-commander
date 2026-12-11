@@ -303,11 +303,16 @@ fn register_tools(mutation: bool) {
         .meta(crate::mcp::oauth_http::tool_metadata("jobs.read"))
         .handle_with(|i: JobInput| async move {
             scoped("jobs.read", async |p| {
-                get_project_job::result(
+                let can_read_process = ::mcp::caller().is_some_and(|c| c.can("process.request"))
+                    && principal("process.request").await.is_ok_and(|process| {
+                        process.actor_id == p.actor_id && process.organization_id == p.organization_id
+                    });
+                get_project_job::mcp_result(
                     scope(&p, &i.organization_id)?,
                     &p.organization_id,
                     &i.project_id,
                     &i.job_id,
+                    can_read_process,
                 )
                 .await
             })
@@ -351,6 +356,7 @@ fn register_tools(mutation: bool) {
             "move",
             "start_process",
             "list_processes",
+            "read_process_output",
         ]);
     }
     ::mcp::endpoint(::mcp::Endpoint::new("projects")

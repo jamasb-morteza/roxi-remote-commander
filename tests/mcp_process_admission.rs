@@ -185,6 +185,7 @@ async fn process_admission_has_separate_authority_and_no_dispatch(app: Applicati
         [
             "start_process",
             "list_processes",
+            "read_process_output",
             "get_job_status",
             "get_job_result",
             "cancel_job"
@@ -207,7 +208,7 @@ async fn process_admission_has_separate_authority_and_no_dispatch(app: Applicati
             .iter()
             .any(|t| matches!(
                 t["name"].as_str(),
-                Some("start_process" | "list_processes" | "write_file")
+                Some("start_process" | "list_processes" | "read_process_output" | "write_file")
             ))
     );
     assert_eq!(request_quota::own_usage(owner.id, &o).await?.used, before);
@@ -226,6 +227,21 @@ async fn process_admission_has_separate_authority_and_no_dispatch(app: Applicati
     denied(&call(&process, "start_process", changed).await);
     assert_eq!(request_quota::own_usage(owner.id, &o).await?.used, before + 1);
     let status_args = json!({"organization_id":o,"project_id":p,"job_id":job});
+    let output_args = json!({"organization_id":o,"project_id":p,"job_id":job,"stream":"stdout","max_bytes":8});
+    let pending = call(&process, "read_process_output", output_args.clone()).await.json();
+    let pending = &pending["result"]["structuredContent"];
+    assert_eq!(pending["state"], "pending_approval");
+    assert_eq!(pending["available"], false);
+    assert_eq!(pending["eof"], false);
+    assert!(pending["next_cursor"].is_null());
+    denied(&call(&sibling_token, "read_process_output", output_args.clone()).await);
+    denied(&call(&ordinary, "read_process_output", output_args.clone()).await);
+    let ordinary_result = app
+        .post("/api/mcp/projects")
+        .header("authorization", format!("Bearer {ordinary}"))
+        .json(rpc("get_job_result", status_args.clone()))
+        .await;
+    denied(&ordinary_result);
     let list_args = json!({"organization_id":o,"project_id":p});
     let listed = call(&process, "list_processes", list_args.clone()).await.json();
     assert_eq!(listed["result"]["structuredContent"]["execution_enabled"], false);
@@ -270,6 +286,7 @@ async fn process_admission_has_separate_authority_and_no_dispatch(app: Applicati
     // Downgrading the current grant denies even existing process metadata.
     manage_grant::set(owner.id, &o, &p, &b, &owner.id.to_string(), "read").await?;
     denied(&call(&process, "get_job_status", status_args.clone()).await);
+    denied(&call(&process, "read_process_output", output_args).await);
     assert!(get_project_job::status(owner.id, &o, &p, &job).await.is_err());
     assert_eq!(
         call(&process, "list_processes", list_args.clone()).await.json()["result"]["structuredContent"]["requests"]

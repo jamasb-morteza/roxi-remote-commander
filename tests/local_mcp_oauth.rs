@@ -737,17 +737,21 @@ async fn process_oauth_scope_is_explicit_and_pending_only(app: Application) -> l
         r.json()["result"]["tools"].clone()
     };
     for token in [&ordinary, &without_scope] {
-        assert!(
-            !tools(token)
-                .await
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| matches!(t["name"].as_str(), Some("start_process" | "list_processes")))
-        );
+        assert!(!tools(token).await.as_array().unwrap().iter().any(|t| matches!(
+            t["name"].as_str(),
+            Some("start_process" | "list_processes" | "read_process_output")
+        )));
     }
     let names = tools(&with_scope).await;
-    assert_eq!(names.as_array().unwrap().len(), 11);
+    assert_eq!(names.as_array().unwrap().len(), 12);
+    assert!(
+        names
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "read_process_output"
+                && t["securitySchemes"][0]["scopes"] == json!(["projects.read", "process.request"]))
+    );
     assert!(names.as_array().unwrap().iter().any(|t| t["name"] == "start_process"
         && t["securitySchemes"][0]["scopes"] == json!(["projects.read", "process.request"])));
     assert!(!names.as_array().unwrap().iter().any(|t| t["name"] == "write_file"));

@@ -4871,6 +4871,28 @@ async fn process_oauth_fixture(
     assert_eq!(r["status"]["state"], "succeeded");
     assert_eq!(r["receipt"]["stdout"], "workspace_probe_v1: ready\n");
     assert_eq!(r["receipt"]["truncated"], false);
+    let output_args = |cursor: u32| json!({"organization_id":org,"project_id":project,"job_id":first,"stream":"stdout","cursor":cursor,"max_bytes":8});
+    let mut offset = 0;
+    let mut bytes = String::new();
+    loop {
+        let reply = call("read_process_output", output_args(offset)).await;
+        let page = &reply["result"]["structuredContent"];
+        assert_eq!(page["state"], "succeeded", "{reply}");
+        assert_eq!(page["available"], true);
+        let chunk = page["data"].as_str().unwrap();
+        assert!(chunk.len() <= 8);
+        bytes.push_str(chunk);
+        if page["eof"] == true {
+            assert!(page["next_cursor"].is_null());
+            break;
+        }
+        let next = page["next_cursor"].as_u64().unwrap() as u32;
+        assert!(next > offset);
+        offset = next;
+    }
+    assert_eq!(bytes, "workspace_probe_v1: ready\n");
+    let invalid = call("read_process_output", output_args(1000)).await;
+    assert!(invalid["result"]["isError"] == true || !invalid["error"].is_null());
     let mut session = connect().await;
     let finished = session.offer(first).await.unwrap();
     assert!(session.claim(owner.store(), &finished).await.is_err());
