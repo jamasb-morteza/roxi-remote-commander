@@ -47,6 +47,7 @@ debug = false
 
 [features]
 qa-mutation-faults = ["mcp-for-laravel-rust"]
+qa-restricted-runtime = ["local-mcp-oauth", "qa-mutation-faults"]
 mcp-for-laravel-rust = ["dep:mcp-for-laravel-rust", "dep:reqwest"]
 local-mcp-oauth = ["mcp-for-laravel-rust", "dep:laravel-rust-oauth", "dep:laravel-rust-api-tokens", "dep:form_urlencoded"]
 

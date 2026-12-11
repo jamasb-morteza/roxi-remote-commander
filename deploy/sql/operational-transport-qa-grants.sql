@@ -1,7 +1,10 @@
 -- QA only. Separate non-login execution role; never alter production heartbeat role.
 \set ON_ERROR_STOP on
 SELECT current_database()='roxi_remote_commander_operational_qa'
- AND current_setting('listen_addresses')='' AND current_setting('port')='55439' AS correct_db \gset
+ AND inet_server_addr() IS NULL AND (
+   (current_setting('listen_addresses')='' AND current_setting('port')='55439')
+   OR (current_setting('listen_addresses')='127.0.0.1' AND current_setting('port')='55440')
+ ) AS correct_db \gset
 \if :correct_db
 \else
 \echo 'Wrong isolated operational QA database; no changes made.'

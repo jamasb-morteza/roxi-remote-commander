@@ -152,7 +152,13 @@ async fn connection(socket: TcpStream, tls: TlsAcceptor, issuer: Arc<NativeIssue
             async move {
                 let resp = match route(req, &issuer, peer.as_deref()).await {
                     Ok(value) => response(200, value),
-                    Err(e) => response(e.status().as_u16(), serde_json::json!({"error":"request rejected"})),
+                    Err(e) => {
+                        #[cfg(feature = "qa-restricted-runtime")]
+                        if laravel::db::manager().default_connection_name() == "qa_issuer" {
+                            eprintln!("QA issuer rejected: {e:#}");
+                        }
+                        response(e.status().as_u16(), serde_json::json!({"error":"request rejected"}))
+                    }
                 };
                 Ok::<_, Infallible>(resp)
             }

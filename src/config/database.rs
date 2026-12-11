@@ -16,6 +16,19 @@ fn is_isolated_test_url(url: &str) -> bool {
         )
 }
 
+fn staged_test_url(env: &Env, url: &str) -> bool {
+    cfg!(feature = "qa-restricted-runtime")
+        && env.get::<String>("ROXI_QA_RESTRICTED_RUNTIME").as_deref() == Some("1")
+        && url
+            .strip_prefix("postgres://roxi_test:")
+            .and_then(|s| s.split_once('@'))
+            .is_some_and(|(password, target)| {
+                password.len() >= 32
+                    && password.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && target == "127.0.0.1:55440/roxi_remote_commander_operational_qa"
+            })
+}
+
 #[config::section]
 fn database(env: &Env) -> Database {
     let connection = env.get::<String>("DB_CONNECTION").unwrap_or_else(|| "postgres".into());
@@ -23,7 +36,7 @@ fn database(env: &Env) -> Database {
     if env.get::<String>("APP_ENV").as_deref() == Some("testing") {
         let url = env.get::<String>("DATABASE_URL").unwrap_or_default();
         assert!(
-            is_isolated_test_url(&url),
+            is_isolated_test_url(&url) || staged_test_url(env, &url),
             "Testing requires the isolated Roxi test database and role"
         );
         assert!(

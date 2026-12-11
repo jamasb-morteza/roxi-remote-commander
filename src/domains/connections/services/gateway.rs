@@ -217,6 +217,52 @@ pub async fn serve_mtls_process_fault_pilot(
     )
     .await
 }
+// Only the explicitly selected QA listener can switch the job connection.
+#[cfg(feature = "qa-restricted-runtime")]
+tokio::task_local! { static RESTRICTED_JOBS: (); }
+
+#[cfg(feature = "qa-restricted-runtime")]
+pub async fn serve_restricted_qa(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+    faults: Arc<MutationFaults>,
+) -> io::Result<()> {
+    use laravel::db;
+    let refused = || io::Error::new(io::ErrorKind::PermissionDenied, "restricted QA identity required");
+    if !crate::mcp::local_oauth::enabled() || !listener.local_addr()?.ip().is_loopback() {
+        return Err(refused());
+    }
+    for (name, role) in [
+        ("qa_gateway", "roxi_qa_gateway"),
+        ("qa_jobs", "roxi_operational_transport"),
+    ] {
+        let connection = db::connection(name).map_err(|_| refused())?;
+        let valid = db::query!(connection, "SELECT current_user={role} AND current_database()='roxi_remote_commander_operational_qa' AND inet_server_port()=55440 AND NOT EXISTS(SELECT 1 FROM pg_roles WHERE rolname=current_user AND (rolsuper OR rolcreaterole OR rolcreatedb OR rolbypassrls))")
+            .scalar::<bool>().await.map_err(|_| refused())?.unwrap_or(false);
+        if !valid {
+            return Err(refused());
+        }
+    }
+    db::using_connection(
+        "qa_gateway",
+        RESTRICTED_JOBS.scope(
+            (),
+            serve_mtls_process_fault_pilot(listener, roots, server_chain, server_key, faults),
+        ),
+    )
+    .await
+}
+
+async fn job_database<F: std::future::Future>(future: F) -> F::Output {
+    #[cfg(feature = "qa-restricted-runtime")]
+    if RESTRICTED_JOBS.try_with(|_| ()).is_ok() {
+        return laravel::db::using_connection("qa_jobs", future).await;
+    }
+    future.await
+}
+
 #[cfg(feature = "qa-mutation-faults")]
 pub async fn serve_mtls_mutation_fault_pilot(
     listener: TcpListener,
@@ -401,7 +447,14 @@ async fn handle_connection(
             None => open_session::execute(&token).await,
         }
     };
-    let Ok(Ok(session)) = timeout(IO_TIMEOUT, auth).await else {
+    let auth_result = timeout(IO_TIMEOUT, auth).await;
+    #[cfg(feature = "qa-restricted-runtime")]
+    if RESTRICTED_JOBS.try_with(|_| ()).is_ok() {
+        if let Ok(Err(ref error)) = auth_result {
+            eprintln!("QA gateway auth rejected: {error:#}");
+        }
+    }
+    let Ok(Ok(session)) = auth_result else {
         let _ = timeout(IO_TIMEOUT, socket.close(None)).await;
         return;
     };
@@ -500,9 +553,14 @@ async fn run_session(
                         Some(MutationFault::StallCheck|MutationFault::StallProcessPoll)=>{tokio::time::sleep(Duration::from_secs(3)).await;},
                         _=>{}
                     }
-                    let result=match timeout(IO_TIMEOUT,crate::domains::jobs::actions::managed_process::execute(s,peer,req.command)).await{
+                    let result=match timeout(IO_TIMEOUT,job_database(crate::domains::jobs::actions::managed_process::execute(s,peer,req.command))).await{
                         Ok(Ok(outcome))=>outcome,
-                        Ok(Err(_))=>Outcome::Rejected,
+                        Ok(Err(error))=>{
+                            #[cfg(feature="qa-restricted-runtime")]
+                            if RESTRICTED_JOBS.try_with(|_| ()).is_ok() { eprintln!("Restricted QA job rejected: {error:#}"); }
+                            let _ = error;
+                            Outcome::Rejected
+                        },
                         Err(_)=>return "transport_error",
                     };
                     #[cfg(feature="qa-mutation-faults")]
@@ -541,9 +599,14 @@ async fn run_session(
                         Some(MutationFault::StallCheck)=>{tokio::time::sleep(Duration::from_secs(3)).await;},
                         _=>{}
                     }
-                    let result=match timeout(IO_TIMEOUT,crate::domains::jobs::actions::managed_mutation::execute(s,peer,req.command)).await {
+                    let result=match timeout(IO_TIMEOUT,job_database(crate::domains::jobs::actions::managed_mutation::execute(s,peer,req.command))).await {
                         Ok(Ok(outcome))=>outcome,
-                        Ok(Err(_))=>Outcome::Rejected,
+                        Ok(Err(error))=>{
+                            #[cfg(feature="qa-restricted-runtime")]
+                            if RESTRICTED_JOBS.try_with(|_| ()).is_ok() { eprintln!("Restricted QA job rejected: {error:#}"); }
+                            let _ = error;
+                            Outcome::Rejected
+                        },
                         Err(_)=>return "transport_error",
                     };
                     if matches!((&fault,&result),
@@ -565,9 +628,14 @@ async fn run_session(
                         return "protocol_error";
                     }
                     read_sequence=req.sequence;
-                    let result=match timeout(IO_TIMEOUT,crate::domains::jobs::actions::managed_read::execute(s,peer,req.command)).await {
+                    let result=match timeout(IO_TIMEOUT,job_database(crate::domains::jobs::actions::managed_read::execute(s,peer,req.command))).await {
                         Ok(Ok(outcome))=>outcome,
-                        Ok(Err(_))=>Outcome::Rejected,
+                        Ok(Err(error))=>{
+                            #[cfg(feature="qa-restricted-runtime")]
+                            if RESTRICTED_JOBS.try_with(|_| ()).is_ok() { eprintln!("Restricted QA job rejected: {error:#}"); }
+                            let _ = error;
+                            Outcome::Rejected
+                        },
                         Err(_)=>return "transport_error",
                     };
                     let reply=Reply{session_id,generation,sequence:read_sequence,request_id:req.request_id,result};

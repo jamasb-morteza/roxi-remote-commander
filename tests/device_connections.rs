@@ -1693,7 +1693,20 @@ async fn native_profile_csr_mtls_rotation_joins_real_gateway(_app: Application) 
 
 #[cfg(feature = "mcp-for-laravel-rust")]
 fn isolated_mcp_read_app() -> Application {
-    let builder = app::testing::configure().with_envs([
+    let builder = if cfg!(feature = "qa-restricted-runtime")
+        && std::env::var("ROXI_QA_RESTRICTED_RUNTIME").as_deref() == Ok("1")
+    {
+        app::configure()
+            .for_testing(env!("CARGO_MANIFEST_DIR"))
+            .with_env(
+                "DATABASE_URL",
+                std::env::var("ROXI_QA_OWNER_URL").expect("isolated owner URL"),
+            )
+            .with_env("ROXI_QA_RESTRICTED_RUNTIME", "1")
+    } else {
+        app::testing::configure()
+    };
+    let builder = builder.with_envs([
         ("MCP_HTTP", "true"),
         ("MCP_ALLOW_WRITES", "true"),
         ("MCP_TOKEN", ""),
@@ -1882,12 +1895,22 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     let wss = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = wss.local_addr().unwrap();
     let gateway_origin = format!("https://localhost:{}", addr.port());
-    let http = laravel::task::spawn(issuer_http::serve(
-        listener,
-        signer.clone(),
-        server_chain(),
-        server_key(),
-    ));
+    #[cfg(feature = "qa-restricted-runtime")]
+    let restricted = std::env::var("ROXI_QA_RESTRICTED_RUNTIME").as_deref() == Ok("1");
+    #[cfg(not(feature = "qa-restricted-runtime"))]
+    let restricted = false;
+    #[cfg(feature = "qa-restricted-runtime")]
+    if restricted {
+        restricted_runtime_connections(&app).await?;
+    }
+    let issuer_future = issuer_http::serve(listener, signer.clone(), server_chain(), server_key());
+    let http = laravel::task::spawn(async move {
+        if restricted {
+            laravel::db::using_connection("qa_issuer", issuer_future).await
+        } else {
+            issuer_future.await
+        }
+    });
     let mutation_qa = std::env::var_os("ROXI_QA_MANAGED_MUTATION").is_some();
     #[cfg(feature = "mcp-for-laravel-rust")]
     let faults = Arc::new(gateway::MutationFaults::default());
@@ -1896,7 +1919,22 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         let fault_listener = mutation_qa && std::env::var_os("ROXI_QA_LOCAL_OAUTH_MUTATION").is_some();
         #[cfg(not(feature = "qa-mutation-faults"))]
         let fault_listener = false;
-        if std::env::var_os("ROXI_QA_PROCESS_RECOVERY").is_some() {
+        if restricted {
+            #[cfg(feature = "qa-restricted-runtime")]
+            {
+                laravel::task::spawn(gateway::serve_restricted_qa(
+                    wss,
+                    signer.roots(),
+                    server_chain(),
+                    server_key(),
+                    faults.clone(),
+                ))
+            }
+            #[cfg(not(feature = "qa-restricted-runtime"))]
+            {
+                unreachable!()
+            }
+        } else if std::env::var_os("ROXI_QA_PROCESS_RECOVERY").is_some() {
             #[cfg(all(feature = "local-mcp-oauth", feature = "qa-mutation-faults"))]
             {
                 laravel::task::spawn(gateway::serve_mtls_process_fault_pilot(
@@ -6670,7 +6708,7 @@ async fn executable_process_fixture(
     write!(make, "\n.PHONY: managed_hold managed_noisy\nmanaged_hold:\n\t@/bin/busybox echo HOLD_READY\n\t@/bin/busybox sleep 30\nmanaged_noisy:\n\t@/bin/busybox head -c 10000 /dev/zero | /bin/busybox tr '\\000' x\n\t@/bin/busybox printf 'سلام\\n' >&2\n").unwrap();
     drop(make);
     let (entry, argv) = match mode {
-        "executable_live" => ("/usr/bin/make", vec!["build", "test"]),
+        "executable_live" | "executable_legacy" => ("/usr/bin/make", vec!["build", "test"]),
         "executable_git" => ("/usr/bin/git", vec!["log", "-1", "--format=%s"]),
         "executable_fail" => ("/usr/bin/make", vec!["fail"]),
         "executable_stop" | "executable_crash" => ("/usr/bin/make", vec!["managed_hold"]),
@@ -6839,6 +6877,63 @@ async fn executable_process_fixture(
             let _ = self.0.kill();
             let _ = self.0.wait();
         }
+    }
+    #[cfg(feature = "qa-restricted-runtime")]
+    if mode == "executable_legacy" {
+        // Actual archived pre-executable Agent, never a simulated protocol.
+        let legacy = std::env::var("ROXI_QA_LEGACY_AGENT_BINARY").expect("explicit archived Agent");
+        assert!(
+            !state
+                .join("profiles")
+                .join(profile.to_string())
+                .join("process-journal.sqlite")
+                .exists(),
+            "old Agent must not open a newer journal"
+        );
+        let mut old = CrashChild(
+            std::process::Command::new(legacy)
+                .arg("daemon-process-pilot-isolated")
+                .arg(state)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        ready().await;
+        assert!(
+            local(Process::Inspect {
+                profile_id: profile,
+                job_id: id,
+                root: root.to_str().unwrap().into()
+            })
+            .await
+            .ok
+        );
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let status = local(Process::Status { profile_id: profile }).await.data.unwrap();
+                assert_ne!(status["state"], "awaiting_consent", "old Agent accepted new operation");
+                if status["state"] == "rejected" {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap();
+        old.0.kill().unwrap();
+        old.0.wait().unwrap();
+        let before = get_project_job::status(actor.id, org, project, &id.to_string()).await?;
+        assert_eq!(before.state, "pending_approval");
+        let id_text = id.to_string();
+        assert_eq!(
+            db::query!("SELECT count(*) FROM remote_job_intent_events WHERE intent_id=CAST({id_text} AS uuid)")
+                .scalar::<i64>()
+                .await?,
+            Some(1)
+        );
+        println!("Actual legacy Agent rejects new executable offer before claim; upgrade can proceed");
     }
     let mut child = if mode == "executable_crash" {
         Some(CrashChild(
@@ -7106,7 +7201,7 @@ async fn executable_process_fixture(
         assert_eq!(hub.stdout, receipt.stdout);
         assert_eq!(hub.stderr, receipt.stderr);
         match mode {
-            "executable_live" => {
+            "executable_live" | "executable_legacy" => {
                 assert!(
                     hub.stdout.contains("BUILD_OK")
                         && hub.stdout.contains("COMPILED_OK")
@@ -7163,5 +7258,84 @@ async fn executable_process_fixture(
     println!(
         "Actual managed executable acceptance: {mode}, local approval, signed GO, scoped result, exact quota, restart/reconcile and sandbox cleanup"
     );
+    Ok(())
+}
+
+#[cfg(feature = "qa-restricted-runtime")]
+async fn restricted_runtime_connections(app: &Application) -> laravel::Result<()> {
+    use laravel::config::database::ConnectionConfig;
+    let manager = app.resolve::<db::DatabaseManager>().await;
+    let target = db::query!("SELECT current_database() || '|' || current_user || '|' || inet_server_port()")
+        .scalar::<String>()
+        .await?;
+    assert_eq!(
+        target.as_deref(),
+        Some("roxi_remote_commander_operational_qa|roxi_test|55440")
+    );
+    for (name, role, env) in [
+        ("qa_issuer", "roxi_qa_issuer", "ROXI_QA_ISSUER_URL"),
+        ("qa_gateway", "roxi_qa_gateway", "ROXI_QA_GATEWAY_URL"),
+        ("qa_jobs", "roxi_operational_transport", "ROXI_QA_JOBS_URL"),
+    ] {
+        let url = std::env::var(env).expect("isolated runtime URL");
+        let prefix = format!("postgres://{role}:");
+        assert!(
+            url.strip_prefix(&prefix)
+                .and_then(|s| s.split_once('@'))
+                .is_some_and(|(p, t)| p.len() >= 32
+                    && p.bytes().all(|b| b.is_ascii_alphanumeric())
+                    && t == "127.0.0.1:55440/roxi_remote_commander_operational_qa")
+        );
+        manager.add_connection(name, ConnectionConfig::new(url).max_connections(4));
+        let c = db::connection(name)?;
+        assert_eq!(
+            db::query!(c, "SELECT current_user::text")
+                .scalar::<String>()
+                .await?
+                .as_deref(),
+            Some(role)
+        );
+        assert_eq!(
+            db::query!(c, "SELECT current_database()::text")
+                .scalar::<String>()
+                .await?
+                .as_deref(),
+            Some("roxi_remote_commander_operational_qa")
+        );
+        assert!(
+            db::query!(c, "SELECT password FROM users LIMIT 1")
+                .scalar::<String>()
+                .await
+                .is_err()
+        );
+        assert!(
+            db::query!(c, "SELECT secret_hash FROM api_tokens LIMIT 1")
+                .scalar::<String>()
+                .await
+                .is_err()
+        );
+        assert!(
+            db::query!(c, "UPDATE workspace_grants SET capability='execute' WHERE false")
+                .update()
+                .await
+                .is_err()
+        );
+        if name != "qa_jobs" {
+            assert!(
+                db::query!(c, "SELECT id FROM remote_job_intents LIMIT 1")
+                    .scalar::<String>()
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert!(
+                db::query!(c, "SELECT token_digest FROM device_credentials LIMIT 1")
+                    .scalar::<String>()
+                    .await
+                    .is_err()
+            );
+        }
+        println!("Restricted runtime connection verified: {role}");
+    }
     Ok(())
 }
