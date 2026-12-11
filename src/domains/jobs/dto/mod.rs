@@ -9,3 +9,5 @@ pub mod read_lease;
 pub mod managed_mutation;
 
 pub mod process;
+
+pub mod managed_process;

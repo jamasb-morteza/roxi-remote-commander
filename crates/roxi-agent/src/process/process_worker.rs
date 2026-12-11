@@ -91,6 +91,9 @@ impl NativeProcessBackend {
         backend.identity()?;
         Ok(backend)
     }
+    pub(crate) fn fence(&self) {
+        self.fenced.store(true, Ordering::Release);
+    }
     pub(crate) fn identity(&self) -> Result<ExecutableIdentity> {
         read_worker::verify_binary(&self.binary)?;
         ExecutableIdentity::from_metadata(&self.binary, &std::fs::metadata(&self.binary)?)
@@ -269,7 +272,7 @@ fn probe_receipt(output: u32) -> Receipt {
         truncated,
     }
 }
-fn terminal(state: TerminalState, reason: &str, output: u32) -> Receipt {
+pub(crate) fn terminal(state: TerminalState, reason: &str, output: u32) -> Receipt {
     let (stderr, truncated) = bounded(reason, output);
     Receipt {
         state,

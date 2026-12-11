@@ -134,7 +134,8 @@ pub(super) async fn connect_session(
         .await
         .map_err(|_| Error::Transport)?
         .map_err(|_| Error::Transport)?;
-    if protocol == "roxi.device.mutation.v1" && !tcp.peer_addr()?.ip().is_loopback() {
+    if matches!(protocol, "roxi.device.mutation.v1" | "roxi.device.process.v1") && !tcp.peer_addr()?.ip().is_loopback()
+    {
         return Err(Error::Authentication);
     }
     let tls = timeout(

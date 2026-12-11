@@ -356,6 +356,6 @@ fn register_tools(mutation: bool) {
     ::mcp::endpoint(::mcp::Endpoint::new("projects")
         .only(tools)
         .requires("projects.read")
-        .instructions(if mutation{"Isolated project pilot; explicit write/process scopes and local consent required. Process requests are pending-only. No production execution or arbitrary terminal."}
+        .instructions(if mutation{"Isolated project pilot; explicit write/process scopes and local consent required. Process submissions require independent native Runner consent. No production execution or arbitrary terminal."}
             else{"Isolated project read/search pilot. Local consent is mandatory. No filesystem mutation or terminal."}));
 }

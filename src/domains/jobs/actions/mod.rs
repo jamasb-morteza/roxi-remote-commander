@@ -14,3 +14,6 @@ pub mod get_project_job;
 pub mod managed_mutation;
 
 pub mod list_process_intents;
+
+#[cfg(feature = "local-mcp-oauth")]
+pub mod managed_process;

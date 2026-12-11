@@ -102,7 +102,7 @@ fn refusal(status: StatusCode) -> ErrorResponse {
 
 /// Only an ephemeral loopback Testing listener may serve this transport prototype.
 pub async fn serve(listener: TcpListener, tls: TlsAcceptor) -> io::Result<()> {
-    serve_inner(listener, tls, false, false, false, None).await
+    serve_inner(listener, tls, false, false, false, false, None).await
 }
 
 /// Mutual TLS is mandatory here. Construct the verifier ourselves, so a caller cannot
@@ -114,7 +114,7 @@ pub async fn serve_mtls(
     server_chain: Vec<CertificateDer<'static>>,
     server_key: PrivateKeyDer<'static>,
 ) -> io::Result<()> {
-    serve_mtls_inner(listener, roots, server_chain, server_key, false, false, None).await
+    serve_mtls_inner(listener, roots, server_chain, server_key, false, false, false, None).await
 }
 
 /// Explicit test-only listener. Production does not advertise the read lane.
@@ -127,7 +127,7 @@ pub async fn serve_mtls_read_pilot(
     if laravel::config().app.env.as_str() != "testing" {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "read pilot disabled"));
     }
-    serve_mtls_inner(listener, roots, server_chain, server_key, true, false, None).await
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, false, false, None).await
 }
 /// Explicit isolated mutation acceptance listener; never selected by production CLI.
 pub async fn serve_mtls_mutation_pilot(
@@ -142,7 +142,24 @@ pub async fn serve_mtls_mutation_pilot(
             "mutation pilot disabled",
         ));
     }
-    serve_mtls_inner(listener, roots, server_chain, server_key, true, true, None).await
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, true, false, None).await
+}
+/// Only an explicitly configured first-party OAuth test listener can select
+/// this process lane. Production continues to negotiate heartbeat only.
+#[cfg(feature = "local-mcp-oauth")]
+pub async fn serve_mtls_process_pilot(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+) -> io::Result<()> {
+    if !crate::mcp::local_oauth::enabled() || !listener.local_addr()?.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "process pilot disabled",
+        ));
+    }
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, false, true, None).await
 }
 #[cfg(feature = "qa-mutation-faults")]
 pub async fn serve_mtls_mutation_fault_pilot(
@@ -155,7 +172,17 @@ pub async fn serve_mtls_mutation_fault_pilot(
     if laravel::config().app.env.as_str() != "testing" || !listener.local_addr()?.ip().is_loopback() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "fault pilot disabled"));
     }
-    serve_mtls_inner(listener, roots, server_chain, server_key, true, true, Some(faults)).await
+    serve_mtls_inner(
+        listener,
+        roots,
+        server_chain,
+        server_key,
+        true,
+        true,
+        false,
+        Some(faults),
+    )
+    .await
 }
 #[allow(deprecated)]
 async fn serve_mtls_inner(
@@ -165,6 +192,7 @@ async fn serve_mtls_inner(
     server_key: PrivateKeyDer<'static>,
     read_pilot: bool,
     mutation_pilot: bool,
+    process_pilot: bool,
     faults: Option<Arc<MutationFaults>>,
 ) -> io::Result<()> {
     let invalid = |_| io::Error::new(io::ErrorKind::InvalidInput, "invalid mTLS configuration");
@@ -186,6 +214,7 @@ async fn serve_mtls_inner(
         true,
         read_pilot,
         mutation_pilot,
+        process_pilot,
         faults,
     )
     .await
@@ -197,6 +226,7 @@ async fn serve_inner(
     require_certificate: bool,
     read_pilot: bool,
     mutation_pilot: bool,
+    process_pilot: bool,
     faults: Option<Arc<MutationFaults>>,
 ) -> io::Result<()> {
     if !(laravel::config().app.env.as_str() == "testing"
@@ -213,7 +243,7 @@ async fn serve_inner(
         tokio::select! {
          accepted=listener.accept(), if connections.len()<MAX_CONNECTIONS=>{
           let (stream,peer)=accepted?;
-          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone(),require_certificate,read_pilot,mutation_pilot,faults.clone()));}
+          if peer.ip().is_loopback(){connections.push(handle_connection(stream,tls.clone(),require_certificate,read_pilot,mutation_pilot,process_pilot,faults.clone()));}
          },
          _=connections.next(), if !connections.is_empty()=>{},
         }
@@ -225,6 +255,7 @@ async fn handle_connection(
     require_certificate: bool,
     read_pilot: bool,
     mutation_pilot: bool,
+    process_pilot: bool,
     faults: Option<Arc<MutationFaults>>,
 ) {
     let Ok(Ok(stream)) = timeout(IO_TIMEOUT, tls.accept(stream)).await else {
@@ -246,6 +277,7 @@ async fn handle_connection(
     let mut token = None;
     let mut negotiated_read = false;
     let mut negotiated_mutation = false;
+    let mut negotiated_process = false;
     let config = WebSocketConfig::default()
         .read_buffer_size(4096)
         .write_buffer_size(4096)
@@ -267,7 +299,8 @@ async fn handle_connection(
             negotiated_read = read_pilot && fingerprint.is_some() && protocol == Some("roxi.device.read.v1");
             negotiated_mutation =
                 mutation_pilot && fingerprint.is_some() && protocol == Some("roxi.device.mutation.v1");
-            if protocol != Some(SUBPROTOCOL) && !negotiated_read && !negotiated_mutation {
+            negotiated_process = process_pilot && fingerprint.is_some() && protocol == Some("roxi.device.process.v1");
+            if protocol != Some(SUBPROTOCOL) && !negotiated_read && !negotiated_mutation && !negotiated_process {
                 return Err(refusal(StatusCode::BAD_REQUEST));
             }
             let Some(value) = req
@@ -287,7 +320,9 @@ async fn handle_connection(
             token = Some(value.to_owned());
             resp.headers_mut().insert(
                 "sec-websocket-protocol",
-                HeaderValue::from_static(if negotiated_mutation {
+                HeaderValue::from_static(if negotiated_process {
+                    "roxi.device.process.v1"
+                } else if negotiated_mutation {
                     "roxi.device.mutation.v1"
                 } else if negotiated_read {
                     "roxi.device.read.v1"
@@ -325,6 +360,11 @@ async fn handle_connection(
         } else {
             None
         },
+        if negotiated_process {
+            fingerprint.as_deref()
+        } else {
+            None
+        },
         faults,
     )
     .await;
@@ -337,6 +377,7 @@ async fn run_session(
     s: &SessionIdentity,
     read_peer: Option<&str>,
     mutation_peer: Option<&str>,
+    _process_peer: Option<&str>,
     faults: Option<Arc<MutationFaults>>,
 ) -> &'static str {
     let Ok(session_id) = Uuid::parse_str(&s.session_id) else {
@@ -383,6 +424,26 @@ async fn run_session(
           match incoming {
            Some(Ok(Message::Text(text)))=>{
             if !fence.is_online(Instant::now()){return "timeout";}
+            #[cfg(feature="local-mcp-oauth")]
+            if let Some(peer)=_process_peer {
+                use crate::domains::jobs::dto::managed_process::{Request,Reply,Outcome};
+                if let Ok(req)=serde_json::from_str::<Request>(&text) {
+                    if req.session_id!=session_id || req.generation!=generation || req.request_id.is_nil()
+                        || read_sequence.checked_add(1)!=Some(req.sequence) || fence.last_sequence()==0 {
+                        return "protocol_error";
+                    }
+                    read_sequence=req.sequence;
+                    let result=match timeout(IO_TIMEOUT,crate::domains::jobs::actions::managed_process::execute(s,peer,req.command)).await{
+                        Ok(Ok(outcome))=>outcome,
+                        Ok(Err(_))=>Outcome::Rejected,
+                        Err(_)=>return "transport_error",
+                    };
+                    let reply=Reply{session_id,generation,sequence:read_sequence,request_id:req.request_id,result};
+                    let Ok(reply)=serde_json::to_string(&reply) else{return "protocol_error"};
+                    if reply.len()>MAX_FRAME_BYTES || !matches!(timeout(IO_TIMEOUT,socket.send(Message::Text(reply.into()))).await,Ok(Ok(()))){return "transport_error";}
+                    continue;
+                }
+            }
             if let Some(peer)=mutation_peer {
                 use crate::domains::jobs::dto::managed_mutation::{Request,Reply,Outcome};
                 if let Ok(req)=serde_json::from_str::<Request>(&text) {

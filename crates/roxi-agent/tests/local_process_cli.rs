@@ -18,3 +18,21 @@ fn local_process_cli_requires_interactive_approval_before_opening_store() {
     assert!(!state.exists());
     assert!(String::from_utf8_lossy(&result.stderr).contains("authentication rejected"));
 }
+
+#[test]
+fn managed_process_cli_requires_interactive_approval_before_opening_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("not-created");
+    let id = uuid::Uuid::new_v4().to_string();
+    let result = Command::new(env!("CARGO_BIN_EXE_roxi-agent"))
+        .arg("run-managed-process")
+        .arg(&state)
+        .args([&id, &id])
+        .arg(tmp.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!state.exists());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("authentication rejected"));
+}

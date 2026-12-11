@@ -1729,7 +1729,9 @@ fn isolated_mcp_read_app() -> Application {
 
 #[cfg(feature = "mcp-for-laravel-rust")]
 fn local_oauth_qa() -> bool {
-    cfg!(feature = "local-mcp-oauth") && std::env::var_os("ROXI_QA_LOCAL_OAUTH_MUTATION").is_some()
+    cfg!(feature = "local-mcp-oauth")
+        && (std::env::var_os("ROXI_QA_LOCAL_OAUTH_MUTATION").is_some()
+            || std::env::var_os("ROXI_QA_PROCESS_ONLY").is_some())
 }
 
 #[cfg_attr(feature="mcp-for-laravel-rust",laravel::test(app=isolated_mcp_read_app))]
@@ -1894,7 +1896,21 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         let fault_listener = mutation_qa && std::env::var_os("ROXI_QA_LOCAL_OAUTH_MUTATION").is_some();
         #[cfg(not(feature = "qa-mutation-faults"))]
         let fault_listener = false;
-        if fault_listener {
+        if std::env::var_os("ROXI_QA_PROCESS_ONLY").is_some() {
+            #[cfg(feature = "local-mcp-oauth")]
+            {
+                laravel::task::spawn(gateway::serve_mtls_process_pilot(
+                    wss,
+                    signer.roots(),
+                    server_chain(),
+                    server_key(),
+                ))
+            }
+            #[cfg(not(feature = "local-mcp-oauth"))]
+            {
+                panic!("process QA requires local OAuth")
+            }
+        } else if fault_listener {
             #[cfg(feature = "qa-mutation-faults")]
             {
                 laravel::task::spawn(gateway::serve_mtls_mutation_fault_pilot(
@@ -2153,6 +2169,31 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     #[cfg(feature = "mcp-for-laravel-rust")]
     {
         Box::pin(setup_mcp_machine_context(&a, &org, &pa, &pb, da, device_b)).await?;
+        #[cfg(feature = "local-mcp-oauth")]
+        if std::env::var_os("ROXI_QA_PROCESS_ONLY").is_some() {
+            Box::pin(process_oauth_fixture(
+                &app,
+                pilot,
+                aid,
+                bid,
+                &a,
+                &org,
+                &pa,
+                &work_a,
+                &bind_a,
+                &root_a,
+                &root_b,
+                &dir.0.join("state"),
+                &access_a,
+                &access_b,
+                tls_a.clone(),
+                tls_b.clone(),
+            ))
+            .await?;
+            http.abort();
+            relay.abort();
+            return Ok(());
+        }
         #[cfg(feature = "local-mcp-oauth")]
         if std::env::var_os("ROXI_QA_DIRECTORY_ONLY").is_some() {
             assert!(
@@ -3936,13 +3977,27 @@ async fn qa_http(request: laravel::testing::TestRequest) -> laravel::testing::Te
 
 #[cfg(feature = "local-mcp-oauth")]
 async fn issue_local_mutation_token(app: &Application, user: &User, org: &str) -> laravel::Result<String> {
+    Ok(issue_local_operation_token(app, user, org, false).await?.0)
+}
+
+#[cfg(feature = "local-mcp-oauth")]
+async fn issue_local_operation_token(
+    app: &Application,
+    user: &User,
+    org: &str,
+    process: bool,
+) -> laravel::Result<(String, String)> {
     use app::domains::identity::actions::local_mcp;
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use laravel::testing::MakesHttpRequests;
     use serde_json::json;
-    local_mcp::admit_mutation(user.id, org).await?;
+    if process {
+        local_mcp::admit_process(user.id, org).await?;
+    } else {
+        local_mcp::admit_mutation(user.id, org).await?;
+    }
     let redirect = "http://127.0.0.1:49191/callback";
-    let client = local_mcp::register_public_client("Native mutation acceptance", &[redirect.into()]).await?;
+    let client = local_mcp::register_public_client("Native operation acceptance", &[redirect.into()]).await?;
     let origin = laravel::config().app.url.clone();
     let resource = format!("{origin}/api/mcp/projects");
     let verifier = crypto::random_hex::<32>()?;
@@ -3953,7 +4008,7 @@ async fn issue_local_mutation_token(app: &Application, user: &User, org: &str) -
         "jobs.read",
         "jobs.submit",
         "jobs.cancel",
-        "files.write",
+        if process { "process.request" } else { "files.write" },
     ];
     let state = crypto::random_hex::<16>()?;
     url.query_pairs_mut().extend_pairs([
@@ -3999,7 +4054,7 @@ async fn issue_local_mutation_token(app: &Application, user: &User, org: &str) -
     ]))
     .await;
     token.assert_ok();
-    Ok(token.json()["access_token"].as_str().unwrap().to_owned())
+    Ok((token.json()["access_token"].as_str().unwrap().to_owned(), client))
 }
 
 #[cfg(feature = "qa-mutation-faults")]
@@ -4461,6 +4516,316 @@ async fn directory_oauth_fixture(
     );
     println!(
         "Directory acceptance: local OAuth PKCE, MCP list/create/cross-parent tree/file move, real confined workers over mTLS, lane fence, quota replay and audit passed"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "local-mcp-oauth")]
+async fn process_oauth_fixture(
+    app: &Application,
+    mut pilot: roxi_agent::jobs::managed_pilot::ManagedReadPilot,
+    aid: Uuid,
+    bid: Uuid,
+    a: &User,
+    org: &str,
+    project: &str,
+    workspace: &str,
+    binding: &str,
+    root: &std::path::Path,
+    other_root: &std::path::Path,
+    state: &std::path::Path,
+    access_a: &roxi_agent::connections::credentials::Access,
+    access_b: &roxi_agent::connections::credentials::Access,
+    tls_a: Arc<rustls::ClientConfig>,
+    tls_b: Arc<rustls::ClientConfig>,
+) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::actions::{cancel_intent, get_project_job},
+        projects::actions::manage_grant,
+        quota::actions::request_quota,
+    };
+    use laravel::testing::MakesHttpRequests;
+    use roxi_agent::{
+        Error, connections::managed_process::ManagedProcessSession, jobs::process::LocalProcessOwner,
+        journal::TerminalState, process::process_worker::ProcessControl, profiles::Store,
+    };
+    use serde_json::{Value, json};
+    let binary =
+        std::path::PathBuf::from(std::env::var_os("ROXI_NATIVE_QA_BINARY").expect("explicit native QA binary"));
+    manage_grant::set(a.id, org, project, binding, &a.id.to_string(), "execute").await?;
+    let (token, client) = Box::pin(issue_local_operation_token(app, a, org, true)).await?;
+    app::mcp::tools::read_pilot::register_oauth();
+    let call = async |name: &str, args: Value| -> Value {
+        let r = qa_http(
+            app.post("/api/mcp/projects")
+                .header("authorization", format!("Bearer {token}"))
+                .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})),
+        )
+        .await;
+        r.assert_ok();
+        r.json()
+    };
+    let args = |output: u32| {
+        json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,"request_id":Uuid::new_v4().to_string(),
+        "recipe":"workspace_probe_v1","cwd":".","runtime_ms":1000,"output_limit_bytes":output})
+    };
+    let submit = async |input: Value| -> Uuid {
+        let r = call("start_process", input).await;
+        assert!(
+            r.get("error").is_none() && r["result"]["isError"] != true,
+            "process submission failed: {r}"
+        );
+        let job = &r["result"]["structuredContent"]["intent"];
+        assert_eq!(job["state"], "pending_approval");
+        Uuid::parse_str(job["id"].as_str().unwrap()).unwrap()
+    };
+    let result = async |id: Uuid| -> Value {
+        let r = call(
+            "get_job_result",
+            json!({"organization_id":org,"project_id":project,"job_id":id.to_string()}),
+        )
+        .await;
+        assert!(r.get("error").is_none() && r["result"]["isError"] != true, "{r}");
+        r["result"]["structuredContent"].clone()
+    };
+    let before = request_quota::own_usage(a.id, org).await?.used;
+    let input = args(4096);
+    let first = submit(input.clone()).await;
+    assert_eq!(submit(input).await, first);
+    assert!(pilot.offer(aid, first).await.is_err());
+    let first_id = first.to_string();
+    assert!(db::transaction(async |tx|{
+        db::query!(tx,"UPDATE remote_job_intents SET state='claimed',dispatch_id=gen_random_uuid(),claimed_at=clock_timestamp(),lease_expires_at=clock_timestamp()+interval '120 seconds' WHERE id=CAST({first_id} AS uuid)").update().await
+    }).await.is_err());
+    pilot.shutdown().await.unwrap();
+    drop(pilot);
+    let owner = LocalProcessOwner::new(Store::open(state).unwrap(), &binary).unwrap();
+    let connect = async || {
+        Box::pin(ManagedProcessSession::connect(
+            owner.store(),
+            aid,
+            access_a,
+            tls_a.clone(),
+        ))
+        .await
+        .unwrap()
+    };
+    let mut other = Box::pin(ManagedProcessSession::connect(
+        owner.store(),
+        bid,
+        access_b,
+        tls_b.clone(),
+    ))
+    .await
+    .unwrap();
+    assert!(other.offer(first).await.is_err());
+    drop(other);
+    let mut session = connect().await;
+    let offer = session.offer(first).await.unwrap();
+    assert!(
+        Box::pin(owner.execute_managed(
+            session,
+            offer,
+            other_root,
+            Arc::new(ProcessControl::default()),
+            |_| panic!("wrong root reached approval")
+        ))
+        .await
+        .is_err()
+    );
+    let mut session = connect().await;
+    let offer = session.offer(first).await.unwrap();
+    assert!(
+        Box::pin(
+            owner.execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| Err(
+                Error::Authentication
+            ))
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(result(first).await["status"]["state"], "pending_approval");
+    let mut session = connect().await;
+    let offer = session.offer(first).await.unwrap();
+    let receipt = Box::pin(owner.execute_managed(
+        session,
+        offer.clone(),
+        root,
+        Arc::new(ProcessControl::default()),
+        |approval| {
+            assert_eq!(approval.body["contract"], "roxi-managed-process-v1");
+            assert_eq!(approval.body["device"], offer.device_id.to_string());
+            assert_eq!(approval.body["operation_digest"], offer.operation_digest);
+            Ok(())
+        },
+    ))
+    .await
+    .unwrap();
+    assert_eq!(receipt.state, TerminalState::Succeeded, "{receipt:?}");
+    let r = result(first).await;
+    assert_eq!(r["status"]["state"], "succeeded");
+    assert_eq!(r["receipt"]["stdout"], "workspace_probe_v1: ready\n");
+    assert_eq!(r["receipt"]["truncated"], false);
+    let mut session = connect().await;
+    let finished = session.offer(first).await.unwrap();
+    assert!(session.claim(owner.store(), &finished).await.is_err());
+    let dispatch = finished.dispatch_id.unwrap();
+    let forged = roxi_agent::jobs::read::WireReceipt {
+        state: "succeeded".into(),
+        exit_code: 0,
+        stdout: "not the recipe output".into(),
+        stderr: String::new(),
+        truncated: false,
+    };
+    assert!(session.complete(first, dispatch, &forged).await.is_err());
+    Box::pin(owner.reconcile_managed(connect().await, first)).await.unwrap();
+    let mut session = connect().await;
+    let short = submit(args(3)).await;
+    let offer = session.offer(short).await.unwrap();
+    let receipt =
+        Box::pin(owner.execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| Ok(())))
+            .await
+            .unwrap();
+    assert_eq!(receipt.stdout, "wor");
+    assert!(receipt.truncated);
+    let r = result(short).await;
+    assert_eq!(r["receipt"]["stdout"], "wor");
+    assert_eq!(r["receipt"]["truncated"], true);
+    let mut session = connect().await;
+    let cancelled = submit(args(100)).await;
+    let offer = session.offer(cancelled).await.unwrap();
+    let control = Arc::new(ProcessControl::default());
+    control.cancel();
+    let receipt = Box::pin(owner.execute_managed(session, offer, root, control, |_| Ok(())))
+        .await
+        .unwrap();
+    assert_eq!(receipt.state, TerminalState::Cancelled);
+    assert_eq!(result(cancelled).await["status"]["state"], "cancelled");
+    Box::pin(owner.reconcile_managed(connect().await, cancelled))
+        .await
+        .unwrap();
+    let mut session = connect().await;
+    let remote_cancel = submit(args(100)).await;
+    let offer = session.offer(remote_cancel).await.unwrap();
+    let (lease, _) = session.claim(owner.store(), &offer).await.unwrap();
+    cancel_intent::execute(a.id, org, project, &remote_cancel.to_string()).await?;
+    assert!(!session.check(remote_cancel, lease.dispatch_id).await.unwrap());
+    assert!(session.authorize(remote_cancel, lease.dispatch_id).await.is_err());
+    session.cancel_ack(remote_cancel, lease.dispatch_id).await.unwrap();
+    let mut session = connect().await;
+    let released = submit(args(100)).await;
+    let offer = session.offer(released).await.unwrap();
+    let (lease, _) = session.claim(owner.store(), &offer).await.unwrap();
+    let valid = roxi_agent::jobs::read::WireReceipt {
+        state: "succeeded".into(),
+        exit_code: 0,
+        stdout: "workspace_probe_v1: ready\n".into(),
+        stderr: String::new(),
+        truncated: false,
+    };
+    assert!(session.complete(released, lease.dispatch_id, &valid).await.is_err());
+    session.authorize(released, lease.dispatch_id).await.unwrap();
+    assert!(session.authorize(released, lease.dispatch_id).await.is_err());
+    assert!(
+        cancel_intent::execute(a.id, org, project, &released.to_string())
+            .await
+            .is_err()
+    );
+    session.unknown(released, lease.dispatch_id).await.unwrap();
+    assert!(session.complete(released, lease.dispatch_id, &valid).await.is_err());
+    let mut session = connect().await;
+    let race = submit(args(100)).await;
+    let offer = session.offer(race).await.unwrap();
+    let (lease, _) = session.claim(owner.store(), &offer).await.unwrap();
+    cancel_intent::execute(a.id, org, project, &race.to_string()).await?;
+    let failed = roxi_agent::jobs::read::WireReceipt {
+        state: "failed".into(),
+        exit_code: 1,
+        stdout: String::new(),
+        stderr: "Probe refused".into(),
+        truncated: false,
+    };
+    let ack = session.complete(race, lease.dispatch_id, &failed).await.unwrap();
+    assert_eq!(ack.state, "cancelled");
+    assert!(!ack.duplicate);
+    assert!(
+        session
+            .complete(race, lease.dispatch_id, &failed)
+            .await
+            .unwrap()
+            .duplicate
+    );
+    let mut conflicting = failed.clone();
+    conflicting.stderr = "Deadline exceeded".into();
+    assert!(session.complete(race, lease.dispatch_id, &conflicting).await.is_err());
+    let race_id = race.to_string();
+    assert!(
+        db::transaction(async |tx| db::query!(
+            tx,
+            "UPDATE remote_job_intents SET cancel_requested_at=NULL WHERE id=CAST({race_id} AS uuid)"
+        )
+        .update()
+        .await)
+        .await
+        .is_err()
+    );
+
+    let mut session = connect().await;
+    let stale = submit(args(100)).await;
+    let offer = session.offer(stale).await.unwrap();
+    let (lease, _) = session.claim(owner.store(), &offer).await.unwrap();
+    let mut fresh = connect().await;
+    assert!(session.authorize(stale, lease.dispatch_id).await.is_err());
+    assert!(fresh.authorize(stale, lease.dispatch_id).await.is_err());
+    fresh.unknown(stale, lease.dispatch_id).await.unwrap();
+    assert_eq!(result(stale).await["status"]["state"], "unknown");
+    let mut session = connect().await;
+    let revoked = submit(args(100)).await;
+    let offer = session.offer(revoked).await.unwrap();
+    let (lease, _) = session.claim(owner.store(), &offer).await.unwrap();
+    manage_grant::set(a.id, org, project, binding, &a.id.to_string(), "read").await?;
+    assert!(
+        app::domains::jobs::actions::show_receipt::execute(a.id, org, project, &first.to_string())
+            .await
+            .is_err()
+    );
+    assert!(session.authorize(revoked, lease.dispatch_id).await.is_err());
+    manage_grant::set(a.id, org, project, binding, &a.id.to_string(), "execute").await?;
+    qa_http(
+        app.post("/oauth/revoke")
+            .form([("client_id", client.as_str()), ("token", token.as_str())]),
+    )
+    .await
+    .assert_ok();
+    assert!(session.authorize(revoked, lease.dispatch_id).await.is_err());
+    session.unknown(revoked, lease.dispatch_id).await.unwrap();
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &revoked.to_string())
+            .await?
+            .state,
+        "unknown"
+    );
+    assert_eq!(request_quota::own_usage(a.id, org).await?.used, before + 8);
+    for id in [first, short] {
+        let id = id.to_string();
+        let events = db::query!(
+            "SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id} AS uuid)"
+        )
+        .scalar::<String>()
+        .await?
+        .unwrap();
+        assert_eq!(events, "created,claimed,process_authorized,succeeded");
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("read.txt")).unwrap(),
+        "alpha scoped result"
+    );
+    assert_eq!(
+        std::fs::read_to_string(other_root.join("read.txt")).unwrap(),
+        "beta scoped result"
+    );
+    println!(
+        "Process acceptance: real OAuth PKCE, MCP, mTLS, native fixed recipe, local consent, scoped receipts, cancel, current grant, unknown and quota passed"
     );
     Ok(())
 }

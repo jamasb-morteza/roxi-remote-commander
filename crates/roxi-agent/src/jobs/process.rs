@@ -235,3 +235,270 @@ mod tests {
         assert!(serde_json::from_value::<ProcessRequest>(b).is_err());
     }
 }
+
+/// Dedicated wire offer; a read offer cannot be decoded into this type.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedOffer {
+    pub id: Uuid,
+    pub organization_id: Uuid,
+    pub project_id: Uuid,
+    pub workspace_id: Uuid,
+    pub binding_id: Uuid,
+    pub device_id: Uuid,
+    pub actor_id: u64,
+    pub requested_root: String,
+    pub operation_digest: String,
+    pub operation: ProcessRequest,
+    pub state: String,
+    pub dispatch_id: Option<Uuid>,
+}
+fn digest(bytes: &[u8]) -> String {
+    hex::encode(ring::digest::digest(&ring::digest::SHA256, bytes))
+}
+impl ManagedOffer {
+    pub fn validate(&self, binding: &crate::profiles::ServerBinding) -> Result<()> {
+        if [
+            self.id,
+            self.organization_id,
+            self.project_id,
+            self.workspace_id,
+            self.binding_id,
+            self.device_id,
+        ]
+        .iter()
+        .any(Uuid::is_nil)
+            || self.device_id != binding.device_id
+            || self.actor_id == 0
+            || self.actor_id > i64::MAX as u64
+            || self.requested_root.len() > 4096
+            || !Path::new(&self.requested_root).is_absolute()
+            || self.requested_root.chars().any(char::is_control)
+        {
+            return Err(Error::Authentication);
+        }
+        self.operation.validate()?;
+        let body = serde_json::to_vec(&self.operation).map_err(|_| Error::Invalid)?;
+        if body.len() > 16384 || digest(&body) != self.operation_digest {
+            return Err(Error::Authentication);
+        }
+        Ok(())
+    }
+    pub fn proof_message(&self) -> String {
+        format!(
+            "roxi-process-intent-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            self.id,
+            self.organization_id,
+            self.project_id,
+            self.workspace_id,
+            self.binding_id,
+            self.device_id,
+            self.actor_id,
+            self.operation_digest,
+            digest(self.requested_root.as_bytes())
+        )
+    }
+    pub fn identity(&self) -> JobIdentity {
+        JobIdentity {
+            id: self.id,
+            project_id: self.project_id,
+            workspace_id: self.workspace_id,
+            actor_id: self.actor_id,
+        }
+    }
+    pub(crate) fn lease_digest(&self, dispatch: Uuid) -> String {
+        digest(format!("roxi-managed-process-v1\n{}\n{dispatch}", self.proof_message()).as_bytes())
+    }
+}
+
+impl LocalProcessOwner {
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Explicit local approval of an authenticated remote request. The
+    /// backend never takes a caller-selected command or executable.
+    pub async fn execute_managed(
+        &self,
+        mut session: crate::connections::managed_process::ManagedProcessSession,
+        offer: ManagedOffer,
+        root: &Path,
+        control: Arc<ProcessControl>,
+        approve: impl FnOnce(&Approval) -> Result<()>,
+    ) -> Result<Receipt> {
+        use crate::journal::TerminalState;
+        use crate::process::process_worker::terminal;
+        let slot = self.slot.clone().try_acquire_owned().map_err(|_| Error::Capacity)?;
+        let profile = session.profile();
+        let binding = self.store.binding(profile)?.ok_or(Error::Authentication)?;
+        offer.validate(&binding)?;
+        if self.store.enabled(profile)?
+            || offer.organization_id != session.principal().organization_id
+            || offer.state != "pending_approval"
+            || offer.dispatch_id.is_some()
+            || root.to_str() != Some(offer.requested_root.as_str())
+        {
+            return Err(Error::Authentication);
+        }
+        let job = offer.identity();
+        let prepared = PreparedProcess::new(root, offer.operation.clone())?;
+        let executable = self.backend.identity()?;
+        let mut approval = prepared.approval(profile, job, &executable)?;
+        approval.body["contract"] = "roxi-managed-process-v1".into();
+        approval.body["organization"] = offer.organization_id.to_string().into();
+        approval.body["binding"] = offer.binding_id.to_string().into();
+        approval.body["device"] = offer.device_id.to_string().into();
+        approval.body["operation_digest"] = offer.operation_digest.clone().into();
+        approval.digest = digest(&serde_json::to_vec(&approval.body).map_err(|_| Error::Invalid)?);
+        approve(&approval)?;
+        prepared.revalidate()?;
+        if self.backend.identity()? != executable {
+            return Err(Error::Isolation);
+        }
+        let journal = Journal::open_process(&self.store.profile_dir(profile), profile).await?;
+        journal.recover_after_process_restart().await?;
+        if !journal.audit(job).await?.is_empty() {
+            return Err(Error::Conflict);
+        }
+        let (lease, _) = session.claim(&self.store, &offer).await?;
+        let dispatch = lease.dispatch_id;
+        let proof = offer.lease_digest(dispatch);
+        if journal.accept_new(job, &proof).await.is_err() || journal.mark_running(job).await.is_err() {
+            let _ = journal.mark_unknown(job).await;
+            let _ = session.unknown(job.id, dispatch).await;
+            return Err(Error::ProcessOutcomeUnknown);
+        }
+        match session.check(job.id, dispatch).await {
+            Ok(true) => {}
+            Ok(false) => control.cancel(),
+            Err(_) => {
+                journal.mark_unknown(job).await?;
+                let _ = session.unknown(job.id, dispatch).await;
+                return Err(Error::ProcessOutcomeUnknown);
+            }
+        }
+        let output = offer.operation.parameters().2;
+        let store = self.store.clone();
+        let backend = self.backend.clone();
+        let panic_fence = backend.clone();
+        let runtime = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            let mut attempted = false;
+            let mut confirmed = false;
+            let outcome = backend.run(prepared, &store, &executable, &control, |_| {
+                attempted = true;
+                runtime.block_on(session.authorize(job.id, dispatch))?;
+                confirmed = true;
+                Ok(())
+            });
+            runtime.block_on(async {
+                let mut receipt = match outcome {
+                    Ok(r) => r,
+                    Err(_) => {
+                        journal.mark_unknown(job).await?;
+                        let _ = session.unknown(job.id, dispatch).await;
+                        return Err(Error::ProcessOutcomeUnknown);
+                    }
+                };
+                if attempted && !confirmed {
+                    // A missing GO authorization reply is not proof of denial.
+                    match session.check(job.id, dispatch).await {
+                        Ok(false) => receipt = terminal(TerminalState::Cancelled, "Cancelled", output),
+                        Ok(true) => receipt = terminal(TerminalState::Failed, "Probe refused", output),
+                        Err(_) => {
+                            journal.mark_unknown(job).await?;
+                            let _ = session.unknown(job.id, dispatch).await;
+                            return Err(Error::ProcessOutcomeUnknown);
+                        }
+                    }
+                }
+                if journal.complete(job, &receipt).await.is_err() {
+                    let _ = journal.mark_unknown(job).await;
+                    let _ = session.unknown(job.id, dispatch).await;
+                    return Err(Error::ProcessOutcomeUnknown);
+                }
+                let state = deliver_process(&mut session, job.id, dispatch, &receipt)
+                    .await
+                    .map_err(|_| Error::ProcessOutcomeUnknown)?;
+                journal.mark_reconciled(job.id).await?;
+                Ok(if state == TerminalState::Cancelled {
+                    terminal(TerminalState::Cancelled, "Cancelled", output)
+                } else {
+                    receipt
+                })
+            })
+        })
+        .await
+        .map_err(|_| {
+            panic_fence.fence();
+            Error::ProcessOutcomeUnknown
+        })?
+    }
+
+    /// Reconcile only an already durable matching result or unknown marker.
+    /// No approval, new claim, or subprocess launch occurs here.
+    pub async fn reconcile_managed(
+        &self,
+        mut session: crate::connections::managed_process::ManagedProcessSession,
+        job: Uuid,
+    ) -> Result<()> {
+        let _slot = self.slot.clone().try_acquire_owned().map_err(|_| Error::Capacity)?;
+        let profile = session.profile();
+        let journal = Journal::open_process(&self.store.profile_dir(profile), profile).await?;
+        journal.recover_after_process_restart().await?;
+        let offer = session.offer(job).await?;
+        let dispatch = offer.dispatch_id.ok_or(Error::Conflict)?;
+        let identity = offer.identity();
+        let proof = offer.lease_digest(dispatch);
+        if let Some(receipt) = journal.receipt_bound(identity, &proof).await? {
+            deliver_process(&mut session, job, dispatch, &receipt).await?;
+            journal.mark_reconciled(job).await?;
+        } else if journal.unknown_bound(identity, &proof).await?
+            && matches!(offer.state.as_str(), "claimed" | "unknown")
+        {
+            session.unknown(job, dispatch).await?;
+        } else {
+            return Err(Error::Conflict);
+        }
+        Ok(())
+    }
+}
+
+async fn deliver_process(
+    session: &mut crate::connections::managed_process::ManagedProcessSession,
+    job: Uuid,
+    dispatch: Uuid,
+    receipt: &Receipt,
+) -> Result<crate::journal::TerminalState> {
+    use crate::journal::TerminalState;
+    if receipt.state == TerminalState::Cancelled {
+        session.cancel_ack(job, dispatch).await?;
+        return Ok(TerminalState::Cancelled);
+    }
+    receipt.validate()?;
+    // The existing Hub receipt wire uses 1 for a refused/failed operation;
+    // a locally stopped worker has no successful child exit code.
+    let wire = crate::jobs::read::WireReceipt {
+        state: if receipt.state == TerminalState::Succeeded {
+            "succeeded"
+        } else {
+            "failed"
+        }
+        .into(),
+        exit_code: if receipt.state == TerminalState::Succeeded {
+            0
+        } else {
+            1
+        },
+        stdout: receipt.stdout.clone(),
+        stderr: receipt.stderr.clone(),
+        truncated: receipt.truncated,
+    };
+    let ack = session.complete(job, dispatch, &wire).await?;
+    Ok(if ack.state == "cancelled" {
+        TerminalState::Cancelled
+    } else {
+        receipt.state
+    })
+}

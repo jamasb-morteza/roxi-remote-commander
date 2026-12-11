@@ -1,4 +1,4 @@
-//! Explicit testing-only admission, with no executable dispatch path.
+//! Testing-only process admission; MCP never executes a process directly.
 use super::read_pilot::{self, scope, scoped};
 use crate::domains::{
     jobs::{
@@ -42,7 +42,7 @@ pub fn register() {
 }
 
 pub(super) fn register_tools() {
-    ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed, fixed workspace probe recipe. No process starts in this admission-only pilot. Arbitrary commands, arguments, executable paths and stdin are not accepted.")
+    ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed, fixed workspace probe recipe. Returns a pending job; only an explicitly enabled native test Runner with local consent can execute it. Arbitrary commands, arguments, executable paths and stdin are not accepted.")
         .text("organization_id","Organization UUID")
         .text("project","Project UUID or exact unique name")
         .text("machine","Alias, role:<role>, or id:<UUID>")
@@ -69,7 +69,7 @@ pub(super) fn register_tools() {
                     Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes}).await
             }).await
         }));
-    ::mcp::register(::mcp::Tool::new("list_processes","List at most 100 own pending or cancelled process requests in a granted project. This is not a host process list.")
+    ::mcp::register(::mcp::Tool::new("list_processes","List at most 100 own process requests in a granted project. This is not a host process list.")
         .text("organization_id","Organization UUID").text("project_id","Resolved project UUID")
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).idempotent().closed_world()
         .handle_with(|i:ListInput|async move{

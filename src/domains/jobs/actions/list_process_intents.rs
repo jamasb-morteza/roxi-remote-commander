@@ -5,7 +5,7 @@ use crate::domains::{
 use laravel::db;
 
 /// Only the actor's current execute-granted process requests, never host PIDs.
-/// ALPHA-04A has no dispatched processes.
+/// Expired claims are projected as unknown, consistently with job status.
 pub async fn execute(actor: u64, org: &str, project_id: &str) -> laravel::Result<Vec<Intent>> {
     laravel::abort_unless(laravel::config().app.env.as_str() == "testing", 404)?;
     for id in [org, project_id] {
@@ -13,7 +13,7 @@ pub async fn execute(actor: u64, org: &str, project_id: &str) -> laravel::Result
     }
     let role = project::role(actor, org, project_id).await?;
     laravel::abort_unless(matches!(role.as_str(), "owner" | "developer"), 404)?;
-    Ok(db::query!("SELECT j.id::text AS id,j.state,j.binding_id::text AS binding_id,j.request_id::text AS request_id,j.operation_digest,j.project_target
+    Ok(db::query!("SELECT j.id::text AS id,CASE WHEN j.state='claimed' AND j.lease_expires_at<=clock_timestamp() THEN 'unknown' ELSE j.state END AS state,j.binding_id::text AS binding_id,j.request_id::text AS request_id,j.operation_digest,j.project_target
         FROM remote_job_intents j
         JOIN workspace_device_bindings b ON b.organization_id=j.organization_id AND b.project_id=j.project_id AND b.id=j.binding_id AND b.device_id=j.device_id
         JOIN workspace_grants g ON g.organization_id=b.organization_id AND g.project_id=b.project_id AND g.binding_id=b.id AND g.user_id={actor}
