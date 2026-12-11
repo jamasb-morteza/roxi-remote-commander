@@ -188,7 +188,7 @@ impl ReadSupervisor {
     }
     /// Read-only openat2 confinement, not OS isolation for arbitrary commands.
     pub fn local_admission(&self) -> Result<Admission> {
-        if self.mutations.fenced() || self.native.as_ref().is_some_and(|n| n.is_fenced()) {
+        if self.mutations.fenced() || self.processes.fenced() || self.native.as_ref().is_some_and(|n| n.is_fenced()) {
             return Err(Error::Isolation);
         }
         let sample = crate::resources::sample_own(self.store.root())?;

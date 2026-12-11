@@ -137,6 +137,55 @@ impl ReadSupervisor {
         Ok(())
     }
 
+    /// Startup only, while this daemon holds the exclusive Store lock and
+    /// before any control request can admit work. Never restore consent.
+    pub(crate) async fn recover_existing_processes(&mut self) -> Result<Vec<Uuid>> {
+        if self.counts() != (0, 0) {
+            return Err(Error::Conflict);
+        }
+        let mut failed = Vec::new();
+        if self.processes.backend.is_none() {
+            return Ok(failed);
+        }
+        for profile in self.store.profile_ids()? {
+            let dir = self.store.profile_dir(profile);
+            match std::fs::symlink_metadata(dir.join("process-journal.sqlite")) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                _ => {}
+            }
+            let recovery = async {
+                let journal = Journal::open_process(&dir, profile).await?;
+                journal.recover_after_process_restart().await?;
+                journal.close().await;
+                Ok::<(), Error>(())
+            }
+            .await;
+            if recovery.is_err() {
+                self.revoke(profile);
+                failed.push(profile);
+            }
+        }
+        Ok(failed)
+    }
+
+    /// The caller reserves exclusive per-profile daemon ownership until
+    /// this reconciliation task has joined. No worker or scheduler slot.
+    pub(crate) fn process_reconciler(&self, profile: Uuid) -> Result<LocalProcessOwner> {
+        if self.fenced.contains(&profile)
+            || self.store.enabled(profile)?
+            || self.processes.busy(profile)
+            || self.mutations.busy(profile)
+            || self.queued.values().any(|q| q.request.scope.profile == profile)
+            || self.running.values().any(|r| r.request.scope.profile == profile)
+        {
+            return Err(Error::Conflict);
+        }
+        // Do not create a new journal simply to inspect a remote job.
+        std::fs::symlink_metadata(self.store.profile_dir(profile).join("process-journal.sqlite"))?;
+        let backend = self.processes.backend.clone().ok_or(Error::Isolation)?;
+        Ok(LocalProcessOwner::with_backend(self.store.clone(), backend))
+    }
+
     pub(crate) fn preview_process(
         &self,
         session: &ManagedProcessSession,

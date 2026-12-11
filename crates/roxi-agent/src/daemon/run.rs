@@ -90,6 +90,12 @@ async fn run_inner(
             serde_json::json!({"event":"mutation_journal_rejected","profile_id":id})
         );
     }
+    for id in execution.recover_existing_processes().await? {
+        eprintln!(
+            "{}",
+            serde_json::json!({"event":"process_journal_rejected","profile_id":id})
+        );
+    }
     for id in store.profile_ids()? {
         match start_profile(&store, &mut supervisor, id) {
             Ok(true) => {}
@@ -192,7 +198,7 @@ async fn run_inner(
     }
     pilot.stop(&mut execution).await;
     mutations.stop(&execution).await;
-    processes.stop(&execution);
+    processes.stop(&execution).await;
     enrollments.stop().await;
     execution.shutdown().await?;
     for id in store.profile_ids()? {

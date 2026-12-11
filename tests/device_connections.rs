@@ -1896,7 +1896,22 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         let fault_listener = mutation_qa && std::env::var_os("ROXI_QA_LOCAL_OAUTH_MUTATION").is_some();
         #[cfg(not(feature = "qa-mutation-faults"))]
         let fault_listener = false;
-        if std::env::var_os("ROXI_QA_PROCESS_ONLY").is_some() {
+        if std::env::var_os("ROXI_QA_PROCESS_RECOVERY").is_some() {
+            #[cfg(all(feature = "local-mcp-oauth", feature = "qa-mutation-faults"))]
+            {
+                laravel::task::spawn(gateway::serve_mtls_process_fault_pilot(
+                    wss,
+                    signer.roots(),
+                    server_chain(),
+                    server_key(),
+                    faults.clone(),
+                ))
+            }
+            #[cfg(not(all(feature = "local-mcp-oauth", feature = "qa-mutation-faults")))]
+            {
+                panic!("process recovery QA requires both features")
+            }
+        } else if std::env::var_os("ROXI_QA_PROCESS_ONLY").is_some() {
             #[cfg(feature = "local-mcp-oauth")]
             {
                 laravel::task::spawn(gateway::serve_mtls_process_pilot(
@@ -2171,6 +2186,65 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         Box::pin(setup_mcp_machine_context(&a, &org, &pa, &pb, da, device_b)).await?;
         #[cfg(feature = "local-mcp-oauth")]
         if std::env::var_os("ROXI_QA_PROCESS_ONLY").is_some() {
+            #[cfg(feature = "qa-mutation-faults")]
+            if std::env::var_os("ROXI_QA_PROCESS_RECOVERY").is_some() {
+                // Keep the large fault fixture on a separate application task.
+                let (state, binary, actor, org, project, workspace, binding, root, faults) = (
+                    dir.0.join("state"),
+                    std::path::PathBuf::from(std::env::var_os("ROXI_NATIVE_QA_BINARY").expect("explicit QA binary")),
+                    a.clone(),
+                    org.clone(),
+                    pa.clone(),
+                    work_a.clone(),
+                    bind_a.clone(),
+                    root_a.clone(),
+                    faults.clone(),
+                );
+                let app = app.clone();
+                if std::env::var("ROXI_QA_PROCESS_RECOVERY").is_ok_and(|v| v.starts_with("mixed_")) {
+                    let (other, other_project, other_workspace, other_binding, other_root) =
+                        (b.id, pb.clone(), work_b.clone(), bind_b.clone(), root_b.clone());
+                    laravel::task::spawn(async move {
+                        Box::pin(process_mixed_fixture(
+                            &app,
+                            pilot,
+                            aid,
+                            bid,
+                            &actor,
+                            other,
+                            &org,
+                            &project,
+                            &workspace,
+                            &binding,
+                            &root,
+                            &other_project,
+                            &other_workspace,
+                            &other_binding,
+                            &other_root,
+                            &state,
+                            &binary,
+                            faults,
+                        ))
+                        .await
+                    })
+                    .await
+                    .unwrap()?;
+                    http.abort();
+                    relay.abort();
+                    return Ok(());
+                }
+                laravel::task::spawn(async move {
+                    Box::pin(process_recovery_fixture(
+                        &app, pilot, aid, &actor, &org, &project, &workspace, &binding, &root, &state, &binary, faults,
+                    ))
+                    .await
+                })
+                .await
+                .unwrap()?;
+                http.abort();
+                relay.abort();
+                return Ok(());
+            }
             Box::pin(process_oauth_fixture(
                 &app,
                 pilot,
@@ -4957,6 +5031,625 @@ async fn process_oauth_fixture(
     );
     println!(
         "Process acceptance: real OAuth PKCE, MCP, mTLS, native fixed recipe, local consent, scoped receipts, cancel, current grant, unknown and quota passed"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "local-mcp-oauth", feature = "qa-mutation-faults"))]
+async fn process_recovery_fixture(
+    app: &Application,
+    mut pilot: roxi_agent::jobs::managed_pilot::ManagedReadPilot,
+    profile: Uuid,
+    actor: &User,
+    org: &str,
+    project: &str,
+    workspace: &str,
+    binding: &str,
+    root: &std::path::Path,
+    state: &std::path::Path,
+    binary: &std::path::Path,
+    faults: Arc<gateway::MutationFaults>,
+) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::actions::get_project_job, projects::actions::manage_grant, quota::actions::request_quota,
+    };
+    use laravel::testing::MakesHttpRequests;
+    use roxi_agent::{
+        daemon::{control, process_pilot::Request as Process},
+        journal::{Journal, TerminalState},
+        profiles::Store,
+    };
+    use serde_json::json;
+    use std::time::Duration;
+    let mode = std::env::var("ROXI_QA_PROCESS_RECOVERY").unwrap();
+    let crash_gate = Arc::new(gateway::MutationGate::default());
+    let fault = match mode.as_str() {
+        "crash" | "cancel" => gateway::MutationFault::PauseAuthorize(crash_gate.clone()),
+        "completion" => gateway::MutationFault::LoseCompletionReply,
+        "authorize" => gateway::MutationFault::LoseAuthorizeReply,
+        "stall" => gateway::MutationFault::StallCheck,
+        _ => panic!("unsupported recovery fixture"),
+    };
+    manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "execute").await?;
+    let (token, _) = Box::pin(issue_local_operation_token(app, actor, org, true)).await?;
+    app::mcp::tools::read_pilot::register_oauth();
+    let before = request_quota::own_usage(actor.id, org).await?.used;
+    let input = json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,"request_id":Uuid::new_v4().to_string(),
+        "recipe":"workspace_probe_v1","cwd":".","runtime_ms":1000,"output_limit_bytes":4096});
+    let response=qa_http(app.post("/api/mcp/projects").header("authorization",format!("Bearer {token}"))
+        .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"start_process","arguments":input}}))).await;
+    response.assert_ok();
+    let result = response.json();
+    assert_eq!(
+        result["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+        "{result}"
+    );
+    let id = Uuid::parse_str(result["result"]["structuredContent"]["intent"]["id"].as_str().unwrap()).unwrap();
+    faults.arm(id, fault);
+    pilot.shutdown().await.unwrap();
+    drop(pilot);
+    let start = || {
+        let dir = state.to_owned();
+        let executable = binary.to_owned();
+        let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+        let task = laravel::task::spawn(async move {
+            roxi_agent::daemon::run_isolated_process_pilot(&dir, &executable, async {
+                let _ = rx.await;
+            })
+            .await
+        });
+        (stop, task)
+    };
+    let local = async |request: Process| {
+        control::request(state, &control::Request::ProcessPilot { request })
+            .await
+            .unwrap()
+    };
+    let ready = async || {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while control::request(
+                state,
+                &control::Request::ProcessPilot {
+                    request: Process::Status { profile_id: profile },
+                },
+            )
+            .await
+            .is_err()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let until = async |expected: &str| {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let status = local(Process::Status { profile_id: profile }).await.data.unwrap();
+                if status["state"] == expected {
+                    return status;
+                }
+                assert_ne!(status["state"], "rejected", "{status}");
+                assert_ne!(status["state"], "reconcile_rejected", "{status}");
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("daemon did not reach {expected} for {mode}"))
+    };
+    // Spawn only this disposable QA executable in crash mode. A guard
+    // reaps that exact child even if the test fails.
+    struct CrashChild(std::process::Child);
+    impl Drop for CrashChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut child = if mode == "crash" {
+        Some(CrashChild(
+            std::process::Command::new(binary)
+                .arg("daemon-process-pilot-isolated")
+                .arg(state)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        ))
+    } else {
+        None
+    };
+    let normal = if child.is_none() { Some(start()) } else { None };
+    ready().await;
+    assert!(
+        local(Process::Inspect {
+            profile_id: profile,
+            job_id: id,
+            root: root.to_str().unwrap().into()
+        })
+        .await
+        .ok
+    );
+    let status = until("awaiting_consent").await;
+    let consent = &status["consent"];
+    assert_eq!(consent["approval"]["body"]["job"], id.to_string());
+    assert!(
+        local(Process::Approve {
+            profile_id: profile,
+            consent_id: Uuid::parse_str(consent["id"].as_str().unwrap()).unwrap(),
+            digest: consent["approval"]["digest"].as_str().unwrap().into()
+        })
+        .await
+        .ok
+    );
+    if let Some(child) = child.as_mut() {
+        tokio::time::timeout(Duration::from_secs(8), crash_gate.entered())
+            .await
+            .unwrap();
+        // The real native worker has proved confinement and the durable
+        // running row exists. Kill only the spawned QA owner before GO.
+        assert!(Store::open(state).is_err());
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        crash_gate.release();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(store) = Store::open(state) {
+                    drop(store);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+    } else {
+        if mode == "cancel" {
+            tokio::time::timeout(Duration::from_secs(8), crash_gate.entered())
+                .await
+                .unwrap();
+            app::domains::jobs::actions::cancel_intent::execute(actor.id, org, project, &id.to_string()).await?;
+            crash_gate.release();
+        }
+        until("idle").await;
+        let (stop, daemon) = normal.unwrap();
+        stop.send(()).unwrap();
+        daemon.await.unwrap().unwrap();
+    }
+
+    let identity = roxi_agent::journal::JobIdentity {
+        id,
+        project_id: Uuid::parse_str(project).unwrap(),
+        workspace_id: Uuid::parse_str(workspace).unwrap(),
+        actor_id: actor.id,
+    };
+    {
+        let store = Store::open(state).unwrap();
+        let journal = Journal::open_process(&store.profile_dir(profile), profile)
+            .await
+            .unwrap();
+        if mode == "completion" {
+            let receipts = journal.unreconciled_receipts().await.unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].identity, identity);
+            assert_eq!(receipts[0].receipt.state, TerminalState::Succeeded);
+            assert_eq!(
+                get_project_job::status(actor.id, org, project, &id.to_string())
+                    .await?
+                    .state,
+                "succeeded"
+            );
+        } else if mode == "cancel" {
+            assert_eq!(
+                journal.receipt(identity).await.unwrap().unwrap().state,
+                TerminalState::Cancelled
+            );
+            assert!(journal.unknown_jobs().await.unwrap().is_empty());
+            assert_eq!(
+                get_project_job::status(actor.id, org, project, &id.to_string())
+                    .await?
+                    .state,
+                "cancelled"
+            );
+        } else {
+            if mode == "crash" {
+                assert!(journal.unknown_jobs().await.unwrap().is_empty());
+                assert_eq!(journal.audit(identity).await.unwrap().last().unwrap().1, "running");
+            } else {
+                assert_eq!(journal.unknown_jobs().await.unwrap(), vec![identity]);
+            }
+            assert!(journal.receipt(identity).await.unwrap().is_none());
+            assert_eq!(
+                get_project_job::status(actor.id, org, project, &id.to_string())
+                    .await?
+                    .state,
+                "claimed"
+            );
+        }
+        journal.close().await;
+    }
+    if mode == "crash" {
+        // Verify startup recovery on its own, before any reconcile call.
+        let (stop, daemon) = start();
+        ready().await;
+        stop.send(()).unwrap();
+        daemon.await.unwrap().unwrap();
+        let store = Store::open(state).unwrap();
+        let journal = Journal::open_process(&store.profile_dir(profile), profile)
+            .await
+            .unwrap();
+        assert_eq!(journal.unknown_jobs().await.unwrap(), vec![identity]);
+        assert!(journal.receipt(identity).await.unwrap().is_none());
+        journal.close().await;
+    }
+    let (stop, daemon) = start();
+    ready().await;
+    for _ in 0..2 {
+        assert!(
+            local(Process::Reconcile {
+                profile_id: profile,
+                job_id: id
+            })
+            .await
+            .ok
+        );
+        let r = until("reconciled").await;
+        assert_eq!(r["job_id"], id.to_string());
+    }
+    stop.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+    let expected = match mode.as_str() {
+        "completion" => "succeeded",
+        "cancel" => "cancelled",
+        _ => "unknown",
+    };
+    assert_eq!(
+        get_project_job::status(actor.id, org, project, &id.to_string())
+            .await?
+            .state,
+        expected
+    );
+    let id_str = id.to_string();
+    let events = db::query!(
+        "SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id_str} AS uuid)"
+    )
+    .scalar::<String>()
+    .await?
+    .unwrap();
+    if mode == "crash" {
+        assert!(
+            matches!(
+                events.as_str(),
+                "created,claimed,process_authorized,unknown" | "created,claimed,unknown"
+            ),
+            "{events}"
+        );
+    } else {
+        assert_eq!(
+            events,
+            match mode.as_str() {
+                "completion" => "created,claimed,process_authorized,succeeded",
+                "authorize" => "created,claimed,process_authorized,unknown",
+                "cancel" => "created,claimed,cancel_requested,cancelled",
+                _ => "created,claimed,unknown",
+            }
+        );
+    }
+    assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+    let store = Store::open(state).unwrap();
+    let journal = Journal::open_process(&store.profile_dir(profile), profile)
+        .await
+        .unwrap();
+    assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
+    assert!(journal.accept_new(identity, &"ab".repeat(32)).await.is_err());
+    println!(
+        "Actual daemon process fault {mode}: durable outcome, restart, exact reconciliation twice, no replay passed"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "local-mcp-oauth", feature = "qa-mutation-faults"))]
+async fn process_mixed_fixture(
+    app: &Application,
+    mut pilot: roxi_agent::jobs::managed_pilot::ManagedReadPilot,
+    profile: Uuid,
+    sibling: Uuid,
+    actor: &User,
+    other: u64,
+    org: &str,
+    project: &str,
+    workspace: &str,
+    binding: &str,
+    root: &std::path::Path,
+    other_project: &str,
+    other_workspace: &str,
+    other_binding: &str,
+    other_root: &std::path::Path,
+    state: &std::path::Path,
+    binary: &std::path::Path,
+    faults: Arc<gateway::MutationFaults>,
+) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::{
+            actions::{create_project_intent, get_project_job},
+            dto::intent::Operation,
+        },
+        projects::{actions::manage_grant, dto::context::TargetSelector},
+        quota::actions::request_quota,
+    };
+    use laravel::testing::MakesHttpRequests;
+    use roxi_agent::daemon::{
+        control, mutation_pilot::Request as Mutation, process_pilot::Request as Process, read_pilot::Request as Read,
+    };
+    use serde_json::json;
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    let mode = std::env::var("ROXI_QA_PROCESS_RECOVERY").unwrap();
+    let mutation = match mode.as_str() {
+        "mixed_read" => false,
+        "mixed_mutation" => true,
+        _ => panic!("invalid mixed fixture"),
+    };
+    manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "execute").await?;
+    if mutation {
+        std::fs::set_permissions(other_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        manage_grant::set(actor.id, org, other_project, other_binding, &other.to_string(), "write").await?;
+    }
+    let (token, client) = Box::pin(issue_local_operation_token(app, actor, org, true)).await?;
+    app::mcp::tools::read_pilot::register_oauth();
+    let before = request_quota::own_usage(actor.id, org).await?.used;
+    let input = json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,"request_id":Uuid::new_v4().to_string(),
+        "recipe":"workspace_probe_v1","cwd":".","runtime_ms":1000,"output_limit_bytes":4096});
+    let response=qa_http(app.post("/api/mcp/projects").header("authorization",format!("Bearer {token}"))
+        .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"start_process","arguments":input}}))).await;
+    response.assert_ok();
+    let result = response.json();
+    assert_eq!(
+        result["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+        "{result}"
+    );
+    let id = Uuid::parse_str(result["result"]["structuredContent"]["intent"]["id"].as_str().unwrap()).unwrap();
+    let gate = Arc::new(gateway::MutationGate::default());
+    faults.arm(id, gateway::MutationFault::PauseAuthorize(gate.clone()));
+    let other_job = create_project_intent::execute(
+        other,
+        org,
+        other_project,
+        TargetSelector {
+            machine: "db".into(),
+            workspace: Some(other_workspace.into()),
+        },
+        Uuid::new_v4().to_string(),
+        if mutation {
+            Operation::CreateDirectory {
+                path: "mixed-qa".into(),
+            }
+        } else {
+            Operation::ReadFile {
+                path: "read.txt".into(),
+            }
+        },
+    )
+    .await?;
+    let other_job = Uuid::parse_str(&other_job.intent.id).unwrap();
+    let sibling_gate = Arc::new(gateway::MutationGate::default());
+    if mutation {
+        faults.arm(other_job, gateway::MutationFault::PauseAuthorize(sibling_gate.clone()));
+    }
+    pilot.shutdown().await.unwrap();
+    drop(pilot);
+    let daemon_root = state.to_owned();
+    let executable = binary.to_owned();
+    let (stop, rx) = tokio::sync::oneshot::channel::<()>();
+    let daemon = laravel::task::spawn(async move {
+        roxi_agent::daemon::run_isolated_process_pilot(&daemon_root, &executable, async {
+            let _ = rx.await;
+        })
+        .await
+    });
+    let local = async |request: control::Request| control::request(state, &request).await.unwrap();
+    let process = async |request: Process| local(control::Request::ProcessPilot { request }).await;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !state.join("control.sock").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let sibling_status = async || {
+        if mutation {
+            local(control::Request::MutationPilot {
+                request: Mutation::Status { profile_id: sibling },
+            })
+            .await
+        } else {
+            local(control::Request::ReadPilot {
+                request: Read::Status { profile_id: sibling },
+            })
+            .await
+        }
+    };
+    if mutation {
+        assert!(
+            local(control::Request::MutationPilot {
+                request: Mutation::Inspect {
+                    profile_id: sibling,
+                    job_id: other_job
+                }
+            })
+            .await
+            .ok
+        );
+    } else {
+        assert!(
+            local(control::Request::ReadPilot {
+                request: Read::Open { profile_id: sibling }
+            })
+            .await
+            .ok
+        );
+        tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                let s = sibling_status().await.data.unwrap();
+                if s["state"] == "ready" && s["busy"] == false {
+                    break;
+                }
+                assert_ne!(s["state"], "reconnect_required");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            local(control::Request::ReadPilot {
+                request: Read::Inspect {
+                    profile_id: sibling,
+                    job_id: other_job
+                }
+            })
+            .await
+            .ok
+        );
+    }
+    let other_consent = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let s = sibling_status().await.data.unwrap();
+            if let Some(id) = s["consent"]["id"].as_str() {
+                break Uuid::parse_str(id).unwrap();
+            }
+            assert_ne!(s["state"], "reconnect_required");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        process(Process::Inspect {
+            profile_id: profile,
+            job_id: id,
+            root: root.to_str().unwrap().into()
+        })
+        .await
+        .ok
+    );
+    let consent = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let s = process(Process::Status { profile_id: profile }).await.data.unwrap();
+            if s["state"] == "awaiting_consent" {
+                break s["consent"].clone();
+            }
+            assert_ne!(s["state"], "rejected");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        process(Process::Approve {
+            profile_id: profile,
+            consent_id: Uuid::parse_str(consent["id"].as_str().unwrap()).unwrap(),
+            digest: consent["approval"]["digest"].as_str().unwrap().into()
+        })
+        .await
+        .ok
+    );
+    tokio::time::timeout(Duration::from_secs(8), gate.entered())
+        .await
+        .unwrap();
+    assert_eq!(
+        process(Process::Status { profile_id: profile }).await.data.unwrap()["state"],
+        "active"
+    );
+    let other_root_string = other_root.to_str().unwrap().to_string();
+    let approve = if mutation {
+        control::Request::MutationPilot {
+            request: Mutation::Approve {
+                profile_id: sibling,
+                consent_id: other_consent,
+                root: other_root_string,
+            },
+        }
+    } else {
+        control::Request::ReadPilot {
+            request: Read::Approve {
+                profile_id: sibling,
+                consent_id: other_consent,
+                root: other_root_string,
+            },
+        }
+    };
+    assert!(local(approve).await.ok);
+    if mutation {
+        // Both actual native workers reached their GO boundaries while
+        // sharing the same scheduler; the sibling has independent authority.
+        tokio::time::timeout(Duration::from_secs(2), sibling_gate.entered())
+            .await
+            .unwrap();
+        assert_eq!(
+            process(Process::Status { profile_id: profile }).await.data.unwrap()["state"],
+            "active"
+        );
+    }
+    // Revoke only the process grant while its real worker is still before GO.
+    qa_http(
+        app.post("/oauth/revoke")
+            .form([("client_id", client.as_str()), ("token", token.as_str())]),
+    )
+    .await
+    .assert_ok();
+    gate.release();
+    if mutation {
+        sibling_gate.release();
+    }
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let a = get_project_job::status(actor.id, org, project, &id.to_string())
+                .await
+                .unwrap();
+            let b = get_project_job::status(other, org, other_project, &other_job.to_string())
+                .await
+                .unwrap();
+            if a.state == "unknown" && b.state == "succeeded" {
+                break;
+            }
+            assert_ne!(a.state, "succeeded");
+            assert_ne!(b.state, "failed");
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+    let id = id.to_string();
+    let events = db::query!(
+        "SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id} AS uuid)"
+    )
+    .scalar::<String>()
+    .await?
+    .unwrap();
+    assert_eq!(events, "created,claimed,unknown");
+    let receipt = get_project_job::result(other, org, other_project, &other_job.to_string()).await?;
+    let r = serde_json::to_value(receipt).unwrap();
+    if mutation {
+        assert!(other_root.join("mixed-qa").is_dir());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(r["receipt"]["stdout"].as_str().unwrap()).unwrap(),
+            json!({"kind":"created","path":"mixed-qa"})
+        );
+    } else {
+        let read: serde_json::Value = serde_json::from_str(r["receipt"]["stdout"].as_str().unwrap()).unwrap();
+        assert_eq!(read["path"], "read.txt");
+        assert_eq!(read["content"], "beta scoped result");
+        assert_eq!(read["bytes"], 18);
+    }
+    assert_eq!(
+        std::fs::read_to_string(root.join("read.txt")).unwrap(),
+        "alpha scoped result"
+    );
+    assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+    println!(
+        "Actual mixed daemon {mode}: independent sibling execution, revoked process refused at GO, quota and isolation passed"
     );
     Ok(())
 }

@@ -76,6 +76,22 @@ impl MutationFaults {
     pub fn arm(&self, job: Uuid, fault: MutationFault) {
         assert!(self.0.lock().unwrap().insert(job, fault).is_none());
     }
+    #[cfg(all(feature = "local-mcp-oauth", feature = "qa-mutation-faults"))]
+    fn take_process(&self, command: &crate::domains::jobs::dto::managed_process::Command) -> Option<MutationFault> {
+        use crate::domains::jobs::dto::managed_process::Command;
+        let mut jobs = self.0.lock().ok()?;
+        let job = command.job();
+        let matched = matches!(
+            (jobs.get(&job)?, command),
+            (
+                MutationFault::PauseAuthorize(_) | MutationFault::LoseAuthorizeReply,
+                Command::Authorize { .. }
+            ) | (MutationFault::LoseCompletionReply, Command::Complete { .. })
+                | (MutationFault::StallCheck, Command::Check { .. })
+        );
+        if matched { jobs.remove(&job) } else { None }
+    }
+
     fn take(&self, command: &crate::domains::jobs::dto::managed_mutation::Command) -> Option<MutationFault> {
         use crate::domains::jobs::dto::managed_mutation::Command;
         let mut jobs = self.0.lock().ok()?;
@@ -160,6 +176,33 @@ pub async fn serve_mtls_process_pilot(
         ));
     }
     serve_mtls_inner(listener, roots, server_chain, server_key, true, false, true, None).await
+}
+/// Combined test-only listener for actual mixed-lane fault acceptance.
+#[cfg(all(feature = "local-mcp-oauth", feature = "qa-mutation-faults"))]
+pub async fn serve_mtls_process_fault_pilot(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+    faults: Arc<MutationFaults>,
+) -> io::Result<()> {
+    if !crate::mcp::local_oauth::enabled() || !listener.local_addr()?.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "process fault pilot disabled",
+        ));
+    }
+    serve_mtls_inner(
+        listener,
+        roots,
+        server_chain,
+        server_key,
+        true,
+        true,
+        true,
+        Some(faults),
+    )
+    .await
 }
 #[cfg(feature = "qa-mutation-faults")]
 pub async fn serve_mtls_mutation_fault_pilot(
@@ -433,11 +476,28 @@ async fn run_session(
                         return "protocol_error";
                     }
                     read_sequence=req.sequence;
+                    #[cfg(feature="qa-mutation-faults")]
+                    let fault=faults.as_ref().and_then(|f|f.take_process(&req.command));
+                    #[cfg(feature="qa-mutation-faults")]
+                    match &fault{
+                        Some(MutationFault::PauseAuthorize(gate))=>{
+                            gate.entered.notify_one();
+                            if timeout(Duration::from_secs(4),gate.release.notified()).await.is_err(){return "transport_error";}
+                        },
+                        Some(MutationFault::StallCheck)=>{tokio::time::sleep(Duration::from_secs(3)).await;},
+                        _=>{}
+                    }
                     let result=match timeout(IO_TIMEOUT,crate::domains::jobs::actions::managed_process::execute(s,peer,req.command)).await{
                         Ok(Ok(outcome))=>outcome,
                         Ok(Err(_))=>Outcome::Rejected,
                         Err(_)=>return "transport_error",
                     };
+                    #[cfg(feature="qa-mutation-faults")]
+                    if matches!((&fault,&result),
+                        (Some(MutationFault::LoseAuthorizeReply),Outcome::Authorized)
+                        |(Some(MutationFault::LoseCompletionReply),Outcome::Completion(_))){
+                        return "transport_error";
+                    }
                     let reply=Reply{session_id,generation,sequence:read_sequence,request_id:req.request_id,result};
                     let Ok(reply)=serde_json::to_string(&reply) else{return "protocol_error"};
                     if reply.len()>MAX_FRAME_BYTES || !matches!(timeout(IO_TIMEOUT,socket.send(Message::Text(reply.into()))).await,Ok(Ok(()))){return "transport_error";}
