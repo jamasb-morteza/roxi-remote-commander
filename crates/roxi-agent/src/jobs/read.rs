@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     ReadFile { path: String },
+    ListDirectory { path: String },
     SearchFiles { paths: Vec<String>, query: String },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -86,6 +87,7 @@ impl Offer {
         };
         match &self.operation {
             Operation::ReadFile { path } if valid(path) => {}
+            Operation::ListDirectory { path } if path == "." || crate::filesystem::valid_directory_path(path) => {}
             Operation::SearchFiles { paths, query }
                 if !paths.is_empty()
                     && paths.len() <= 32
@@ -197,6 +199,9 @@ pub(crate) fn execute_operation(operation: &Operation, workspace: &Workspace) ->
     let result = match operation {
         Operation::ReadFile { path } => workspace
             .read(path)
+            .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
+        Operation::ListDirectory { path } => workspace
+            .list_directory(path)
             .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
         Operation::SearchFiles { paths, query } => workspace
             .search(paths, query)

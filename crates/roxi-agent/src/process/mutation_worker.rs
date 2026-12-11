@@ -7,7 +7,7 @@ use super::read_worker::{
 use crate::{
     Error, Result,
     filesystem::{
-        EditReceipt, Mutation, Workspace,
+        Mutation, MutationReceipt, Workspace,
         staging::{InodeIdentity, StageEvent, StageInode, StageRecord},
     },
     journal::{Receipt, TerminalState},
@@ -77,6 +77,7 @@ pub(crate) struct PreparedMutation {
 }
 impl PreparedMutation {
     pub(crate) fn new(root: &Path, operation: Mutation, owner: &Store, binary: &Path) -> Result<Self> {
+        operation.validate_paths()?;
         if serde_json::to_vec(&operation).map_err(|_| Error::Invalid)?.len() > PAYLOAD_MAX {
             return Err(Error::Capacity);
         }
@@ -171,7 +172,7 @@ enum Reply {
     CommitReady,
     StagePrepared { inode: StageInode },
     StageLinked,
-    Applied { receipt: EditReceipt },
+    Applied { receipt: MutationReceipt },
     Rejected { reason: Failure },
     Unknown,
 }
@@ -423,8 +424,23 @@ impl NativeMutationBackend {
                     // A partial/failed socket write may still have released GO.
                     released_gate = true;
                     socket.write_all(&[1])?;
+                    let is_file = matches!(
+                        &prepared.operation,
+                        Mutation::WriteFile { .. } | Mutation::EditFile { .. }
+                    );
+                    let mut released = Some(released);
+                    if !is_file {
+                        released.take().unwrap()(&evidence.common)?;
+                    }
                     let first: Reply = channel::read_frame(&mut socket, channel::RESPONSE_MAX, postcheck)?;
                     if let Reply::StagePrepared { inode } = first {
+                        if !matches!(
+                            &prepared.operation,
+                            Mutation::WriteFile { .. } | Mutation::EditFile { .. }
+                        ) {
+                            return Err(Error::Isolation);
+                        }
+
                         prepared.revalidate()?;
                         let record = StageRecord {
                             root: prepared.root_path.clone(),
@@ -446,7 +462,7 @@ impl NativeMutationBackend {
                                 staging(stage.as_ref().unwrap(), StageProgress::Linked)?;
                                 postcheck()?;
                                 socket.write_all(&[1])?;
-                                released(&evidence.common)?;
+                                released.take().ok_or(Error::Isolation)?(&evidence.common)?;
                                 channel::read_frame(&mut socket, channel::RESPONSE_MAX, postcheck)?
                             }
                             Reply::Rejected { .. } | Reply::Unknown => linked,
@@ -461,17 +477,7 @@ impl NativeMutationBackend {
             };
             let receipt = match reply {
                 Reply::Applied { mut receipt } if released_gate => {
-                    if receipt.path != input.operation.path()
-                        || receipt.bytes > 1024 * 1024
-                        || receipt.revision.len() != 64
-                        || !receipt
-                            .revision
-                            .bytes()
-                            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-                    {
-                        return Err(Error::Isolation);
-                    }
-                    receipt.path = prepared.operation.path().into();
+                    receipt.bind_paths(&input.operation, &prepared.operation)?;
                     Receipt {
                         state: TerminalState::Succeeded,
                         exit_code: Some(0),
@@ -590,7 +596,18 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
         return Err(Error::Isolation);
     }
-    let landlock_abi = confinement::apply_mutation(root.pinned_fd(), lock_fd)?;
+    input.operation.validate_paths()?;
+    if let Mutation::Move { destination, .. } = &input.operation {
+        if destination.contains('/') {
+            return Err(Error::Invalid);
+        }
+    }
+    let policy = match &input.operation {
+        Mutation::CreateDirectory { .. } => confinement::Policy::CreateDirectory,
+        Mutation::Move { .. } => confinement::Policy::Move,
+        _ => confinement::Policy::FileMutation,
+    };
+    let landlock_abi = confinement::apply_mutation(root.pinned_fd(), lock_fd, policy)?;
     let denied = || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
     let filesystem_denial_verified = std::fs::File::open("/proc/self/status").is_err();
     let network_denial_verified = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) } < 0 && denied();
@@ -816,6 +833,97 @@ mod tests {
             assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
         });
     }
+    #[test]
+    #[ignore = "requires real delegated systemd and Landlock"]
+    fn directory_move_races_and_unknown_after_go() {
+        let (_tmp, store, root, backend) = setup();
+        let mv = || Mutation::Move {
+            path: "file".into(),
+            destination: "moved".into(),
+        };
+        let prepared = backend.prepare(&root, mv(), &store).unwrap();
+        let r = backend
+            .run(
+                prepared,
+                &store,
+                &MutationControl::default(),
+                Instant::now() + WALL,
+                |_| {
+                    fs::write(root.join("moved"), "competing destination")?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(r.state, TerminalState::Failed);
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "original");
+        assert_eq!(fs::read_to_string(root.join("moved")).unwrap(), "competing destination");
+        fs::remove_file(root.join("moved")).unwrap();
+        let prepared = backend.prepare(&root, mv(), &store).unwrap();
+        let r = backend
+            .run(
+                prepared,
+                &store,
+                &MutationControl::default(),
+                Instant::now() + WALL,
+                |_| {
+                    fs::rename(root.join("file"), root.join("old"))?;
+                    fs::write(root.join("file"), "replacement")?;
+                    fs::set_permissions(root.join("file"), fs::Permissions::from_mode(0o600))?;
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(r.state, TerminalState::Failed);
+        assert!(!root.join("moved").exists());
+        assert_eq!(fs::read_to_string(root.join("old")).unwrap(), "original");
+        assert_eq!(fs::read_to_string(root.join("file")).unwrap(), "replacement");
+        // An actual successful mkdir followed by lost worker response is unknown,
+        // never a retryable failure.
+        let profile = store.create("https://example.test", "Directory crash QA").unwrap().id;
+        let job = identity();
+        let runtime = rt();
+        let journal = runtime
+            .block_on(Journal::open_mutation(&store.profile_dir(profile), profile))
+            .unwrap();
+        let prepared = backend
+            .prepare(&root, Mutation::CreateDirectory { path: "created".into() }, &store)
+            .unwrap();
+        let digest = prepared.digest(profile, job).unwrap();
+        runtime.block_on(async {
+            journal.accept_new(job, &digest).await.unwrap();
+            journal.mark_running(job).await.unwrap();
+        });
+        let r = backend.run_inner(
+            prepared,
+            &store,
+            &MutationControl::default(),
+            Instant::now() + WALL,
+            |_| runtime.block_on(journal.authorize_mutation(job, &digest)),
+            |_| {
+                let end = Instant::now() + Duration::from_secs(3);
+                while !root.join("created").is_dir() {
+                    if Instant::now() >= end {
+                        return Err(Error::Transport);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(Error::Transport)
+            },
+        );
+        assert!(matches!(r, Err(Error::MutationOutcomeUnknown)));
+        assert!(root.join("created").is_dir());
+        runtime.block_on(async {
+            journal.close().await;
+            let j = Journal::open_mutation(&store.profile_dir(profile), profile)
+                .await
+                .unwrap();
+            assert_eq!(j.recover_after_process_restart().await.unwrap(), 1);
+            assert!(j.mutation_authorized(job).await.unwrap());
+            assert!(j.accept_new(job, &digest).await.is_err());
+            assert_eq!(j.unknown_jobs().await.unwrap(), vec![job]);
+        });
+    }
+
     #[test]
     #[ignore = "helper only; invoked by native_mutation_parent_crash"]
     fn mutation_crash_helper() {

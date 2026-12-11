@@ -68,6 +68,41 @@ impl MutationOffer {
             laravel::abort_unless(receipt.stderr == "Mutation failed", 422)?;
             return Ok(());
         }
+        if matches!(
+            &self.operation,
+            Operation::CreateDirectory { .. } | Operation::Move { .. }
+        ) {
+            #[derive(Deserialize)]
+            #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+            enum DirectoryMetadata {
+                Created {
+                    path: String,
+                },
+                Moved {
+                    path: String,
+                    destination: String,
+                    entry_kind: String,
+                },
+            }
+            let meta: DirectoryMetadata = serde_json::from_str(&receipt.stdout).map_err(|_| laravel::abort(422))?;
+            return laravel::abort_unless(
+                match (&self.operation, meta) {
+                    (Operation::CreateDirectory { path }, DirectoryMetadata::Created { path: actual }) => {
+                        *path == actual
+                    }
+                    (
+                        Operation::Move { path, destination },
+                        DirectoryMetadata::Moved {
+                            path: actual,
+                            destination: dest,
+                            entry_kind,
+                        },
+                    ) => *path == actual && *destination == dest && matches!(entry_kind.as_str(), "file" | "directory"),
+                    _ => false,
+                },
+                422,
+            );
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Metadata {

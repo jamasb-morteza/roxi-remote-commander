@@ -224,6 +224,12 @@ fn register_tools(mutation: bool) {
             }),
         );
     }
+    ::mcp::register(submit_base("list_directory","Submit a bounded non-recursive directory listing; root is '.'. Local consent required. Returns pending job; poll get_job_result.")
+        .text("path","Relative directory path or '.' for workspace root").handle_with(|i:ReadInput|async move{
+            scoped("jobs.submit",async |p|{
+                create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::ListDirectory{path:i.path}).await
+            }).await
+        }));
     ::mcp::register(submit_base("read_file","Submit bounded file read; returns a pending job, not file contents. Local Runner consent is required. Poll get_job_result.")
         .text("path","Relative file path").handle_with(|i:ReadInput|async move{scoped("jobs.submit",async |p|{
             create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::ReadFile{path:i.path}).await
@@ -323,13 +329,14 @@ fn register_tools(mutation: bool) {
         "get_project_context",
         "list_project_machines",
         "read_file",
+        "list_directory",
         "start_search",
         "get_job_status",
         "get_job_result",
         "cancel_job",
     ];
     if mutation {
-        tools.extend(["write_file", "edit_file"]);
+        tools.extend(["write_file", "edit_file", "create_directory", "move"]);
     }
     ::mcp::endpoint(::mcp::Endpoint::new("projects")
         .only(tools)

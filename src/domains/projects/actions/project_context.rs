@@ -123,7 +123,11 @@ pub async fn get(actor: u64, org: &str, selector: &str) -> laravel::Result<Proje
         machines,
         local_approval_required: true,
         remote_execution_enabled: false,
-        supported_intent_operations: ["read_file", "search_files"],
+        supported_intent_operations: if laravel::config().app.env.as_str() == "testing" {
+            vec!["read_file", "search_files", "list_directory"]
+        } else {
+            vec!["read_file", "search_files"]
+        },
     })
 }
 

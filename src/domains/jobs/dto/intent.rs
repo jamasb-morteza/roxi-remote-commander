@@ -10,6 +10,16 @@ pub struct CreateIntent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    ListDirectory {
+        path: String,
+    },
+    CreateDirectory {
+        path: String,
+    },
+    Move {
+        path: String,
+        destination: String,
+    },
     ReadFile {
         path: String,
     },
@@ -31,7 +41,10 @@ pub enum Operation {
 }
 impl Operation {
     pub fn is_mutation(&self) -> bool {
-        matches!(self, Self::WriteFile { .. } | Self::EditFile { .. })
+        matches!(
+            self,
+            Self::WriteFile { .. } | Self::EditFile { .. } | Self::CreateDirectory { .. } | Self::Move { .. }
+        )
     }
     pub fn validate(&self) -> laravel::Result<()> {
         let valid = |p: &str| {
@@ -41,7 +54,19 @@ impl Operation {
                 && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
         };
         let revision = |r: &str| r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+        let directory_path =
+            |p: &str| valid(p) && p.split('/').all(|c| c.len() <= 255 && !c.starts_with(".roxi-edit-"));
+        let parent = |p: &str| p.rsplit_once('/').map(|(dir, _)| dir.to_owned()).unwrap_or_default();
         match self {
+            Self::ListDirectory { path } => laravel::abort_unless(path == "." || directory_path(path), 422),
+            Self::CreateDirectory { path } => laravel::abort_unless(directory_path(path), 422),
+            Self::Move { path, destination } => laravel::abort_unless(
+                directory_path(path)
+                    && directory_path(destination)
+                    && path != destination
+                    && parent(path) == parent(destination),
+                422,
+            ),
             Self::WriteFile {
                 path,
                 expected_revision,

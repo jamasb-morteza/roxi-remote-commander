@@ -87,7 +87,7 @@ const full = await connect(access);
 const readOnly = await connect(limited);
 try {
   const all = await full.listTools();
-  assert.equal(all.tools.length, 8);
+  assert.equal(all.tools.length, 9);
   const read = all.tools.find((t) => t.name === "read_file");
   assert.deepEqual(read._meta.securitySchemes, [{ type: "oauth2", scopes: ["projects.read", "jobs.submit"] }]);
   assert.equal(read.annotations.readOnlyHint, false);
@@ -128,7 +128,7 @@ try {
     assert.notEqual(renewed.refresh_token, fullTokens.refresh_token);
     const fresh = await connect(renewed.access_token);
     try {
-      assert.equal((await fresh.listTools()).tools.length, 8);
+      assert.equal((await fresh.listTools()).tools.length, 9);
     } finally { await fresh.close(); }
     const old = await fetch(resource, {
       method: "POST",

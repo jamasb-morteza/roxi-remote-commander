@@ -192,3 +192,100 @@ fn managed_mutation_cli_requires_local_interactive_approval() {
     assert!(!output.status.success());
     assert!(!state.exists());
 }
+
+#[tokio::test]
+#[ignore = "requires real delegated systemd and Landlock"]
+async fn isolated_directory_mutations_are_typed_bounded_and_no_overwrite() {
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
+    fs::set_permissions(tmp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::set_permissions(root.join("src"), fs::Permissions::from_mode(0o700)).unwrap();
+    let binary = tmp.path().join("agent");
+    fs::copy(env!("CARGO_BIN_EXE_roxi-agent"), &binary).unwrap();
+    fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    let state = tmp.path().join("state");
+    let store = Store::open(&state).unwrap();
+    let profile = store.create("https://example.test", "Directory QA").unwrap().id;
+    let owner = LocalMutationOwner::new(store, &binary).unwrap();
+    let create = |path: &str| Mutation::CreateDirectory { path: path.into() };
+    let rename = |path: &str, destination: &str| Mutation::Move {
+        path: path.into(),
+        destination: destination.into(),
+    };
+    let run = async |job, op| {
+        owner
+            .execute(profile, job, &root, op, Arc::new(MutationControl::default()))
+            .await
+    };
+    let job = identity();
+    let r = run(job, create("src/new")).await.unwrap();
+    assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&r.stdout).unwrap(),
+        serde_json::json!({"kind":"created","path":"src/new"})
+    );
+    assert_eq!(
+        fs::metadata(root.join("src/new")).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(owner.receipt(profile, job).await.unwrap(), Some(r));
+    assert!(run(job, create("src/new")).await.is_err());
+    assert_eq!(
+        run(identity(), create("src/new")).await.unwrap().state,
+        TerminalState::Failed
+    );
+    let r = run(identity(), rename("src/new", "src/renamed")).await.unwrap();
+    assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&r.stdout).unwrap(),
+        serde_json::json!({"kind":"moved","path":"src/new","destination":"src/renamed","entry_kind":"directory"})
+    );
+    assert!(!root.join("src/new").exists());
+    fs::write(root.join("src/file"), "source").unwrap();
+    fs::set_permissions(root.join("src/file"), fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(root.join("src/existing"), "destination").unwrap();
+    assert_eq!(
+        run(identity(), rename("src/file", "src/existing")).await.unwrap().state,
+        TerminalState::Failed
+    );
+    assert_eq!(fs::read_to_string(root.join("src/existing")).unwrap(), "destination");
+    let r = run(identity(), rename("src/file", "src/moved")).await.unwrap();
+    assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
+    assert_eq!(fs::read_to_string(root.join("src/moved")).unwrap(), "source");
+    fs::write(root.join("src/renamed/child"), "keep").unwrap();
+    let outside = tmp.path().join("outside");
+    fs::write(&outside, "untouched").unwrap();
+    std::os::unix::fs::symlink(&outside, root.join("src/link")).unwrap();
+    fs::hard_link(&outside, root.join("src/hard")).unwrap();
+    for path in ["src/renamed", "src/link", "src/hard"] {
+        assert_eq!(
+            run(identity(), rename(path, "src/denied")).await.unwrap().state,
+            TerminalState::Failed
+        );
+        assert!(!root.join("src/denied").exists());
+    }
+    for op in [
+        rename("src/moved", "other"),
+        rename("src/moved", "src/../outside"),
+        create("src/.roxi-edit-hidden"),
+        create("missing/child"),
+    ] {
+        assert!(run(identity(), op).await.is_err());
+    }
+    let control = Arc::new(MutationControl::default());
+    control.cancel().unwrap();
+    assert_eq!(
+        owner
+            .execute(profile, identity(), &root, create("src/cancel"), control)
+            .await
+            .unwrap()
+            .state,
+        TerminalState::Cancelled
+    );
+    assert!(!root.join("src/cancel").exists());
+    assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+    assert_eq!(fs::read_to_string(root.join("src/renamed/child")).unwrap(), "keep");
+}

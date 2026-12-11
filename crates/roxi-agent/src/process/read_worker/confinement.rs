@@ -24,19 +24,30 @@ pub(in crate::process) fn landlock_abi() -> Result<i64> {
     Ok(abi)
 }
 pub(in crate::process) fn apply(root: RawFd) -> Result<i64> {
-    apply_policy(root, None)
+    apply_policy(root, None, Policy::Read)
 }
 
 /// A distinct policy for a typed, trusted mutation worker. No arbitrary code,
 /// truncation, cross-directory referral, directory creation or execution.
-pub(in crate::process) fn apply_mutation(root: RawFd, owner_lock: RawFd) -> Result<i64> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::process) enum Policy {
+    Read,
+    List,
+    FileMutation,
+    CreateDirectory,
+    Move,
+}
+pub(in crate::process) fn apply_listing(root: RawFd) -> Result<i64> {
+    apply_policy(root, None, Policy::List)
+}
+pub(in crate::process) fn apply_mutation(root: RawFd, owner_lock: RawFd, policy: Policy) -> Result<i64> {
     if owner_lock <= 2 || owner_lock == root {
         return Err(Error::Isolation);
     }
-    apply_policy(root, Some(owner_lock))
+    apply_policy(root, Some(owner_lock), policy)
 }
 
-fn apply_policy(root: RawFd, owner_lock: Option<RawFd>) -> Result<i64> {
+fn apply_policy(root: RawFd, owner_lock: Option<RawFd>, policy: Policy) -> Result<i64> {
     let abi = landlock_abi()?;
     // ABI 3 includes truncate; ABI 4 adds TCP bind/connect. Read workers
     // receive only READ. Mutation workers may create/remove regular files
@@ -59,10 +70,11 @@ fn apply_policy(root: RawFd, owner_lock: Option<RawFd>) -> Result<i64> {
     let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     let rule = PathRule {
         access: READ
-            | if owner_lock.is_some() {
-                (1 << 1) | (1 << 5) | (1 << 8)
-            } else {
-                0
+            | match policy {
+                Policy::Read | Policy::List => 0,
+                Policy::FileMutation => (1 << 1) | (1 << 5) | (1 << 8),
+                Policy::CreateDirectory => 1 << 7,
+                Policy::Move => (1 << 4) | (1 << 5) | (1 << 7) | (1 << 8),
             },
         parent: root,
     };
@@ -73,11 +85,11 @@ fn apply_policy(root: RawFd, owner_lock: Option<RawFd>) -> Result<i64> {
         return Err(Error::Isolation);
     }
     drop(fd);
-    seccomp(owner_lock)?;
+    seccomp(owner_lock, policy)?;
     Ok(abi)
 }
 #[cfg(target_arch = "x86_64")]
-fn seccomp(owner_lock: Option<RawFd>) -> Result<()> {
+fn seccomp(owner_lock: Option<RawFd>, policy: Policy) -> Result<()> {
     // Narrow allowlist for the reviewed read/search implementation and Rust
     // allocation/stdio. No clone/exec/socket/ptrace/ioctl or mutation syscalls.
     const LD: u16 = 0x20;
@@ -133,6 +145,10 @@ fn seccomp(owner_lock: Option<RawFd>) -> Result<()> {
         code.push(jump(nr as u32, 0, 1));
         code.push(stmt(RET, ALLOW));
     }
+    if matches!(policy, Policy::List | Policy::Move) {
+        code.push(jump(libc::SYS_getdents64 as u32, 0, 1));
+        code.push(stmt(RET, ALLOW));
+    }
     // mmap's fifth argument is the FD. Anonymous allocation remains allowed.
     if let Some(lock) = owner_lock {
         code.push(jump(libc::SYS_mmap as u32, 0, 4));
@@ -154,13 +170,27 @@ fn seccomp(owner_lock: Option<RawFd>) -> Result<()> {
             code.push(stmt(RET, ERRNO));
             code.push(stmt(RET, ALLOW));
         }
-        for nr in [
-            libc::SYS_flistxattr,
-            libc::SYS_renameat2,
-            libc::SYS_linkat,
-            libc::SYS_unlinkat,
-            libc::SYS_geteuid,
-        ] {
+        if policy == Policy::Move {
+            // The move lane cannot use renameat2 to overwrite or exchange.
+            code.push(jump(libc::SYS_renameat2 as u32, 0, 4));
+            code.push(stmt(LD, 48));
+            code.push(jump(libc::RENAME_NOREPLACE as u32, 0, 1));
+            code.push(stmt(RET, ALLOW));
+            code.push(stmt(RET, ERRNO));
+        }
+        let additional: &[i64] = match policy {
+            Policy::FileMutation => &[
+                libc::SYS_flistxattr,
+                libc::SYS_renameat2,
+                libc::SYS_linkat,
+                libc::SYS_unlinkat,
+                libc::SYS_geteuid,
+            ],
+            Policy::CreateDirectory => &[libc::SYS_mkdirat, libc::SYS_geteuid],
+            Policy::Move => &[libc::SYS_geteuid],
+            _ => &[],
+        };
+        for &nr in additional {
             code.push(jump(nr as u32, 0, 1));
             code.push(stmt(RET, ALLOW));
         }
@@ -176,6 +206,6 @@ fn seccomp(owner_lock: Option<RawFd>) -> Result<()> {
     Ok(())
 }
 #[cfg(not(target_arch = "x86_64"))]
-fn seccomp(_owner_lock: Option<RawFd>) -> Result<()> {
+fn seccomp(_owner_lock: Option<RawFd>, _policy: Policy) -> Result<()> {
     Err(Error::Isolation)
 }

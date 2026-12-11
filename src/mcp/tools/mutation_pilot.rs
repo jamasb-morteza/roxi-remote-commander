@@ -31,6 +31,27 @@ struct EditInput {
     old_text: String,
     new_text: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DirectoryInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    path: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MoveInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    path: String,
+    destination: String,
+}
 fn base(name: &str, description: &str) -> ::mcp::Tool {
     ::mcp::Tool::new(name, description)
         .text("organization_id", "Organization UUID from list_projects")
@@ -41,7 +62,7 @@ fn base(name: &str, description: &str) -> ::mcp::Tool {
             "request_id",
             "Client-generated UUID; reuse only for identical operation",
         )
-        .text("path", "Relative file path in the granted workspace")
+        .text("path", "Relative path in the granted workspace")
         .requires("files.write")
         .meta(crate::mcp::oauth_http::tool_metadata("files.write"))
         .destructive()
@@ -55,11 +76,27 @@ pub fn register() {
     read_pilot::register();
     register_tools();
     ::mcp::endpoint(::mcp::Endpoint::new("filesystem-mutations")
-        .only(["write_file","edit_file","get_job_status","get_job_result","cancel_job"])
+        .only(["write_file","edit_file","create_directory","move","get_job_status","get_job_result","cancel_job"])
         .requires("files.write")
         .instructions("Isolated mutation intent pilot. Production execution disabled. Requires dedicated test credential, explicit workspace write grant and independent local consent."));
 }
 pub(super) fn register_tools() {
+    ::mcp::register(base("create_directory","Submit creation of one new directory (no recursive parents, no overwrite). Requires local consent and isolated mutation lane.")
+        .handle_with(|i:DirectoryInput|async move{
+            scoped("files.write",async |p|{
+                create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,
+                TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::CreateDirectory{path:i.path}).await
+            }).await
+        }));
+    ::mcp::register(base("move","Submit a same-parent no-overwrite rename of one regular single-link file or empty directory. No cross-parent or recursive moves in this pilot.")
+        .text("destination","New relative path with exactly the same parent; must not exist")
+        .handle_with(|i:MoveInput|async move{
+            scoped("files.write",async |p|{
+                create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,
+                TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::Move{path:i.path,destination:i.destination}).await
+            }).await
+        }));
+
     ::mcp::register(base("write_file","Submit a pending UTF-8 create or revision-guarded replacement. Requires explicit local consent and the opt-in isolated managed mutation lane for execution.")
         .optional_text("expected_revision","Omit for create-only; lowercase SHA-256 from read_file for replace-only")
         .text("content","New UTF-8 contents; full operation payload at most 16 KiB")

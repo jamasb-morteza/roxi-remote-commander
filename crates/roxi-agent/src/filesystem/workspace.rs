@@ -121,6 +121,46 @@ impl Workspace {
             root: self.root.try_clone()?,
         })
     }
+    pub(crate) fn open_directory(&self, path: &str) -> Result<File> {
+        self.open_relative(self.pinned_fd(), path, libc::O_RDONLY | libc::O_DIRECTORY)
+    }
+    pub(crate) fn open_relative_directory(&self, dir: &File, name: &str) -> Result<File> {
+        if !super::directory::valid_path(name) || name.contains('/') {
+            return Err(Error::Invalid);
+        }
+        self.open_relative(dir.as_raw_fd(), name, libc::O_RDONLY | libc::O_DIRECTORY)
+    }
+    pub(crate) fn open_directory_entry(&self, dir: &File, name: &str) -> Result<File> {
+        if !super::directory::valid_path(name) || name.contains('/') {
+            return Err(Error::Invalid);
+        }
+        self.open_relative(dir.as_raw_fd(), name, libc::O_PATH)
+    }
+    fn open_relative(&self, dir: i32, path: &str, flags: i32) -> Result<File> {
+        let name = CString::new(path).map_err(|_| Error::Invalid)?;
+        let how = OpenHow {
+            flags: (flags | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+            mode: 0,
+            resolve: NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir,
+                name.as_ptr(),
+                &how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let f = unsafe { File::from_raw_fd(fd as i32) };
+        if f.metadata()?.file_type().is_symlink() {
+            return Err(Error::Invalid);
+        }
+        Ok(f)
+    }
     fn open_file(&self, path: &str) -> Result<File> {
         if path.is_empty()
             || path.len() > 4096

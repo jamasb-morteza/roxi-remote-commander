@@ -2153,6 +2153,35 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     #[cfg(feature = "mcp-for-laravel-rust")]
     {
         Box::pin(setup_mcp_machine_context(&a, &org, &pa, &pb, da, device_b)).await?;
+        #[cfg(feature = "local-mcp-oauth")]
+        if std::env::var_os("ROXI_QA_DIRECTORY_ONLY").is_some() {
+            assert!(
+                mutation_qa && local_oauth_qa(),
+                "directory QA requires native and local OAuth pilot"
+            );
+            Box::pin(directory_oauth_fixture(
+                &app,
+                pilot,
+                aid,
+                bid,
+                &a,
+                &org,
+                &pa,
+                &work_a,
+                &bind_a,
+                &root_a,
+                &root_b,
+                &dir.0.join("state"),
+                &access_a,
+                tls_a.clone(),
+                admission,
+            ))
+            .await?;
+            http.abort();
+            relay.abort();
+            return Ok(());
+        }
+
         if !local_oauth_qa() {
             Box::pin(authenticated_mcp_runner_fixture(
                 &app, &mut pilot, aid, bid, &a, &b, &org, &pa, &pb, &work_a, &work_b, da, device_b, &root_a, &root_b,
@@ -4223,6 +4252,186 @@ async fn mutation_fault_fixture(
     );
     println!(
         "Managed mutation fault acceptance: actual in-flight Hub cancel and grant revocation; lost completion/authorization replies; stalled check; durable authenticated replay/unknown without execution passed"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "local-mcp-oauth")]
+async fn directory_oauth_fixture(
+    app: &Application,
+    mut pilot: roxi_agent::jobs::managed_pilot::ManagedReadPilot,
+    aid: Uuid,
+    bid: Uuid,
+    a: &User,
+    org: &str,
+    project: &str,
+    workspace: &str,
+    binding: &str,
+    root: &std::path::Path,
+    other_root: &std::path::Path,
+    state: &std::path::Path,
+    access: &roxi_agent::connections::credentials::Access,
+    tls: Arc<rustls::ClientConfig>,
+    admission: roxi_agent::scheduler::Admission,
+) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::actions::{cancel_intent, get_project_job},
+        projects::actions::manage_grant,
+        quota::actions::request_quota,
+    };
+    use laravel::testing::MakesHttpRequests;
+    use roxi_agent::{
+        connections::managed_mutation::ManagedMutationSession, jobs::mutation::LocalMutationOwner,
+        journal::TerminalState, process::mutation_worker::MutationControl, profiles::Store,
+    };
+    use serde_json::{Value, json};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let binary =
+        std::path::PathBuf::from(std::env::var_os("ROXI_NATIVE_QA_BINARY").expect("explicit native QA binary"));
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    manage_grant::set(a.id, org, project, binding, &a.id.to_string(), "write").await?;
+    let token = Box::pin(issue_local_mutation_token(app, a, org)).await?;
+    app::mcp::tools::read_pilot::register_oauth();
+    let call = async |name: &str, args: Value| -> Value {
+        let r = qa_http(
+            app.post("/api/mcp/projects")
+                .header("authorization", format!("Bearer {token}"))
+                .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})),
+        )
+        .await;
+        r.assert_ok();
+        r.json()
+    };
+    let submit = async |name: &str, args: Value| -> Uuid {
+        let r = call(name, args).await;
+        assert!(
+            r.get("error").is_none() && r["result"]["isError"] != true,
+            "directory MCP submission failed for {name}: {r}"
+        );
+        let job = &r["result"]["structuredContent"]["intent"];
+        assert_eq!(job["state"], "pending_approval");
+        Uuid::parse_str(job["id"].as_str().unwrap()).unwrap()
+    };
+    let args = |path: &str| json!({"organization_id":org,"project":project,"machine":"app","workspace":workspace,"request_id":Uuid::new_v4().to_string(),"path":path});
+    let result = async |id: Uuid| -> Value {
+        let r = call(
+            "get_job_result",
+            json!({"organization_id":org,"project_id":project,"job_id":id.to_string()}),
+        )
+        .await;
+        assert!(r.get("error").is_none() && r["result"]["isError"] != true);
+        r["result"]["structuredContent"].clone()
+    };
+    let before = request_quota::own_usage(a.id, org).await?.used;
+    fs::create_dir(root.join("nested")).unwrap();
+    fs::set_permissions(root.join("nested"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(root.join("nested/private.txt"), "not returned by list").unwrap();
+    fs::write(root.join(".roxi-edit-hidden"), "hidden").unwrap();
+    std::os::unix::fs::symlink(other_root, root.join("escape")).unwrap();
+    let input = args(".");
+    let list = submit("list_directory", input.clone()).await;
+    assert_eq!(submit("list_directory", input).await, list);
+    let response = call("list_directory", args("../")).await;
+    assert!(response.get("error").is_some() || response["result"]["isError"] == true);
+    assert!(pilot.offer(bid, list).await.is_err());
+    let offer = pilot.offer(aid, list).await.unwrap();
+    assert!(pilot.approve(aid, offer.clone(), other_root).await.is_err());
+    pilot.approve(aid, offer, root).await.unwrap();
+    timeout(Duration::from_secs(12), async {
+        while pilot.has_pending() {
+            pilot.tick(admission).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let listed = result(list).await;
+    assert_eq!(listed["status"]["state"], "succeeded");
+    let listing: Value = serde_json::from_str(listed["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        listing,
+        json!({"path":".","entries":[{"name":"nested","kind":"directory"},{"name":"read.txt","kind":"file"}],"truncated":true})
+    );
+    let create_args = args("nested/new");
+    let created = submit("create_directory", create_args.clone()).await;
+    assert_eq!(submit("create_directory", create_args).await, created);
+    assert!(!root.join("nested/new").exists());
+    // Mutation intent cannot be executed on the active read session.
+    assert!(pilot.offer(aid, created).await.is_err());
+    // Also enforce the fence in PostgreSQL, independently of protocol parsing.
+    let created_id = created.to_string();
+    assert!(db::transaction(async |tx|{
+        db::query!(tx,"UPDATE remote_job_intents SET state='claimed',dispatch_id=gen_random_uuid(),claimed_at=clock_timestamp(),lease_expires_at=clock_timestamp()+interval '120 seconds' WHERE id=CAST({created_id} AS uuid)").update().await
+    }).await.is_err());
+    pilot.shutdown().await.unwrap();
+    drop(pilot);
+    let owner = LocalMutationOwner::new(Store::open(state).unwrap(), &binary).unwrap();
+    let connect = async || {
+        Box::pin(ManagedMutationSession::connect(owner.store(), aid, access, tls.clone()))
+            .await
+            .unwrap()
+    };
+    let mut session = connect().await;
+    let offer = session.offer(created).await.unwrap();
+    let receipt = Box::pin(owner.execute_managed(session, offer, root, Arc::new(MutationControl::default())))
+        .await
+        .unwrap();
+    assert_eq!(receipt.state, TerminalState::Succeeded, "{receipt:?}");
+    assert!(root.join("nested/new").is_dir());
+    let r = result(created).await;
+    assert_eq!(r["status"]["state"], "succeeded");
+    assert_eq!(
+        serde_json::from_str::<Value>(r["receipt"]["stdout"].as_str().unwrap()).unwrap(),
+        json!({"kind":"created","path":"nested/new"})
+    );
+    let mut move_args = args("nested/new");
+    move_args["destination"] = json!("nested/moved");
+    let mut session = connect().await;
+    let moved = submit("move", move_args).await;
+    let offer = session.offer(moved).await.unwrap();
+    let receipt = Box::pin(owner.execute_managed(session, offer, root, Arc::new(MutationControl::default())))
+        .await
+        .unwrap();
+    assert_eq!(receipt.state, TerminalState::Succeeded, "{receipt:?}");
+    assert!(!root.join("nested/new").exists() && root.join("nested/moved").is_dir());
+    let r = result(moved).await;
+    assert_eq!(r["status"]["state"], "succeeded");
+    assert_eq!(
+        serde_json::from_str::<Value>(r["receipt"]["stdout"].as_str().unwrap()).unwrap(),
+        json!({"kind":"moved","path":"nested/new","destination":"nested/moved","entry_kind":"directory"})
+    );
+    Box::pin(owner.reconcile_managed(connect().await, moved)).await.unwrap();
+    let _session = connect().await;
+    let cancelled = submit("create_directory", args("nested/cancelled")).await;
+    cancel_intent::execute(a.id, org, project, &cancelled.to_string()).await?;
+    assert_eq!(
+        get_project_job::status(a.id, org, project, &cancelled.to_string())
+            .await?
+            .state,
+        "cancelled"
+    );
+    assert!(!root.join("nested/cancelled").exists());
+    let mut invalid = args("nested/moved");
+    invalid["destination"] = json!("elsewhere");
+    let denied = call("move", invalid).await;
+    assert!(denied.get("error").is_some() || denied["result"]["isError"] == true);
+    assert_eq!(request_quota::own_usage(a.id, org).await?.used, before + 4);
+    for id in [created, moved] {
+        let id = id.to_string();
+        let events = db::query!(
+            "SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id} AS uuid)"
+        )
+        .scalar::<String>()
+        .await?
+        .unwrap();
+        assert_eq!(events, "created,claimed,mutation_commit_authorized,succeeded");
+    }
+    assert_eq!(
+        fs::read_to_string(other_root.join("read.txt")).unwrap(),
+        "beta scoped result"
+    );
+    println!(
+        "Directory acceptance: local OAuth PKCE, MCP list/create/move, real confined workers over mTLS, lane fence, quota replay and audit passed"
     );
     Ok(())
 }

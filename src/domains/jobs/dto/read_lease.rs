@@ -57,6 +57,49 @@ impl OfferRow {
     }
 }
 impl ReadOffer {
+    pub fn validate_directory_receipt(&self, receipt: &ReadReceipt) -> laravel::Result<()> {
+        if let Operation::ListDirectory { path } = &self.operation {
+            if receipt.state == "succeeded" {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Entry {
+                    name: String,
+                    kind: String,
+                }
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Listing {
+                    path: String,
+                    entries: Vec<Entry>,
+                    truncated: bool,
+                }
+                let listing: Listing = serde_json::from_str(&receipt.stdout).map_err(|_| laravel::abort(422))?;
+                laravel::abort_unless(
+                    listing.path == *path && listing.entries.len() <= 96 && !receipt.truncated,
+                    422,
+                )?;
+                // Truncation belongs to the structured result, not a cut-off JSON receipt.
+                let _ = listing.truncated;
+                let mut last: Option<&str> = None;
+                for e in &listing.entries {
+                    laravel::abort_unless(
+                        !e.name.is_empty()
+                            && e.name.len() <= 255
+                            && e.name != "."
+                            && e.name != ".."
+                            && !e.name.contains('/')
+                            && !e.name.starts_with(".roxi-edit-")
+                            && !e.name.chars().any(char::is_control)
+                            && matches!(e.kind.as_str(), "file" | "directory")
+                            && last.is_none_or(|n| n < e.name.as_str()),
+                        422,
+                    )?;
+                    last = Some(&e.name);
+                }
+            }
+        }
+        Ok(())
+    }
     pub fn proof_message(&self) -> String {
         format!(
             "roxi-read-intent-v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",

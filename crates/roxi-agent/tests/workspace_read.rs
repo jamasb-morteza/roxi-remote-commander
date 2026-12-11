@@ -221,3 +221,40 @@ fn typed_local_cli_writes_and_edits_real_files_without_echoing_content() {
     assert!(!temp.path().join("large.txt").exists());
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
 }
+
+#[test]
+fn bounded_directory_listing_never_follows_links_or_exposes_staging() {
+    use roxi_agent::filesystem::{EntryKind, MAX_DIRECTORY_ENTRIES};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/hello"), "not returned").unwrap();
+    fs::write(root.join("file"), "secret contents").unwrap();
+    fs::write(root.join(".roxi-edit-hidden"), "hidden").unwrap();
+    fs::write(temp.path().join("outside"), "outside").unwrap();
+    std::os::unix::fs::symlink(temp.path(), root.join("escape")).unwrap();
+    fs::hard_link(temp.path().join("outside"), root.join("hard")).unwrap();
+    let ws = Workspace::open(&root).unwrap();
+    let listing = ws.list_directory(".").unwrap();
+    assert!(listing.truncated);
+    assert_eq!(
+        listing
+            .entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.kind))
+            .collect::<Vec<_>>(),
+        vec![("file", EntryKind::File), ("src", EntryKind::Directory)]
+    );
+    assert!(!serde_json::to_string(&listing).unwrap().contains("secret contents"));
+    assert_eq!(ws.list_directory("src").unwrap().entries[0].name, "hello");
+    for path in ["../", "/", "escape", "file", "src/../src", ".roxi-edit-hidden", "./src"] {
+        assert!(ws.list_directory(path).is_err(), "{path}");
+    }
+    for i in 0..200 {
+        fs::write(root.join(format!("entry-{i}")), "").unwrap();
+    }
+    let listing = ws.list_directory(".").unwrap();
+    assert_eq!(listing.entries.len(), MAX_DIRECTORY_ENTRIES);
+    assert!(listing.truncated);
+}

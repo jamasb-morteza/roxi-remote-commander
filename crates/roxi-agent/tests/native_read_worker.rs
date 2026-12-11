@@ -118,7 +118,7 @@ async fn scoped_native_reads_and_searches_use_verified_worker() {
     })
     .await
     .unwrap();
-    for (profile, offer, lease, expected) in [(a, oa, la, "alpha native"), (b, ob, lb, "beta native")] {
+    for (profile, offer, lease, expected) in [(a, oa.clone(), la, "alpha native"), (b, ob, lb, "beta native")] {
         let r = s
             .receipt(
                 Scope {
@@ -134,4 +134,43 @@ async fn scoped_native_reads_and_searches_use_verified_worker() {
         assert_eq!(r.state, TerminalState::Succeeded, "{:?}", r);
         assert!(r.stdout.contains(expected));
     }
+    let mut list = oa.clone();
+    list.id = Uuid::new_v4();
+    list.operation = Operation::ListDirectory { path: ".".into() };
+    list.operation_digest = hex::encode(ring::digest::digest(
+        &ring::digest::SHA256,
+        &serde_json::to_vec(&list.operation).unwrap(),
+    ));
+    let lease = Lease {
+        dispatch_id: Uuid::new_v4(),
+        expires_in: 120,
+    };
+    s.submit(a, &pa, list.clone(), lease.clone(), Instant::now())
+        .await
+        .unwrap();
+    s.pump(admission).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while s.counts() != (0, 0) {
+            s.pump(admission).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let r = s
+        .receipt(
+            Scope {
+                profile: a,
+                project: list.project_id,
+            },
+            list.identity(),
+            &list.supervised_digest(lease.dispatch_id),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.state, TerminalState::Succeeded, "{r:?}");
+    let listing: serde_json::Value = serde_json::from_str(&r.stdout).unwrap();
+    assert_eq!(listing["entries"][0]["name"], "file.txt");
+    assert!(!r.stdout.contains("alpha native"));
 }

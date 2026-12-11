@@ -379,7 +379,11 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
         return Err(Error::Isolation);
     }
-    let landlock_abi = confinement::apply(root.pinned_fd())?;
+    let landlock_abi = if matches!(&input.operation, Operation::ListDirectory { .. }) {
+        confinement::apply_listing(root.pinned_fd())?
+    } else {
+        confinement::apply(root.pinned_fd())?
+    };
     // Fixed safe negative probes, no external target or process is created.
     let filesystem_denial_verified = std::fs::File::open("/proc/self/status").is_err();
     let network_denial_verified = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0) } < 0

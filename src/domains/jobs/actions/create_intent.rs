@@ -26,6 +26,12 @@ pub(crate) async fn execute_with_target(
     }
     input.operation.validate()?;
     let mutation = input.operation.is_mutation();
+    if matches!(
+        &input.operation,
+        crate::domains::jobs::dto::intent::Operation::ListDirectory { .. }
+    ) {
+        laravel::abort_unless(laravel::config().app.env.as_str() == "testing" && target.is_some(), 404)?;
+    }
     // Pending mutation contracts are available only in the isolated
     // development path. No unscoped legacy submission or dispatch.
     if mutation {

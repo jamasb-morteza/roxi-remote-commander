@@ -44,7 +44,7 @@ pub struct ProjectContext {
     pub machines: Vec<ProjectMachine>,
     pub local_approval_required: bool,
     pub remote_execution_enabled: bool,
-    pub supported_intent_operations: [&'static str; 2],
+    pub supported_intent_operations: Vec<&'static str>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

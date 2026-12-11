@@ -33,7 +33,7 @@ async fn load(
         AND j.project_target->'workspace'->>'requested_capability'='write'
         AND j.project_target->'workspace'->>'requested_root'=b.requested_root
         AND j.project_target->'workspace'->>'workspace_id'=b.workspace_id::text
-        AND j.operation->>'kind' IN ('write_file','edit_file')
+        AND j.operation->>'kind' IN ('write_file','edit_file','create_directory','move')
         FOR UPDATE OF j FOR SHARE OF b,g,m,om,u,mc").select_one_as().await?.or_abort(404)?;
     let key = row.public_key.clone();
     Ok((MutationOffer::from_row(row)?, key))

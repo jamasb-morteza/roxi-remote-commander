@@ -561,17 +561,13 @@ async fn local_oauth_mutation_requires_explicit_account_scope_and_workspace_gran
         r.json()["result"]["tools"].clone()
     };
     for token in [&ordinary, &without_scope] {
-        assert!(
-            !tools(token)
-                .await
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t["name"] == "write_file")
-        );
+        assert!(!tools(token).await.as_array().unwrap().iter().any(|t| matches!(
+            t["name"].as_str(),
+            Some("write_file" | "edit_file" | "create_directory" | "move")
+        )));
     }
     let available = tools(&with_scope).await;
-    assert_eq!(available.as_array().unwrap().len(), 10);
+    assert_eq!(available.as_array().unwrap().len(), 13);
     assert!(available.as_array().unwrap().iter().any(|t| {
         t["name"] == "edit_file"
             && t["securitySchemes"][0]["scopes"]
