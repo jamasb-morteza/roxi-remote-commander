@@ -1,0 +1,68 @@
+//! Explicit testing-only admission, with no executable dispatch path.
+use super::read_pilot::{self, scope, scoped};
+use crate::domains::{
+    jobs::{
+        actions::{create_project_intent, list_process_intents},
+        dto::{intent::Operation, process::ProcessRecipe},
+    },
+    projects::dto::context::TargetSelector,
+};
+use serde::Deserialize;
+use serde_json::json;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    recipe: ProcessRecipe,
+    cwd: String,
+    runtime_ms: u32,
+    output_limit_bytes: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListInput {
+    organization_id: String,
+    project_id: String,
+}
+pub fn register() {
+    if !read_pilot::allowed() {
+        return;
+    }
+    read_pilot::register();
+    ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed, fixed workspace probe recipe. No process starts in this admission-only pilot. Arbitrary commands, arguments, executable paths and stdin are not accepted.")
+        .text("organization_id","Organization UUID")
+        .text("project","Project UUID or exact unique name")
+        .text("machine","Alias, role:<role>, or id:<UUID>")
+        .optional_text("workspace","Granted workspace UUID or exact name")
+        .text("request_id","Client-generated UUID; reuse only for identical request")
+        .argument("recipe",json!({"type":"string","enum":["workspace_probe_v1"]}),true)
+        .text("cwd","Workspace-relative directory or '.'")
+        .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":8000}),true)
+        .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":32768}),true)
+        .requires("process.request").only_adds().idempotent().closed_world()
+        .handle_with(|i:StartInput|async move{
+            scoped("process.request",async |p|{
+                create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,
+                    TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
+                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes}).await
+            }).await
+        }));
+    ::mcp::register(::mcp::Tool::new("list_processes","List at most 100 own pending or cancelled process requests in a granted project. This is not a host process list.")
+        .text("organization_id","Organization UUID").text("project_id","Resolved project UUID")
+        .requires("process.request").idempotent().closed_world()
+        .handle_with(|i:ListInput|async move{
+            scoped("process.request",async |p|{
+                Ok(json!({"requests":list_process_intents::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project_id).await?,
+                    "execution_enabled":false}))
+            }).await
+        }));
+    ::mcp::endpoint(::mcp::Endpoint::new("process-admission")
+        .only(["start_process","list_processes","get_job_status","get_job_result","cancel_job"])
+        .requires("process.request")
+        .instructions("Isolated pending-only process contract. No remote process dispatch, host PID or arbitrary shell. Local Runner consent and operation-specific worker acceptance are future gates."));
+}

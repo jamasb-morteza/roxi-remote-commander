@@ -7,3 +7,5 @@ pub mod read_pilot;
 pub mod oauth;
 
 pub mod mutation_pilot;
+
+pub mod process_pilot;

@@ -26,6 +26,17 @@ pub(crate) async fn execute_with_target(
     }
     input.operation.validate()?;
     let mutation = input.operation.is_mutation();
+    let process = input.operation.is_process();
+    if process {
+        laravel::abort_unless(
+            laravel::config().app.env.as_str() == "testing"
+                && target.is_some_and(|t| {
+                    t.workspace.requested_capability == "execute"
+                        && matches!(t.environment.as_deref(), Some("development" | "testing"))
+                }),
+            404,
+        )?;
+    }
     if matches!(
         &input.operation,
         crate::domains::jobs::dto::intent::Operation::ListDirectory { .. }
@@ -54,8 +65,14 @@ pub(crate) async fn execute_with_target(
     let request = &request.to_string();
     db::transaction(async |tx|{
   // Serialize all submissions to a binding. Read grants and membership are explicit, not inferred from ownership.
-  let device=db::query!(tx,"SELECT b.device_id::text FROM workspace_device_bindings b JOIN workspace_grants g ON g.binding_id=b.id AND g.organization_id=b.organization_id AND g.project_id=b.project_id JOIN project_memberships m ON m.project_id=b.project_id AND m.organization_id=b.organization_id AND m.user_id=g.user_id JOIN users u ON u.id=g.user_id JOIN devices d ON d.id=b.device_id AND d.organization_id=b.organization_id WHERE b.id=CAST({binding} AS uuid) AND b.organization_id=CAST({org} AS uuid) AND b.project_id=CAST({project} AS uuid) AND b.state='pending' AND g.user_id={actor} AND u.email_verified_at IS NOT NULL AND d.revoked_at IS NULL AND (NOT {mutation} OR (g.capability='write' AND m.role IN ('owner','developer'))) FOR UPDATE OF b FOR SHARE OF g,m,u,d").scalar::<String>().await?.or_abort(404)?;
+  let device=db::query!(tx,"SELECT b.device_id::text FROM workspace_device_bindings b JOIN workspace_grants g ON g.binding_id=b.id AND g.organization_id=b.organization_id AND g.project_id=b.project_id JOIN project_memberships m ON m.project_id=b.project_id AND m.organization_id=b.organization_id AND m.user_id=g.user_id JOIN users u ON u.id=g.user_id JOIN devices d ON d.id=b.device_id AND d.organization_id=b.organization_id WHERE b.id=CAST({binding} AS uuid) AND b.organization_id=CAST({org} AS uuid) AND b.project_id=CAST({project} AS uuid) AND b.state='pending' AND g.user_id={actor} AND u.email_verified_at IS NOT NULL AND d.revoked_at IS NULL AND (NOT {mutation} OR (g.capability='write' AND m.role IN ('owner','developer'))) AND (NOT {process} OR (g.capability='execute' AND m.role IN ('owner','developer'))) FOR UPDATE OF b FOR SHARE OF g,m,u,d").scalar::<String>().await?.or_abort(404)?;
   if let Some(target)=target {laravel::abort_unless(target.device_id==device && target.workspace.binding_id==*binding && target.organization_id==org && target.project_id==project,409)?;}
+  if process {
+    // Recheck the live machine environment under a shared lock; the
+    // routing snapshot alone is not current authorization.
+    let environment=db::query!(tx,"SELECT c.environment FROM project_machine_context c JOIN devices d ON d.id=c.device_id AND d.organization_id=c.organization_id JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id JOIN organization_memberships om ON om.organization_id=c.organization_id AND om.user_id={actor} WHERE c.organization_id=CAST({org} AS uuid) AND c.project_id=CAST({project} AS uuid) AND c.device_id=CAST({device} AS uuid) AND p.revoked_at IS NULL FOR SHARE OF c,p,om").scalar::<String>().await?.or_abort(404)?;
+    laravel::abort_unless(matches!(environment.as_str(),"development"|"testing"),404)?;
+  }
   request_quota::lock(tx,org,actor).await?;
   let prior:Option<Intent>=db::query!(tx,"SELECT id::text AS id,state,binding_id::text AS binding_id,request_id::text AS request_id,operation_digest,project_target FROM remote_job_intents WHERE organization_id=CAST({org} AS uuid) AND project_id=CAST({project} AS uuid) AND actor_id={actor} AND request_id=CAST({request} AS uuid)").select_one_as().await?;
   if let Some(prior)=prior{laravel::abort_unless(prior.binding_id==*binding && prior.operation_digest==digest,409)?;return Ok(prior)}

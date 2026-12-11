@@ -10,6 +10,12 @@ pub struct CreateIntent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
+    StartProcess {
+        recipe: super::process::ProcessRecipe,
+        cwd: String,
+        runtime_ms: u32,
+        output_limit_bytes: u32,
+    },
     ListDirectory {
         path: String,
     },
@@ -46,6 +52,15 @@ impl Operation {
             Self::WriteFile { .. } | Self::EditFile { .. } | Self::CreateDirectory { .. } | Self::Move { .. }
         )
     }
+    pub fn is_process(&self) -> bool {
+        matches!(self, Self::StartProcess { .. })
+    }
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self,
+            Self::ReadFile { .. } | Self::SearchFiles { .. } | Self::ListDirectory { .. }
+        )
+    }
     pub fn validate(&self) -> laravel::Result<()> {
         let valid = |p: &str| {
             !p.is_empty()
@@ -57,6 +72,12 @@ impl Operation {
         let directory_path =
             |p: &str| valid(p) && p.split('/').all(|c| c.len() <= 255 && !c.starts_with(".roxi-edit-"));
         match self {
+            Self::StartProcess {
+                cwd,
+                runtime_ms,
+                output_limit_bytes,
+                ..
+            } => super::process::validate_request(cwd, *runtime_ms, *output_limit_bytes),
             Self::ListDirectory { path } => laravel::abort_unless(path == "." || directory_path(path), 422),
             Self::CreateDirectory { path } => laravel::abort_unless(directory_path(path), 422),
             Self::Move { path, destination } => laravel::abort_unless(

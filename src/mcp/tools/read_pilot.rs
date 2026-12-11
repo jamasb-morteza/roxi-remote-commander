@@ -34,11 +34,16 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
     if p.can_submit && mcp_pilot::may_mutate(&p.id).await.ok()? {
         caller = caller.allow(["files.write"]);
     }
+    if p.can_submit && mcp_pilot::may_request_process(&p.id).await.ok()? {
+        caller = caller.allow(["process.request"]);
+    }
     Some(caller)
 }
 
 async fn principal(ability: &str) -> laravel::Result<Principal> {
     if super::oauth::selected() {
+        // Terminal admission is not part of existing OAuth grants.
+        laravel::abort_unless(ability != "process.request", 403)?;
         if ability == "files.write" {
             #[cfg(feature = "local-mcp-oauth")]
             if crate::mcp::local_oauth::enabled() {
@@ -56,6 +61,9 @@ async fn principal(ability: &str) -> laravel::Result<Principal> {
     laravel::abort_unless(!matches!(ability, "jobs.submit" | "jobs.cancel") || p.can_submit, 403)?;
     if ability == "files.write" {
         laravel::abort_unless(p.can_submit && mcp_pilot::may_mutate(&p.id).await?, 403)?;
+    }
+    if ability == "process.request" {
+        laravel::abort_unless(p.can_submit && mcp_pilot::may_request_process(&p.id).await?, 403)?;
     }
     Ok(p)
 }
