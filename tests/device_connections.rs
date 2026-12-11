@@ -5105,6 +5105,7 @@ async fn process_recovery_fixture(
         | "hold_policy" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
         "crash" | "cancel" => gateway::MutationFault::PauseAuthorize(crash_gate.clone()),
         "completion" => gateway::MutationFault::LoseCompletionReply,
+        "claim_loss" => gateway::MutationFault::LoseClaimReply,
         "output" => gateway::MutationFault::PauseOutput(crash_gate.clone()),
         "dual_live" | "dual_truncated" | "dual_crash" => gateway::MutationFault::PauseStderr(crash_gate.clone()),
         "dual_loss" | "dual_revoke" | "dual_unknown" => gateway::MutationFault::LoseOutputReply,
@@ -5703,6 +5704,93 @@ async fn process_recovery_fixture(
         workspace_id: Uuid::parse_str(workspace).unwrap(),
         actor_id: actor.id,
     };
+    if mode == "claim_loss" {
+        use app::domains::jobs::actions::read_lease;
+
+        // The signed claim committed, but the daemon never received a lease.
+        let id_text = id.to_string();
+        let lease = db::query!(
+            "SELECT state,process_authorized_at IS NULL AND receipt IS NULL AND
+          dispatch_id IS NOT NULL AND lease_expires_at = claimed_at + interval '120 seconds'
+          FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)"
+        )
+        .select_one_as::<(String, bool)>()
+        .await?
+        .unwrap();
+        assert_eq!(lease, ("claimed".to_owned(), true));
+        {
+            let store = Store::open(state).unwrap();
+            let journal = Journal::open_process(&store.profile_dir(profile), profile)
+                .await
+                .unwrap();
+            assert!(journal.audit(identity).await.unwrap().is_empty());
+            assert!(journal.receipt(identity).await.unwrap().is_none());
+            assert!(journal.unknown_jobs().await.unwrap().is_empty());
+            journal.close().await;
+        }
+        let (stop, daemon) = start();
+        ready().await;
+        let reject_replay = async || {
+            assert!(
+                local(Process::Reconcile {
+                    profile_id: profile,
+                    job_id: id
+                })
+                .await
+                .ok
+            );
+            until("reconcile_rejected").await;
+        };
+        reject_replay().await;
+
+        // Read the real deadline. Do not fast-forward or mutate the lease row.
+        tokio::time::timeout(Duration::from_secs(125), async {
+            loop {
+                let expired = db::query!(
+                    "SELECT lease_expires_at <= clock_timestamp()
+                    FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)"
+                )
+                .scalar::<bool>()
+                .await?
+                .unwrap();
+                if expired {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Ok::<_, laravel::Error>(())
+        })
+        .await
+        .expect("unacknowledged claim did not expire")?;
+        assert_eq!(read_lease::expire().await?, 1);
+        assert_eq!(read_lease::expire().await?, 0);
+        reject_replay().await;
+        stop.send(()).unwrap();
+        daemon.await.unwrap().unwrap();
+
+        let terminal = get_project_job::result(actor.id, org, project, &id_text).await?;
+        assert!(terminal.receipt.is_none());
+        assert_eq!(
+            get_project_job::status(actor.id, org, project, &id_text).await?.state,
+            "unknown"
+        );
+        let out = page(0, "stdout").await;
+        assert_eq!(out["eof"], true);
+        assert_eq!(out["available"], false);
+        let audit = db::query!(
+            "SELECT string_agg(event,',' ORDER BY seq)
+            FROM remote_job_intent_events WHERE intent_id=CAST({id_text} AS uuid)"
+        )
+        .scalar::<String>()
+        .await?
+        .unwrap();
+        assert_eq!(audit, "created,claimed,unknown");
+        assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+        println!(
+            "Actual managed Claim reply loss: real 120-second expiry, no GO or local proof, restart replay rejected"
+        );
+        return Ok(());
+    }
     {
         let store = Store::open(state).unwrap();
         let journal = Journal::open_process(&store.profile_dir(profile), profile)

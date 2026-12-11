@@ -52,6 +52,8 @@ pub enum MutationFault {
     PauseAuthorize(Arc<MutationGate>),
     PauseFailedCompletion(Arc<MutationGate>),
     LoseAuthorizeReply,
+    #[cfg(all(feature = "local-mcp-oauth", feature = "qa-mutation-faults"))]
+    LoseClaimReply,
     LoseCompletionReply,
     PauseOutput(Arc<MutationGate>),
     PauseStderr(Arc<MutationGate>),
@@ -90,7 +92,8 @@ impl MutationFaults {
             (
                 MutationFault::PauseAuthorize(_) | MutationFault::LoseAuthorizeReply,
                 Command::Authorize { .. }
-            ) | (MutationFault::LoseCompletionReply, Command::Complete { .. })
+            ) | (MutationFault::LoseClaimReply, Command::Claim { .. })
+                | (MutationFault::LoseCompletionReply, Command::Complete { .. })
                 | (MutationFault::StallCheck, Command::Check { .. })
                 | (MutationFault::StallProcessPoll, Command::PollControl { .. })
                 | (
@@ -509,7 +512,8 @@ async fn run_session(
                     }
                     #[cfg(feature="qa-mutation-faults")]
                     if matches!((&fault,&result),
-                        (Some(MutationFault::LoseAuthorizeReply),Outcome::Authorized)
+                        (Some(MutationFault::LoseClaimReply),Outcome::Lease(_))
+                        |(Some(MutationFault::LoseAuthorizeReply),Outcome::Authorized)
                         |(Some(MutationFault::LoseOutputReply),Outcome::OutputAccepted{..})
                         |(Some(MutationFault::LoseCompletionReply),Outcome::Completion(_))){
                         return "transport_error";
