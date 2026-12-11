@@ -255,7 +255,8 @@ impl ManagedProcessSession {
     }
     pub async fn claim(&mut self, store: &Store, offer: &Offer) -> Result<(Lease, Instant)> {
         offer.validate(&self.binding)?;
-        if store.binding(self.profile)?.as_ref() != Some(&self.binding)
+        if store.enabled(self.profile)?
+            || store.binding(self.profile)?.as_ref() != Some(&self.binding)
             || offer.organization_id != self.principal.organization_id
             || offer.state != "pending_approval"
             || offer.dispatch_id.is_some()

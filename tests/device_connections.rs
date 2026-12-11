@@ -4645,6 +4645,19 @@ async fn process_oauth_fixture(
         .is_err()
     );
     assert_eq!(result(first).await["status"]["state"], "pending_approval");
+    // Local profile ownership can change while the operator approval is outstanding.
+    let mut session = connect().await;
+    let offer = session.offer(first).await.unwrap();
+    let stale_consent =
+        Box::pin(
+            owner.execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| {
+                owner.store().set_enabled(aid, true)
+            }),
+        )
+        .await;
+    owner.store().set_enabled(aid, false).unwrap();
+    assert!(matches!(stale_consent, Err(Error::Authentication)));
+    assert_eq!(result(first).await["status"]["state"], "pending_approval");
     let mut session = connect().await;
     let offer = session.offer(first).await.unwrap();
     let receipt = Box::pin(owner.execute_managed(
