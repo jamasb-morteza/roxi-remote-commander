@@ -127,11 +127,18 @@ pub struct LocalProcessOwner {
 }
 impl LocalProcessOwner {
     pub fn new(store: Store, binary: &Path) -> Result<Self> {
-        Ok(Self {
-            store: Arc::new(store),
-            backend: Arc::new(NativeProcessBackend::new(binary)?),
+        Ok(Self::with_backend(
+            Arc::new(store),
+            Arc::new(NativeProcessBackend::new(binary)?),
+        ))
+    }
+
+    pub(crate) fn with_backend(store: Arc<Store>, backend: Arc<NativeProcessBackend>) -> Self {
+        Self {
+            store,
+            backend,
             slot: Arc::new(tokio::sync::Semaphore::new(1)),
-        })
+        }
     }
     pub async fn execute(
         &self,
@@ -316,19 +323,26 @@ impl LocalProcessOwner {
         &self.store
     }
 
-    /// Explicit local approval of an authenticated remote request. The
-    /// backend never takes a caller-selected command or executable.
-    pub async fn execute_managed(
+    pub(crate) fn preview_managed(
         &self,
-        mut session: crate::connections::managed_process::ManagedProcessSession,
-        offer: ManagedOffer,
+        session: &crate::connections::managed_process::ManagedProcessSession,
+        offer: &ManagedOffer,
         root: &Path,
-        control: Arc<ProcessControl>,
-        approve: impl FnOnce(&Approval) -> Result<()>,
-    ) -> Result<Receipt> {
-        use crate::journal::TerminalState;
-        use crate::process::process_worker::terminal;
-        let slot = self.slot.clone().try_acquire_owned().map_err(|_| Error::Capacity)?;
+    ) -> Result<Approval> {
+        self.prepare_managed(session, offer, root)
+            .map(|(_, _, approval)| approval)
+    }
+
+    fn prepare_managed(
+        &self,
+        session: &crate::connections::managed_process::ManagedProcessSession,
+        offer: &ManagedOffer,
+        root: &Path,
+    ) -> Result<(
+        PreparedProcess,
+        crate::process::process_worker::ExecutableIdentity,
+        Approval,
+    )> {
         let profile = session.profile();
         let binding = self.store.binding(profile)?.ok_or(Error::Authentication)?;
         offer.validate(&binding)?;
@@ -350,6 +364,25 @@ impl LocalProcessOwner {
         approval.body["device"] = offer.device_id.to_string().into();
         approval.body["operation_digest"] = offer.operation_digest.clone().into();
         approval.digest = digest(&serde_json::to_vec(&approval.body).map_err(|_| Error::Invalid)?);
+        Ok((prepared, executable, approval))
+    }
+
+    /// Explicit local approval of an authenticated remote request. The
+    /// backend never takes a caller-selected command or executable.
+    pub async fn execute_managed(
+        &self,
+        mut session: crate::connections::managed_process::ManagedProcessSession,
+        offer: ManagedOffer,
+        root: &Path,
+        control: Arc<ProcessControl>,
+        approve: impl FnOnce(&Approval) -> Result<()>,
+    ) -> Result<Receipt> {
+        use crate::journal::TerminalState;
+        use crate::process::process_worker::terminal;
+        let slot = self.slot.clone().try_acquire_owned().map_err(|_| Error::Capacity)?;
+        let profile = session.profile();
+        let job = offer.identity();
+        let (prepared, executable, approval) = self.prepare_managed(&session, &offer, root)?;
         approve(&approval)?;
         prepared.revalidate()?;
         if self.backend.identity()? != executable {

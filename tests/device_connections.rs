@@ -4590,15 +4590,54 @@ async fn process_oauth_fixture(
     };
     let before = request_quota::own_usage(a.id, org).await?.used;
     let input = args(4096);
-    let first = submit(input.clone()).await;
-    assert_eq!(submit(input).await, first);
-    assert!(pilot.offer(aid, first).await.is_err());
-    let first_id = first.to_string();
+    let scheduled = submit(input.clone()).await;
+    assert_eq!(submit(input).await, scheduled);
+    assert!(pilot.offer(aid, scheduled).await.is_err());
+    let first_id = scheduled.to_string();
     assert!(db::transaction(async |tx|{
         db::query!(tx,"UPDATE remote_job_intents SET state='claimed',dispatch_id=gen_random_uuid(),claimed_at=clock_timestamp(),lease_expires_at=clock_timestamp()+interval '120 seconds' WHERE id=CAST({first_id} AS uuid)").update().await
     }).await.is_err());
     pilot.shutdown().await.unwrap();
     drop(pilot);
+    {
+        use roxi_agent::{jobs::supervisor::ReadSupervisor, scheduler::Scope};
+        let mut execution = ReadSupervisor::isolated_local(Store::open(state).unwrap(), &binary).unwrap();
+        execution.enable_process_pilot(&binary).unwrap();
+        let mut session = ManagedProcessSession::connect(execution.store(), aid, access_a, tls_a.clone())
+            .await
+            .unwrap();
+        let offer = session.offer(scheduled).await.unwrap();
+        let scope = Scope {
+            profile: aid,
+            project: offer.project_id,
+        };
+        execution.enqueue_process(session, offer, root, |_| Ok(())).unwrap();
+        assert_eq!(execution.counts(), (1, 0));
+        assert_eq!(result(scheduled).await["status"]["state"], "pending_approval");
+        let mut paused = execution.local_admission().unwrap();
+        paused.isolation_verified = false;
+        execution.pump(paused).await.unwrap();
+        assert_eq!(execution.counts(), (1, 0));
+        execution.cancel(scope, scheduled).unwrap();
+        execution.pump(paused).await.unwrap();
+        assert_eq!(execution.counts(), (0, 0));
+        assert_eq!(result(scheduled).await["status"]["state"], "pending_approval");
+        let mut session = ManagedProcessSession::connect(execution.store(), aid, access_a, tls_a.clone())
+            .await
+            .unwrap();
+        let offer = session.offer(scheduled).await.unwrap();
+        execution.enqueue_process(session, offer, root, |_| Ok(())).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            while execution.counts() != (0, 0) {
+                execution.pump(execution.local_admission().unwrap()).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(result(scheduled).await["status"]["state"], "succeeded");
+        execution.shutdown().await.unwrap();
+    }
     let owner = LocalProcessOwner::new(Store::open(state).unwrap(), &binary).unwrap();
     let connect = async || {
         Box::pin(ManagedProcessSession::connect(
@@ -4610,6 +4649,9 @@ async fn process_oauth_fixture(
         .await
         .unwrap()
     };
+    let initial = connect().await;
+    let first = submit(args(4096)).await;
+    drop(initial);
     let mut other = Box::pin(ManagedProcessSession::connect(
         owner.store(),
         bid,
@@ -4818,8 +4860,8 @@ async fn process_oauth_fixture(
             .state,
         "unknown"
     );
-    assert_eq!(request_quota::own_usage(a.id, org).await?.used, before + 8);
-    for id in [first, short] {
+    assert_eq!(request_quota::own_usage(a.id, org).await?.used, before + 9);
+    for id in [first, short, scheduled] {
         let id = id.to_string();
         let events = db::query!(
             "SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id} AS uuid)"

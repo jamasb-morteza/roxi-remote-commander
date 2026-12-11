@@ -224,6 +224,7 @@ impl ReadSupervisor {
         offer.validate(&binding)?;
         if self.fenced.contains(&profile)
             || self.mutations.busy(profile)
+            || self.processes.busy(profile)
             || self.queued.values().any(|q| q.request.scope.profile == profile)
             || self.running.values().any(|r| r.request.scope.profile == profile)
             || self.store.enabled(profile)?

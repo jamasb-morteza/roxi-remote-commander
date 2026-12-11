@@ -94,6 +94,7 @@ pub struct ReadSupervisor {
     native: Option<crate::process::read_worker::NativeReadBackend>,
     scheduler: Scheduler,
     mutations: mutation::Mutations,
+    processes: process::Processes,
     grants: BTreeMap<(Scope, Uuid), Grant>,
     journals: BTreeMap<Uuid, Arc<Journal>>,
     queued: BTreeMap<Uuid, Queued>,
@@ -122,6 +123,7 @@ impl ReadSupervisor {
             native: None,
             scheduler: Scheduler::new_scoped(limits, queues)?,
             mutations: mutation::Mutations::default(),
+            processes: process::Processes::default(),
             grants: BTreeMap::new(),
             journals: BTreeMap::new(),
             queued: BTreeMap::new(),
@@ -211,7 +213,7 @@ impl ReadSupervisor {
         &self.store
     }
     fn check(&self, profile: Uuid, principal: &Principal, offer: &Offer) -> Result<()> {
-        if self.mutations.busy(profile) {
+        if self.mutations.busy(profile) || self.processes.busy(profile) {
             return Err(Error::Conflict);
         }
 
@@ -403,6 +405,10 @@ impl ReadSupervisor {
         }
     }
     pub fn cancel(&self, scope: Scope, id: Uuid) -> Result<()> {
+        if self.processes.active(scope, id) {
+            self.processes.cancel_matching(|r| r.scope == scope && r.id == id);
+            return Ok(());
+        }
         if self.mutations.active(scope, id) {
             return self.mutations.cancel(scope, id);
         }
@@ -422,6 +428,8 @@ impl ReadSupervisor {
             return Err(Error::Invalid);
         }
         self.revoked_workspaces.insert(key);
+        self.processes
+            .cancel_matching(|r| r.scope == scope && r.workspace == workspace);
         self.mutations
             .cancel_matching(|r| r.scope == scope && r.workspace == workspace);
         for q in self
@@ -446,6 +454,7 @@ impl ReadSupervisor {
         self.cancel_profile(profile);
     }
     pub(crate) fn cancel_profile(&self, profile: Uuid) {
+        self.processes.cancel_matching(|r| r.scope.profile == profile);
         self.mutations.cancel_matching(|r| r.scope.profile == profile);
         for q in self.queued.values().filter(|q| q.request.scope.profile == profile) {
             let _ = q.cancel.cancel();
@@ -456,6 +465,7 @@ impl ReadSupervisor {
     }
     pub(crate) fn is_active(&self, scope: Scope, id: Uuid) -> bool {
         self.mutations.active(scope, id)
+            || self.processes.active(scope, id)
             || self.queued.get(&id).is_some_and(|q| q.request.scope == scope)
             || self.running.get(&id).is_some_and(|r| r.request.scope == scope)
     }
@@ -466,7 +476,8 @@ impl ReadSupervisor {
     /// its slot while it can still access a workspace.
     pub async fn pump(&mut self, mut admission: Admission) -> Result<()> {
         self.mutations.reap(&mut self.scheduler).await?;
-        if self.mutations.fenced() {
+        self.processes.reap(&mut self.scheduler).await?;
+        if self.mutations.fenced() || self.processes.fenced() {
             admission.isolation_verified = false;
         }
         let done: Vec<_> = self
@@ -514,6 +525,7 @@ impl ReadSupervisor {
             .copied()
             .filter(|(scope, workspace)| {
                 !self.mutations.has_workspace(*scope, *workspace)
+                    && !self.processes.has_workspace(*scope, *workspace)
                     && !self
                         .queued
                         .values()
@@ -536,8 +548,8 @@ impl ReadSupervisor {
                     continue;
                 }
                 crate::scheduler::Lane::Process => {
-                    self.scheduler.finish(req.scope, req.id)?;
-                    return Err(Error::Isolation);
+                    self.processes.start(req, &self.scheduler, self.store.clone())?;
+                    continue;
                 }
             }
             let q = self.queued.remove(&req.id).ok_or(Error::Conflict)?;
@@ -748,6 +760,7 @@ impl ReadSupervisor {
             self.revoke(p);
         }
         self.mutations.cancel_matching(|_| true);
+        self.processes.cancel_matching(|_| true);
         while self.counts() != (0, 0) {
             self.pump(Admission {
                 disk_free: None,
@@ -764,6 +777,7 @@ impl ReadSupervisor {
 impl Drop for ReadSupervisor {
     fn drop(&mut self) {
         self.mutations.cancel_matching(|_| true);
+        self.processes.cancel_matching(|_| true);
         for q in self.queued.values() {
             let _ = q.cancel.cancel();
         }
@@ -774,6 +788,7 @@ impl Drop for ReadSupervisor {
 }
 
 mod mutation;
+mod process;
 
 #[cfg(test)]
 mod tests;

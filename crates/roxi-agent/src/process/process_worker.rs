@@ -31,7 +31,7 @@ impl ProcessControl {
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire)
     }
 }
@@ -90,6 +90,9 @@ impl NativeProcessBackend {
         };
         backend.identity()?;
         Ok(backend)
+    }
+    pub(crate) fn is_fenced(&self) -> bool {
+        self.fenced.load(Ordering::Acquire)
     }
     pub(crate) fn fence(&self) {
         self.fenced.store(true, Ordering::Release);
