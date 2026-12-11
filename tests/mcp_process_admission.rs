@@ -324,3 +324,13 @@ async fn process_admission_has_separate_authority_and_no_dispatch(app: Applicati
     assert_eq!(request_quota::own_usage(owner.id, &o).await?.used, before + 1);
     Ok(())
 }
+
+#[test]
+fn process_contract_has_identical_hub_and_agent_encoding() {
+    let input = serde_json::json!({"kind":"start_process","recipe":"workspace_probe_v1","cwd":"src","runtime_ms":1000,"output_limit_bytes":4096});
+    let hub: app::domains::jobs::dto::intent::Operation = serde_json::from_value(input.clone()).unwrap();
+    let agent: roxi_agent::jobs::process::ProcessRequest = serde_json::from_value(input).unwrap();
+    hub.validate().unwrap();
+    agent.validate().unwrap();
+    assert_eq!(serde_json::to_vec(&hub).unwrap(), serde_json::to_vec(&agent).unwrap());
+}

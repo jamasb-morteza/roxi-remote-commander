@@ -32,10 +32,14 @@ pub(in crate::process) fn apply(root: RawFd) -> Result<i64> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::process) enum Policy {
     Read,
+    Probe,
     List,
     FileMutation,
     CreateDirectory,
     Move,
+}
+pub(in crate::process) fn apply_probe(root: RawFd) -> Result<i64> {
+    apply_policy(root, None, Policy::Probe, None)
 }
 pub(in crate::process) fn apply_listing(root: RawFd) -> Result<i64> {
     apply_policy(root, None, Policy::List, None)
@@ -79,9 +83,9 @@ fn apply_policy(root: RawFd, owner_lock: Option<RawFd>, policy: Policy, destinat
     }
     let fd = unsafe { OwnedFd::from_raw_fd(fd as i32) };
     let rule = PathRule {
-        access: READ
+        access: (if policy == Policy::Probe { 0 } else { READ })
             | match policy {
-                Policy::Read | Policy::List => 0,
+                Policy::Read | Policy::List | Policy::Probe => 0,
                 Policy::FileMutation => (1 << 1) | (1 << 5) | (1 << 8),
                 Policy::CreateDirectory => 1 << 7,
                 Policy::Move => {
@@ -90,7 +94,9 @@ fn apply_policy(root: RawFd, owner_lock: Option<RawFd>, policy: Policy, destinat
             },
         parent: root,
     };
-    if unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 1u32, &rule, 0u32) } != 0 {
+    if policy != Policy::Probe
+        && unsafe { libc::syscall(libc::SYS_landlock_add_rule, fd.as_raw_fd(), 1u32, &rule, 0u32) } != 0
+    {
         return Err(Error::Isolation);
     }
     if let Some(target) = destination {
@@ -186,6 +192,9 @@ fn seccomp(owner_lock: Option<RawFd>, policy: Policy, move_fds: Option<(RawFd, R
         libc::SYS_sigaltstack,
     ];
     for nr in syscalls {
+        if policy == Policy::Probe && matches!(nr, libc::SYS_openat | libc::SYS_openat2) {
+            continue;
+        }
         code.push(jump(nr as u32, 0, 1));
         code.push(stmt(RET, ALLOW));
     }

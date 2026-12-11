@@ -11,6 +11,13 @@ fn main() {
                 .and_then(|p| roxi_agent::process::mutation_worker::child(p, unit));
             std::process::exit(if result.is_ok() { 0 } else { 1 });
         }
+        if cmd == "native-process-probe" {
+            let result = parent
+                .parse()
+                .map_err(|_| Error::Invalid)
+                .and_then(|p| roxi_agent::process::process_worker::child(p, unit));
+            std::process::exit(if result.is_ok() { 0 } else { 1 });
+        }
         if cmd == "native-read-worker" {
             let result = parent
                 .parse()
@@ -394,6 +401,95 @@ async fn run() -> Result<()> {
             if !r.ok {
                 return Err(Error::Conflict);
             }
+        }
+        [
+            cmd,
+            dir,
+            profile,
+            job,
+            project,
+            workspace,
+            actor,
+            root,
+            cwd,
+            runtime_ms,
+            output_limit,
+        ] if cmd == "run-process-local" => {
+            use roxi_agent::{
+                jobs::process::{LocalProcessOwner, ProcessRecipe, ProcessRequest},
+                journal::{JobIdentity, TerminalState},
+                process::process_worker::ProcessControl,
+            };
+            use std::{io::IsTerminal, sync::Arc};
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(Error::Authentication);
+            }
+            let id = |v: &str| Uuid::parse_str(v).map_err(|_| Error::Invalid);
+            let identity = JobIdentity {
+                id: id(job)?,
+                project_id: id(project)?,
+                workspace_id: id(workspace)?,
+                actor_id: actor.parse().map_err(|_| Error::Invalid)?,
+            };
+            let request = ProcessRequest::StartProcess {
+                recipe: ProcessRecipe::WorkspaceProbeV1,
+                cwd: cwd.clone(),
+                runtime_ms: runtime_ms.parse().map_err(|_| Error::Invalid)?,
+                output_limit_bytes: output_limit.parse().map_err(|_| Error::Invalid)?,
+            };
+            let owner = LocalProcessOwner::new(Store::open(Path::new(dir))?, &std::env::current_exe()?)?;
+            let control = Arc::new(ProcessControl::default());
+            let cancel = control.clone();
+            let receipt = owner
+                .execute(id(profile)?, identity, Path::new(root), request, control, |approval| {
+                    println!(
+                        "{}\nApprove this exact fixed local workspace probe? Type YES.",
+                        serde_json::to_string_pretty(approval).map_err(|_| Error::Invalid)?
+                    );
+                    let mut answer = String::new();
+                    std::io::stdin().read_line(&mut answer)?;
+                    if answer.trim() != "YES" {
+                        return Err(Error::Authentication);
+                    }
+                    tokio::spawn(async move {
+                        if tokio::signal::ctrl_c().await.is_ok() {
+                            cancel.cancel();
+                        }
+                    });
+                    Ok(())
+                })
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&receipt).map_err(|_| Error::Invalid)?
+            );
+            if receipt.state != TerminalState::Succeeded {
+                return Err(Error::ProcessExited);
+            }
+        }
+        [cmd, dir, profile, job, project, workspace, actor] if cmd == "process-receipt-local" => {
+            use roxi_agent::journal::JobIdentity;
+            let id = |v: &str| Uuid::parse_str(v).map_err(|_| Error::Invalid);
+            let store = Store::open(Path::new(dir))?;
+            let profile = id(profile)?;
+            store.load(profile)?;
+            let identity = JobIdentity {
+                id: id(job)?,
+                project_id: id(project)?,
+                workspace_id: id(workspace)?,
+                actor_id: actor.parse().map_err(|_| Error::Invalid)?,
+            };
+            let journal = Journal::open_process(&store.profile_dir(profile), profile).await?;
+            journal.recover_after_process_restart().await?;
+            let audit = journal.audit(identity).await?;
+            let state = audit.last().map(|(_, event, _)| event.as_str()).ok_or(Error::Invalid)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(
+                    &serde_json::json!({"state":state,"receipt":journal.receipt(identity).await?})
+                )
+                .map_err(|_| Error::Invalid)?
+            );
         }
         [cmd, dir, profile, job, project, workspace, actor, root] if cmd == "mutate-file-isolated-local" => {
             use roxi_agent::{
@@ -784,7 +880,7 @@ async fn run() -> Result<()> {
         }
         _ => {
             eprintln!(
-                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | daemon-read-pilot[-isolated] DIR (loopback testing only) | daemon-mutation-pilot-isolated DIR | pilot-switch DIR PROFILE read|mutation | mutation-pilot-inspect/reconcile DIR PROFILE JOB | mutation-pilot-open/status/close DIR PROFILE | mutation-pilot-approve DIR PROFILE CONSENT ROOT | mutation-pilot-cancel DIR PROFILE PROJECT JOB | read-pilot-open/status/close/reconcile DIR PROFILE_ID | read-pilot-inspect DIR PROFILE_ID JOB_ID | read-pilot-approve DIR PROFILE_ID CONSENT_ID ROOT | read-pilot-cancel DIR PROFILE_ID PROJECT_ID JOB_ID | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | mutate-file-isolated-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR ROOT (typed JSON stdin, local operator only) | mutate-file-local ROOT (typed JSON stdin, local operator only) | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | sandbox-status | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-managed-mutation DIR PROFILE_ID JOB_ID ROOT (interactive local loopback pilot) | reconcile-managed-mutation DIR PROFILE_ID JOB_ID | run-read-intent[-isolated] DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | reconcile-read-receipts DIR PROFILE_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
+                "Usage: roxi-agent --version | init DIR | add-profile DIR HTTPS_ORIGIN LABEL | list DIR | capabilities | sample DIR | record-sample DIR PROFILE_ID | history DIR PROFILE_ID | limits | watch DIR PROFILE_ID COUNT | trust-ca DIR PROFILE_ID CA_DER | connect DIR HTTPS_ORIGIN LABEL | connect-resume DIR PROFILE_ID | connect-certificate DIR PROFILE_ID | connect-cancel DIR PROFILE_ID | pair DIR PROFILE_ID | enable/disable DIR PROFILE_ID | daemon DIR | daemon-read-pilot[-isolated] DIR (loopback testing only) | daemon-mutation-pilot-isolated DIR | pilot-switch DIR PROFILE read|mutation | mutation-pilot-inspect/reconcile DIR PROFILE JOB | mutation-pilot-open/status/close DIR PROFILE | mutation-pilot-approve DIR PROFILE CONSENT ROOT | mutation-pilot-cancel DIR PROFILE PROJECT JOB | read-pilot-open/status/close/reconcile DIR PROFILE_ID | read-pilot-inspect DIR PROFILE_ID JOB_ID | read-pilot-approve DIR PROFILE_ID CONSENT_ID ROOT | read-pilot-cancel DIR PROFILE_ID PROJECT_ID JOB_ID | monitor-history DIR | worker-probe CONCURRENCY | read-file ROOT RELATIVE_PATH | search-files ROOT QUERY RELATIVE_PATH... | profile-status DIR | connect-profile/disconnect-profile/retry-profile DIR PROFILE_ID | run-process-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR ROOT CWD RUNTIME_MS OUTPUT_BYTES | process-receipt-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR | mutate-file-isolated-local DIR PROFILE JOB PROJECT WORKSPACE ACTOR ROOT (typed JSON stdin, local operator only) | mutate-file-local ROOT (typed JSON stdin, local operator only) | edit-file-local ROOT RELATIVE_PATH new|SHA256 (UTF-8 stdin) | sandbox-status | run-sandbox-local ROOT SHA256_IMAGE SECONDS ENTRYPOINT [ARGS...] | run-managed-mutation DIR PROFILE_ID JOB_ID ROOT (interactive local loopback pilot) | reconcile-managed-mutation DIR PROFILE_ID JOB_ID | run-read-intent[-isolated] DIR PROFILE_ID JOB_ID ROOT | retry-read-receipt DIR PROFILE_ID JOB_ID | reconcile-read-receipts DIR PROFILE_ID | tls-csr/tls-status DIR PROFILE_ID | tls-import DIR PROFILE_ID GENERATION CERT_DER | tls-activate DIR PROFILE_ID GENERATION FINGERPRINT | tls-pin-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID | tls-rotation-proof DIR PROFILE_ID GENERATION ORGANIZATION_ID OLD_FINGERPRINT | tls-discard DIR PROFILE_ID GENERATION | tls-configure-managed DIR PROFILE_ID ORG_ID ISSUER_ORIGIN | tls-prepare-managed/tls-expiry DIR PROFILE_ID | tls-prepare-recovery DIR PROFILE_ID EXPECTED_SERVER_FINGERPRINT_OR_none"
             );
             return Err(Error::Invalid);
         }

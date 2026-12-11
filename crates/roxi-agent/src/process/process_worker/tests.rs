@@ -1,0 +1,327 @@
+use super::*;
+use crate::{
+    jobs::process::{LocalProcessOwner, ProcessRecipe, ProcessRequest},
+    journal::{JobIdentity, Journal},
+};
+use std::{fs, sync::Arc};
+
+fn binary() -> PathBuf {
+    PathBuf::from(std::env::var_os("ROXI_NATIVE_QA_BINARY").expect("explicit trusted QA binary"))
+}
+fn setup() -> (tempfile::TempDir, Store, PathBuf, Uuid) {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(root.join("src/secret"), "never returned").unwrap();
+    let store = Store::open(&tmp.path().join("state")).unwrap();
+    let profile = store.create("https://example.test", "Probe QA").unwrap().id;
+    (tmp, store, root, profile)
+}
+fn request(runtime_ms: u32, output_limit_bytes: u32) -> ProcessRequest {
+    ProcessRequest::StartProcess {
+        recipe: ProcessRecipe::WorkspaceProbeV1,
+        cwd: "src".into(),
+        runtime_ms,
+        output_limit_bytes,
+    }
+}
+fn identity() -> JobIdentity {
+    JobIdentity {
+        id: Uuid::new_v4(),
+        project_id: Uuid::new_v4(),
+        workspace_id: Uuid::new_v4(),
+        actor_id: 1,
+    }
+}
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[test]
+#[ignore = "requires real delegated systemd and Landlock"]
+fn local_owner_consent_pinned_cwd_bounded_receipt_and_replay() {
+    let (_tmp, store, root, profile) = setup();
+    let owner = LocalProcessOwner::new(store, &binary()).unwrap();
+    runtime().block_on(async {
+        let job = identity();
+        let control = || Arc::new(ProcessControl::default());
+        let approved = owner
+            .execute(profile, job, &root, request(1000, 32768), control(), |a| {
+                assert_eq!(a.body["job"], job.id.to_string());
+                assert_eq!(a.body["profile"], profile.to_string());
+                assert_eq!(a.body["operation"]["cwd"], "src");
+                assert_eq!(a.digest.len(), 64);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(approved, probe_receipt(32768));
+        assert_eq!(owner.receipt(profile, job).await.unwrap(), Some(approved.clone()));
+        let mut wrong = job;
+        wrong.actor_id = 2;
+        assert_eq!(owner.receipt(profile, wrong).await.unwrap(), None);
+        assert!(
+            owner
+                .execute(profile, job, &root, request(1000, 1), control(), |_| Ok(()))
+                .await
+                .is_err()
+        );
+        let r = owner
+            .execute(profile, identity(), &root, request(1000, 3), control(), |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(r, probe_receipt(3));
+        assert!(r.truncated);
+        let denied = identity();
+        assert!(
+            owner
+                .execute(profile, denied, &root, request(1000, 100), control(), |_| Err(
+                    Error::Authentication
+                ))
+                .await
+                .is_err()
+        );
+        assert_eq!(owner.receipt(profile, denied).await.unwrap(), None);
+        let cancelled = control();
+        cancelled.cancel();
+        let r = owner
+            .execute(profile, identity(), &root, request(1000, 2), cancelled, |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(r.state, TerminalState::Cancelled);
+        assert_eq!(r.stderr.len(), 2);
+        // Local approval can never silently bind a replacement working directory.
+        let replaced = identity();
+        assert!(
+            owner
+                .execute(profile, replaced, &root, request(1000, 100), control(), |_| {
+                    fs::rename(root.join("src"), root.join("old"))?;
+                    fs::create_dir(root.join("src"))?;
+                    Ok(())
+                })
+                .await
+                .is_err()
+        );
+        std::os::unix::fs::symlink(root.join("old"), root.join("link")).unwrap();
+        let bad = ProcessRequest::StartProcess {
+            recipe: ProcessRecipe::WorkspaceProbeV1,
+            cwd: "link".into(),
+            runtime_ms: 1000,
+            output_limit_bytes: 100,
+        };
+        assert!(
+            owner
+                .execute(profile, identity(), &root, bad, control(), |_| panic!(
+                    "invalid cwd reached approval"
+                ))
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(root.join("old/secret")).unwrap(), "never returned");
+    });
+}
+
+#[test]
+#[ignore = "requires real delegated systemd and Landlock"]
+fn actual_probe_deadline_cancel_and_verified_scope_cleanup() {
+    let (_tmp, store, root, _profile) = setup();
+    let backend = NativeProcessBackend::new(&binary()).unwrap();
+    let identity = backend.identity().unwrap();
+    let mut scope = None;
+    // Freeze only our freshly created verified test worker before GO.
+    let r = backend
+        .run(
+            PreparedProcess::new(&root, request(100, 100)).unwrap(),
+            &store,
+            &identity,
+            &ProcessControl::default(),
+            |e| {
+                assert!(
+                    e.filesystem_denial_verified && e.network_denial_verified && e.process_creation_denial_verified
+                );
+                scope = Some(PathBuf::from(&e.limits.cgroup_path));
+                assert_eq!(unsafe { libc::kill(e.pid as i32, libc::SIGSTOP) }, 0);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(r.state, TerminalState::Failed);
+    assert_eq!(r.stderr, "Deadline exceeded");
+    read_worker::empty_scope(&scope.unwrap()).unwrap();
+    let control = ProcessControl::default();
+    let mut scope = None;
+    std::thread::scope(|s| {
+        let r = backend
+            .run(
+                PreparedProcess::new(&root, request(3000, 100)).unwrap(),
+                &store,
+                &identity,
+                &control,
+                |e| {
+                    scope = Some(PathBuf::from(&e.limits.cgroup_path));
+                    assert_eq!(unsafe { libc::kill(e.pid as i32, libc::SIGSTOP) }, 0);
+                    s.spawn(|| {
+                        std::thread::sleep(Duration::from_millis(100));
+                        control.cancel();
+                    });
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(r.state, TerminalState::Cancelled);
+    });
+    read_worker::empty_scope(&scope.unwrap()).unwrap();
+    assert_eq!(
+        backend
+            .run(
+                PreparedProcess::new(&root, request(1000, 100)).unwrap(),
+                &store,
+                &identity,
+                &ProcessControl::default(),
+                |_| Ok(())
+            )
+            .unwrap(),
+        probe_receipt(100)
+    );
+}
+
+#[test]
+#[ignore = "helper only; invoked by process_owner_crash_recovers_unknown"]
+fn process_crash_helper() {
+    let base = PathBuf::from(std::env::var_os("ROXI_PROCESS_CRASH_QA").expect("fixture"));
+    let store = Store::open(&base.join("state")).unwrap();
+    let ids: Vec<String> = serde_json::from_slice(&fs::read(base.join("identity.json")).unwrap()).unwrap();
+    let profile = Uuid::parse_str(&ids[0]).unwrap();
+    let job = JobIdentity {
+        id: Uuid::parse_str(&ids[1]).unwrap(),
+        project_id: Uuid::parse_str(&ids[2]).unwrap(),
+        workspace_id: Uuid::parse_str(&ids[3]).unwrap(),
+        actor_id: 1,
+    };
+    let owner = LocalProcessOwner::new(store, &binary()).unwrap();
+    let root = base.join("workspace");
+    let _ = runtime().block_on(owner.execute_inner(
+        profile,
+        job,
+        &root,
+        request(1000, 100),
+        Arc::new(ProcessControl::default()),
+        |_| Ok(()),
+        move |e| {
+            fs::write(base.join("ready.tmp"), serde_json::to_vec(e).unwrap())?;
+            fs::rename(base.join("ready.tmp"), base.join("ready"))?;
+            std::thread::sleep(Duration::from_secs(8));
+            Err(Error::Conflict)
+        },
+    ));
+}
+
+#[test]
+#[ignore = "requires real delegated systemd and Landlock"]
+fn process_owner_crash_recovers_unknown() {
+    let (tmp, store, _root, profile) = setup();
+    let job = identity();
+    let rt = runtime();
+    fs::write(
+        tmp.path().join("identity.json"),
+        serde_json::to_vec(&[
+            profile.to_string(),
+            job.id.to_string(),
+            job.project_id.to_string(),
+            job.workspace_id.to_string(),
+        ])
+        .unwrap(),
+    )
+    .unwrap();
+    drop(store);
+    let mut parent = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "process::process_worker::tests::process_crash_helper",
+        ])
+        .env("ROXI_PROCESS_CRASH_QA", tmp.path())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(6);
+    let evidence: Evidence = loop {
+        if let Ok(data) = fs::read(tmp.path().join("ready")) {
+            break serde_json::from_slice(&data).unwrap();
+        }
+        if Instant::now() >= end || parent.try_wait().unwrap().is_some() {
+            let _ = parent.kill();
+            let _ = parent.wait();
+            panic!("process crash fixture did not reach ready");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(matches!(Store::open(&tmp.path().join("state")), Err(Error::Conflict)));
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    let store = loop {
+        match Store::open(&tmp.path().join("state")) {
+            Ok(s) => break s,
+            Err(Error::Conflict) if Instant::now() < end => std::thread::sleep(Duration::from_millis(20)),
+            _ => panic!("store did not recover"),
+        }
+    };
+    read_worker::empty_scope(Path::new(&evidence.limits.cgroup_path)).unwrap();
+    rt.block_on(async {
+        let j = Journal::open_process(&store.profile_dir(profile), profile)
+            .await
+            .unwrap();
+        assert_eq!(j.recover_after_process_restart().await.unwrap(), 1);
+        assert_eq!(j.unknown_jobs().await.unwrap(), vec![job]);
+        assert_eq!(j.receipt(job).await.unwrap(), None);
+        assert!(j.accept_new(job, &"af".repeat(32)).await.is_err());
+        assert_eq!(j.recover_after_process_restart().await.unwrap(), 0);
+    });
+}
+
+#[test]
+#[ignore = "requires real delegated systemd and Landlock"]
+fn lost_worker_at_release_is_unknown_and_never_replayed() {
+    let (_tmp, store, root, profile) = setup();
+    let owner = LocalProcessOwner::new(store, &binary()).unwrap();
+    let job = identity();
+    runtime().block_on(async {
+        let r = owner
+            .execute_inner(
+                profile,
+                job,
+                &root,
+                request(1000, 100),
+                Arc::new(ProcessControl::default()),
+                |_| Ok(()),
+                |e| {
+                    assert_eq!(unsafe { libc::kill(e.pid as i32, libc::SIGKILL) }, 0);
+                    Ok(())
+                },
+            )
+            .await;
+        assert!(matches!(r, Err(Error::ProcessOutcomeUnknown)), "{r:?}");
+        assert_eq!(owner.unknown(profile).await.unwrap(), vec![job]);
+        assert_eq!(owner.receipt(profile, job).await.unwrap(), None);
+        assert!(
+            owner
+                .execute(
+                    profile,
+                    job,
+                    &root,
+                    request(1000, 100),
+                    Arc::new(ProcessControl::default()),
+                    |_| Ok(())
+                )
+                .await
+                .is_err()
+        );
+    });
+}

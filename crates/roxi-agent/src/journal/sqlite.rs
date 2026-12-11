@@ -80,6 +80,9 @@ impl Journal {
     pub async fn open(dir: &Path, profile: Uuid) -> Result<Self> {
         Self::open_named(dir, profile, "journal.sqlite").await
     }
+    pub async fn open_process(dir: &Path, profile: Uuid) -> Result<Self> {
+        Self::open_named(dir, profile, "process-journal.sqlite").await
+    }
     pub async fn open_mutation(dir: &Path, profile: Uuid) -> Result<Self> {
         let journal = Self::open_named(dir, profile, "mutation-journal.sqlite").await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS mutation_commit_grants (job_id TEXT PRIMARY KEY REFERENCES jobs(id),created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")

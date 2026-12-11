@@ -21,6 +21,8 @@ pub enum Error {
     MutationOutcomeUnknown,
     #[error("sandbox command did not complete successfully; see JSON receipt")]
     ProcessExited,
+    #[error("process outcome unknown; inspect the durable journal before any new request")]
+    ProcessOutcomeUnknown,
     #[error("transport unavailable")]
     Transport,
     #[error("authentication rejected")]
