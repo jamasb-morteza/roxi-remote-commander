@@ -8,10 +8,16 @@ bin="$(pg_config --bindir)"
 umask 077
 tmp="$(mktemp -d /tmp/roxi-application-stage.XXXXXXXX)"
 web_pid= mcp_pid=
+container_mode="${ROXI_QA_CONTAINER_MODE:-0}"
+[[ "$container_mode" == 0 || "$container_mode" == 1 ]]
+if [[ "$container_mode" == 1 ]]; then
+    source deploy/scripts/restricted-application-container-qa.sh
+fi
 cleanup() {
     for pid in "$web_pid" "$mcp_pid"; do
         if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
     done
+    if [[ "$container_mode" == 1 ]]; then stage_container_cleanup; fi
     "$bin/pg_ctl" -D "$tmp/data" -m fast -w stop >/dev/null 2>&1 || true
     rm -rf -- "$tmp"
 }
@@ -40,11 +46,20 @@ done
 "${qa[@]}" -q -c "REVOKE CONNECT,TEMP ON DATABASE $db FROM PUBLIC; GRANT CONNECT ON DATABASE $db TO roxi_qa_web,roxi_qa_mcp,roxi_qa_worker,roxi_qa_scheduler"
 cargo build --locked -j 2 --features qa-restricted-runtime --example qa_service_runtime
 exe="$(realpath target/debug/examples/qa_service_runtime)"
+# Shell built-in writes a 0600 file; neither database URL nor app key is argv.
+for role in "${roles[@]}"; do
+    printf '%s\n' "DATABASE_URL=postgres://$role:${passwords[$role]}@127.0.0.1:55444/$db" "APP_KEY=${keys[$role]}" > "$tmp/$role.credentials"
+done
+
 # Child environments contain only the selected role's credentials. No owner
 # secret, inherited .env, proxy or unrelated credentials passed to children.
 run_role() {
     local role=$1; shift
-    env -i PATH="$PATH" HOME="$tmp" LANG=C.UTF-8 ROXI_QA_RESTRICTED_RUNTIME=1 ROXI_QA_SERVICE_ROOT="$tmp" ROXI_QA_SERVICE_ROLE="$role" APP_KEY="${keys[$role]}" DATABASE_URL="postgres://$role:${passwords[$role]}@127.0.0.1:55444/$db" "$exe" "$@"
+    if [[ "$container_mode" == 1 && "$role" != roxi_test ]]; then
+        stage_container_run "$role" "$@"
+        return
+    fi
+    env -i PATH="$PATH" HOME="$tmp" LANG=C.UTF-8 ROXI_QA_RESTRICTED_RUNTIME=1 ROXI_QA_SERVICE_ROOT="$tmp" ROXI_QA_SERVICE_ROLE="$role" ROXI_QA_SERVICE_CREDENTIAL_FILE="$tmp/$role.credentials" "$exe" "$@"
 }
 run_role roxi_test migrate --force
 "${qa[@]}" -f deploy/sql/restricted-application-staging-qa.sql >/dev/null
@@ -90,21 +105,50 @@ SQL
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null
 openssl x509 -in "$tmp/cert.pem" -outform DER -out "$tmp/cert.der"
 openssl pkcs8 -topk8 -nocrypt -in "$tmp/key.pem" -outform DER -out "$tmp/key.der"
-# Start the executable directly so PID ownership, wait and shutdown are exact.
+if [[ "$container_mode" == 1 ]]; then stage_container_prepare; fi
+# Start the executable directly in host mode so PID ownership is exact.
 start_role() {
     local role=$1
-    env -i PATH="$PATH" HOME="$tmp" LANG=C.UTF-8 ROXI_QA_RESTRICTED_RUNTIME=1 ROXI_QA_SERVICE_ROOT="$tmp" ROXI_QA_SERVICE_ROLE="$role" APP_KEY="${keys[$role]}" DATABASE_URL="postgres://$role:${passwords[$role]}@127.0.0.1:55444/$db" "$exe" serve-private >"$tmp/$role.log" 2>&1 &
+    if [[ "$container_mode" == 1 ]]; then
+        stage_container_start "$role" serve-private
+        started=
+        return
+    fi
+    env -i PATH="$PATH" HOME="$tmp" LANG=C.UTF-8 ROXI_QA_RESTRICTED_RUNTIME=1 ROXI_QA_SERVICE_ROOT="$tmp" ROXI_QA_SERVICE_ROLE="$role" ROXI_QA_SERVICE_CREDENTIAL_FILE="$tmp/$role.credentials" "$exe" serve-private >"$tmp/$role.log" 2>&1 &
     started=$!
 }
-start_role roxi_qa_web; web_pid=$started
-start_role roxi_qa_mcp; mcp_pid=$started
-for role in roxi_qa_web roxi_qa_mcp; do
-    for _ in {1..100}; do
-        grep -q 'QA SERVICE READY' "$tmp/$role.log" && break
-        sleep .1
+start_services() {
+    start_role roxi_qa_web; web_pid=$started
+    start_role roxi_qa_mcp; mcp_pid=$started
+    for role in roxi_qa_web roxi_qa_mcp; do
+        if [[ "$container_mode" == 1 ]]; then
+            stage_container_ready "$role"
+        else
+            for _ in {1..100}; do
+                grep -q 'QA SERVICE READY' "$tmp/$role.log" && break
+                sleep .1
+            done
+            grep 'QA SERVICE READY' "$tmp/$role.log"
+        fi
     done
-    grep 'QA SERVICE READY' "$tmp/$role.log"
-done
+    if [[ "$container_mode" == 1 ]]; then
+        stage_container_assert roxi_qa_web; local web_uid=$stage_uid
+        stage_container_assert roxi_qa_mcp
+        [[ "$web_uid" != "$stage_uid" ]]
+        echo 'PASS: Web and MCP have distinct host UIDs'
+    fi
+}
+stop_services() {
+    if [[ "$container_mode" == 1 ]]; then
+        stage_container_stop roxi_qa_web
+        stage_container_stop roxi_qa_mcp
+    else
+        kill "$web_pid" "$mcp_pid"
+        wait "$web_pid" || true; wait "$mcp_pid" || true
+        web_pid= mcp_pid=
+    fi
+}
+start_services
 if ! python3 tests/fixtures/restricted-application-client.py "$tmp"; then
     # Application errors only. Never dump raw SQL binds or OAuth token material.
     tail -n 25 "$tmp/roxi_qa_web.log" "$tmp/roxi_qa_mcp.log"
@@ -112,21 +156,36 @@ if ! python3 tests/fixtures/restricted-application-client.py "$tmp"; then
 fi
 # Restart both private services; the original encrypted session must survive,
 # and the revoked MCP token must not become usable again.
-kill "$web_pid" "$mcp_pid"
-wait "$web_pid" || true; wait "$mcp_pid" || true
-web_pid= mcp_pid=
-start_role roxi_qa_web; web_pid=$started
-start_role roxi_qa_mcp; mcp_pid=$started
-for role in roxi_qa_web roxi_qa_mcp; do
+stop_services
+start_services
+python3 tests/fixtures/restricted-application-client.py "$tmp" --after-restart
+if [[ "$container_mode" == 1 ]]; then
+    stage_container_start roxi_qa_worker queue:work database --queue diagnostics --sleep 1 --concurrency 1
+    stage_container_start roxi_qa_scheduler schedule:work
+    stage_container_ready roxi_qa_worker
+    stage_container_ready roxi_qa_scheduler
+    # All four real runtime containers coexist in independent host UID ranges.
+    all_uids=()
+    for role in roxi_qa_web roxi_qa_mcp roxi_qa_worker roxi_qa_scheduler; do
+        stage_container_assert "$role"
+        all_uids+=("$stage_uid")
+    done
+    [[ "$(printf '%s\n' "${all_uids[@]}" | sort -u | wc -l)" == 4 ]]
+    echo 'PASS: four concurrent application services have distinct host UIDs'
+    run_role roxi_qa_web roxi:queue-probe
     for _ in {1..100}; do
-        grep -q 'QA SERVICE READY' "$tmp/$role.log" && break
+        podman logs "$stage_prefix-roxi_qa_worker" >"$tmp/worker.log" 2>&1
+        if grep -q ROXI_NATIVE_QUEUE_PROBE_COMPLETED "$tmp/worker.log" && [[ "$("${qa[@]}" -Atq -c 'SELECT count(*) FROM jobs')" == 0 ]]; then
+            break
+        fi
         sleep .1
     done
-    grep 'QA SERVICE READY' "$tmp/$role.log"
-done
-python3 tests/fixtures/restricted-application-client.py "$tmp" --after-restart
-run_role roxi_qa_web roxi:queue-probe
-run_role roxi_qa_worker queue:work database --queue diagnostics --sleep 1 --concurrency 1 --stop-when-empty
+    grep ROXI_NATIVE_QUEUE_PROBE_COMPLETED "$tmp/worker.log"
+    [[ "$("${qa[@]}" -Atq -c 'SELECT count(*) FROM jobs')" == 0 ]]
+else
+    run_role roxi_qa_web roxi:queue-probe
+    run_role roxi_qa_worker queue:work database --queue diagnostics --sleep 1 --concurrency 1 --stop-when-empty
+fi
 # Age the fixture only after the actual MCP request has checked liveness.
 "${qa[@]}" -q -c "UPDATE device_sessions SET last_seen_at=clock_timestamp()-interval '90 seconds'"
 run_role roxi_qa_scheduler roxi:expire-read-leases
@@ -141,9 +200,11 @@ run_role roxi_qa_scheduler schedule:run
 echo 'PASS: four separate application roles and native queue/maintenance execution'
 # Stop both listeners before disabling credentials. Rollback must preserve
 # committed job, audit and quota state byte-for-byte.
-kill "$web_pid" "$mcp_pid"
-wait "$web_pid" || true; wait "$mcp_pid" || true
-web_pid= mcp_pid=
+if [[ "$container_mode" == 1 ]]; then
+    stage_container_stop roxi_qa_worker
+    stage_container_stop roxi_qa_scheduler
+fi
+stop_services
 digest_sql="SELECT md5(coalesce((SELECT string_agg(to_jsonb(j)::text,E'\\n' ORDER BY id) FROM remote_job_intents j),''))||'|'||md5(coalesce((SELECT string_agg(to_jsonb(e)::text,E'\\n' ORDER BY seq) FROM remote_job_intent_events e),''))||'|'||md5(coalesce((SELECT string_agg(to_jsonb(q)::text,E'\\n' ORDER BY organization_id,actor_id) FROM request_quota_policies q),''))"
 before=$("${qa[@]}" -Atq -c "$digest_sql")
 for role in roxi_qa_web roxi_qa_mcp roxi_qa_worker roxi_qa_scheduler; do

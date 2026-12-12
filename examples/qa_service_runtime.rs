@@ -30,10 +30,37 @@ mod stage {
         ));
     }
 
+    // A service receives its own disposable credentials through a private
+    // file, not through command-line arguments. Scheduler children inherit
+    // only the file path. The file is outside the public asset tree.
+    fn service_credentials() -> (String, String) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::path::PathBuf::from(
+            std::env::var("ROXI_QA_SERVICE_CREDENTIAL_FILE").expect("private staging credential file"),
+        );
+        assert!(path.is_absolute());
+        let meta = std::fs::symlink_metadata(&path).expect("staging credential metadata");
+        assert!(meta.is_file() && meta.permissions().mode() & 0o077 == 0 && meta.len() <= 4096);
+        let contents = std::fs::read_to_string(path).expect("read staging credentials");
+        let mut lines = contents.lines();
+        let url = lines
+            .next()
+            .and_then(|line| line.strip_prefix("DATABASE_URL="))
+            .expect("staging database credential")
+            .to_owned();
+        let key = lines
+            .next()
+            .and_then(|line| line.strip_prefix("APP_KEY="))
+            .expect("staging application key")
+            .to_owned();
+        assert!(lines.next().is_none() && !key.is_empty());
+        (url, key)
+    }
+
     fn builder(role: &str, root: &Path) -> ApplicationBuilder {
         assert_eq!(std::env::var("ROXI_QA_RESTRICTED_RUNTIME").as_deref(), Ok("1"));
         assert!(root.is_absolute() && root.starts_with("/tmp") && root.join("stage-marker").is_file());
-        let url = std::env::var("DATABASE_URL").expect("isolated service DATABASE_URL");
+        let (url, key) = service_credentials();
         assert!(
             url.strip_prefix(&format!("postgres://{role}:"))
                 .and_then(|s| s.split_once('@'))
@@ -41,7 +68,6 @@ mod stage {
                     && p.bytes().all(|b| b.is_ascii_alphanumeric())
                     && t == "127.0.0.1:55444/roxi_remote_commander_operational_qa")
         );
-        let key = std::env::var("APP_KEY").expect("private staging key");
         // Use private base directory with only the built assets linked; no
         // checkout .env or production environment file is loaded.
         let builder = app::configure()
@@ -138,23 +164,35 @@ mod stage {
         .await;
         let port = if role == "roxi_qa_web" { 55445 } else { 55446 };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+        let tls_root = if std::env::var("ROXI_QA_CONTAINER").as_deref() == Ok("1") {
+            Path::new("/private")
+        } else {
+            root
+        };
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(
-                vec![CertificateDer::from(std::fs::read(root.join("cert.der")).unwrap())],
-                PrivatePkcs8KeyDer::from(std::fs::read(root.join("key.der")).unwrap()).into(),
+                vec![CertificateDer::from(std::fs::read(tls_root.join("cert.der")).unwrap())],
+                PrivatePkcs8KeyDer::from(std::fs::read(tls_root.join("key.der")).unwrap()).into(),
             )
             .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(tls));
         let router = app.into_router();
         let resource_role = role == "roxi_qa_mcp";
-        println!("QA SERVICE READY {role} pid={} port={port}", std::process::id());
         let mut tasks = tokio::task::JoinSet::new();
+        // PID 1 does not receive default-action SIGTERM in a PID namespace.
+        // Register explicit shutdown, stop accepting, and bound the drain.
+        let mut shutdown =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).expect("QA shutdown signal");
+        println!("QA SERVICE READY {role} pid={} port={port}", std::process::id());
         loop {
             while tasks.try_join_next().is_some() {}
-            let (socket, peer) = listener.accept().await.unwrap();
+            let (socket, peer) = tokio::select! {
+                _ = shutdown.recv() => break,
+                accepted = listener.accept() => accepted.unwrap(),
+            };
             if tasks.len() >= 32 {
                 drop(socket);
                 continue;
@@ -213,6 +251,18 @@ mod stage {
                 .await;
             });
         }
+        drop(listener);
+        if tokio::time::timeout(Duration::from_secs(5), async {
+            while tasks.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            tasks.abort_all();
+            while tasks.join_next().await.is_some() {}
+        }
+        println!("QA SERVICE STOPPED {role}");
+        Ok(())
     }
     pub fn main() -> std::process::ExitCode {
         let role = std::env::var("ROXI_QA_SERVICE_ROLE").expect("explicit service role");
@@ -235,6 +285,7 @@ mod stage {
             "roxi_qa_scheduler" => matches!(
                 command,
                 "schedule:run"
+                    | "schedule:work"
                     | "roxi:expire-read-leases"
                     | "roxi:prune-sessions"
                     | "roxi:prune-credentials"
@@ -271,6 +322,7 @@ mod stage {
                 .block_on(identity(&check, &role))
                 .expect("QA service identity");
             drop(check);
+            println!("QA CLI READY {role} pid={}", std::process::id());
             b.run()
         }
     }
