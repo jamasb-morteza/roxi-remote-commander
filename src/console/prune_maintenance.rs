@@ -29,6 +29,14 @@ async fn prune_observations(console: &mut Console) -> laravel::Result<()> {
 /// Remove expired Google browser credential replay receipts.
 #[command("roxi:prune-google-logins")]
 async fn prune_google_logins(console: &mut Console) -> laravel::Result<()> {
+    #[cfg(feature = "qa-restricted-runtime")]
+    {
+        use crate::domains::shared::actions::maintenance_authority::{self, Task};
+        if let Some(count) = maintenance_authority::execute(Task::GoogleLogins).await? {
+            console.line(format!("Pruned Google login receipts: {count}"));
+            return Ok(());
+        }
+    }
     let count = laravel::db::query!("DELETE FROM google_login_replays WHERE expires_at<=now()")
         .delete()
         .await?;

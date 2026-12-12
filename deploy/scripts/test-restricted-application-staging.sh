@@ -6,6 +6,7 @@ cd "$(dirname "$0")/../.."
 bin="$(pg_config --bindir)"
 [[ "$("$bin/postgres" --version)" == *" 18."* ]]
 umask 077
+source deploy/scripts/qa-stage-port-lock.sh
 tmp="$(mktemp -d /tmp/roxi-application-stage.XXXXXXXX)"
 web_pid= mcp_pid=
 container_mode="${ROXI_QA_CONTAINER_MODE:-0}"
@@ -121,6 +122,32 @@ INSERT INTO remote_job_intent_events(intent_id,event) SELECT id,'created' FROM r
 INSERT INTO device_auth_challenges(device_id,nonce,expires_at) SELECT id,repeat('a',64),clock_timestamp()-interval '2 days' FROM devices;
 SQL
 "${qa[@]}" -f tests/fixtures/restricted-maintenance-fixture.sql >/dev/null
+# Genuine populated-row denial probes, not a syntax error or empty table.
+for table in device_auth_challenges device_credentials device_enrollments device_resource_samples google_login_replays; do
+    denied roxi_qa_scheduler "DELETE FROM $table"
+done
+denied roxi_qa_scheduler "UPDATE device_sessions SET closed_at=clock_timestamp(),close_reason='timeout'"
+denied roxi_qa_scheduler "UPDATE remote_job_intents SET state='unknown',finished_at=clock_timestamp()"
+denied roxi_qa_scheduler "INSERT INTO remote_job_intent_events(intent_id,event) VALUES(gen_random_uuid(),'unknown')"
+denied roxi_qa_scheduler 'SELECT id FROM device_sessions'
+denied roxi_qa_scheduler 'SELECT id FROM remote_job_intents'
+denied roxi_qa_web "UPDATE device_certificate_approvals SET csr_digest=repeat('a',64)"
+denied roxi_qa_web 'UPDATE device_certificate_approvals SET device_id=gen_random_uuid()'
+denied roxi_qa_web 'UPDATE device_certificate_approvals SET created_at=now()'
+denied roxi_qa_web 'INSERT INTO device_certificate_revocations(revoked_at) VALUES(now())'
+for role in roxi_qa_web roxi_qa_mcp roxi_qa_worker; do
+    for routine in prune_sessions prune_credentials prune_observations prune_google_logins expire_read_leases; do
+        denied "$role" "SELECT public.roxi_qa_$routine()"
+    done
+done
+# The owner-only fixture also includes an unexpired lease. Neither direct
+# Scheduler SQL nor its fixed expiry operation may change this job.
+"${qa[@]}" -q -c "INSERT INTO remote_job_intents(organization_id,project_id,binding_id,device_id,actor_id,request_id,operation_digest,operation,state,dispatch_id,claimed_at,lease_expires_at)
+ SELECT b.organization_id,b.project_id,b.id,b.device_id,g.user_id,gen_random_uuid(),repeat('f',64),'{\"kind\":\"read_file\",\"path\":\"fresh.txt\"}','claimed',gen_random_uuid(),clock_timestamp(),clock_timestamp()+interval '10 minutes' FROM workspace_device_bindings b JOIN workspace_grants g ON g.binding_id=b.id"
+# Call the actual authority while the fixture's legitimate session is live.
+[[ "$(PGPASSWORD="${passwords[roxi_qa_scheduler]}" "$bin/psql" -XAtq -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55444 -U roxi_qa_scheduler -d "$db" -c 'SELECT public.roxi_qa_prune_sessions()')" == 0 ]]
+echo 'PASS: fresh session retained by fixed authority'
+
 "${qa[@]}" -f tests/fixtures/restricted-application-evidence.sql >/dev/null
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null
 openssl x509 -in "$tmp/cert.pem" -outform DER -out "$tmp/cert.der"
@@ -233,7 +260,35 @@ run_role roxi_qa_scheduler schedule:run
 [[ "$("${qa[@]}" -Atq -c "SELECT count(DISTINCT lane) FROM qa_application_evidence")" == 4 ]]
 [[ "$("${qa[@]}" -Atq -c "SELECT (SELECT count(*) FROM jobs)=0 AND (SELECT count(*) FROM failed_jobs)=0 AND (SELECT count(*) FROM remote_job_intents WHERE state='unknown')=1 AND (SELECT count(*) FROM remote_job_intents WHERE state='cancelled')=1 AND (SELECT count(*) FROM device_sessions WHERE close_reason='timeout')=1 AND (SELECT count(*) FROM device_auth_challenges WHERE expires_at<clock_timestamp())=0")" == t ]]
 [[ "$("${qa[@]}" -Atq -f tests/fixtures/restricted-maintenance-assert.sql)" == t ]]
+[[ "$("${qa[@]}" -Atq -c "SELECT count(*)=1 FROM remote_job_intents WHERE operation_digest=repeat('f',64) AND state='claimed' AND finished_at IS NULL")" == t ]]
+[[ "$("${qa[@]}" -Atq -c "SELECT count(*)=1 FROM remote_job_intent_events WHERE event='unknown'")" == t ]]
+# Run all routines again under the actual restricted login. A second run
+# cannot manufacture another audit event or delete fresh retained rows.
+for routine in prune_sessions prune_credentials prune_observations prune_google_logins expire_read_leases; do
+    [[ "$(PGPASSWORD="${passwords[roxi_qa_scheduler]}" "$bin/psql" -XAtq -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55444 -U roxi_qa_scheduler -d "$db" -c "SELECT public.roxi_qa_$routine()")" == 0 ]]
+done
 echo 'PASS: expired credential/enrollment/observation/Google records pruned; fresh and approved/consumed records retained'
+# An otherwise eligible old credential must not cascade-delete an open
+# session. Close the stale session first, then allow the original retention.
+"${qa[@]}" -q <<'SQL'
+WITH old AS (
+ INSERT INTO device_credentials(organization_id,device_id,token_digest,expires_at,revoked_at)
+ SELECT organization_id,id,repeat('e',64),clock_timestamp()-interval '8 days',clock_timestamp()-interval '8 days' FROM devices
+ RETURNING id,organization_id,device_id
+)
+INSERT INTO device_sessions(organization_id,device_id,credential_id,generation)
+SELECT organization_id,device_id,id,99 FROM old;
+SQL
+maintenance() {
+    PGPASSWORD="${passwords[roxi_qa_scheduler]}" "$bin/psql" -XAtq -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55444 -U roxi_qa_scheduler -d "$db" -c "SELECT public.roxi_qa_$1()"
+}
+[[ "$(maintenance prune_credentials)" == 0 ]]
+[[ "$("${qa[@]}" -Atq -c "SELECT count(*)=1 FROM device_sessions WHERE generation=99 AND closed_at IS NULL")" == t ]]
+"${qa[@]}" -q -c "UPDATE device_sessions SET last_seen_at=clock_timestamp()-interval '90 seconds' WHERE generation=99"
+[[ "$(maintenance prune_sessions)" == 1 ]]
+[[ "$(maintenance prune_credentials)" == 1 ]]
+[[ "$("${qa[@]}" -Atq -c "SELECT count(*)=0 FROM device_sessions WHERE generation=99")" == t ]]
+echo 'PASS: old credential retained while session open, retired only after stale session closes'
 # A real owner request revokes the enrolled profile and its credential.
 # A new live session proves that the DB trigger closes it under the Web role.
 "${qa[@]}" -q -c "UPDATE devices SET connection_generation=2; INSERT INTO device_sessions(organization_id,device_id,credential_id,generation) SELECT organization_id,device_id,id,2 FROM device_credentials WHERE revoked_at IS NULL"

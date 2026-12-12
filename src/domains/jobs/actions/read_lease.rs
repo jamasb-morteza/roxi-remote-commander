@@ -218,6 +218,13 @@ pub(super) async fn managed_cancel_locked(
 }
 /// Only a native maintenance owner calls this; expired leases never become pending again.
 pub async fn expire() -> laravel::Result<u64> {
+    #[cfg(feature = "qa-restricted-runtime")]
+    {
+        use crate::domains::shared::actions::maintenance_authority::{self, Task};
+        if let Some(count) = maintenance_authority::execute(Task::ReadLeases).await? {
+            return Ok(count);
+        }
+    }
     db::transaction(async |tx|{
   let count=db::query!(tx,"WITH expired AS (UPDATE remote_job_intents SET state='unknown',finished_at=clock_timestamp() WHERE state='claimed' AND lease_expires_at<=clock_timestamp() RETURNING id) INSERT INTO remote_job_intent_events(intent_id,event) SELECT id,'unknown' FROM expired").update().await?;
   Ok(count)

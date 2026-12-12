@@ -2157,6 +2157,21 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
             assert!(ensure_certificate(&store, p.id).await.is_err());
             let approval_path = format!("/organizations/{org}/certificates/approve");
             let body = serde_json::to_string(&input).unwrap();
+            #[cfg(feature = "qa-restricted-runtime")]
+            if integrated {
+                let action =
+                    |status| serde_json::json!({"action":"approve","organization":org,"request":input,"status":status});
+                integrated_runtime::certificate_management(&a.email, action(403)).await;
+                integrated_runtime::certificate_management(&user.email, action(302)).await;
+                integrated_runtime::certificate_management(&user.email, action(409)).await;
+            } else {
+                app.post(&approval_path)
+                    .acting_as(user)
+                    .form([("request_json", body.as_str())])
+                    .await
+                    .assert_redirect_to(format!("/organizations/{org}/monitoring"));
+            }
+            #[cfg(not(feature = "qa-restricted-runtime"))]
             app.post(&approval_path)
                 .acting_as(user)
                 .form([("request_json", body.as_str())])
@@ -6617,6 +6632,70 @@ async fn ipc_mixed_fixture(
     }
     assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
     assert_eq!(request_quota::own_usage(other, org).await?.used, before_other + 2);
+    // Actual restricted Web approval and revocation of a live managed device.
+    let other_email = db::query!("SELECT email FROM users WHERE id={other}")
+        .scalar::<String>()
+        .await?
+        .unwrap();
+    let mut live = ManagedMutationSession::open_local(owner.store(), sibling)
+        .await
+        .unwrap();
+    let req = owner.store().prepare_managed(sibling).unwrap();
+    let request_id = req.request_id.to_string();
+    let device = req.device_id.to_string();
+    let fp = req.previous_fingerprint.as_deref().expect("active managed pin");
+    integrated_runtime::certificate_management(
+        &other_email,
+        json!({"action":"approve","organization":org,"request":req,"status":302}),
+    )
+    .await;
+    assert_eq!(
+        db::query!(
+            "SELECT consumed_at IS NULL FROM device_certificate_approvals WHERE request_id=CAST({request_id} AS uuid)"
+        )
+        .scalar::<bool>()
+        .await?,
+        Some(true)
+    );
+    let session_id =
+        db::query!("SELECT id::text FROM device_sessions WHERE device_id=CAST({device} AS uuid) AND closed_at IS NULL")
+            .scalar::<String>()
+            .await?
+            .unwrap();
+    db::query!("INSERT INTO device_auth_challenges(device_id,nonce,expires_at,certificate_fingerprint) VALUES(CAST({device} AS uuid),repeat('c',64),clock_timestamp()+interval '10 minutes',{fp})").insert().await?;
+    let revoke =
+        |status| json!({"action":"revoke","organization":org,"device":device,"fingerprint":fp,"status":status});
+    integrated_runtime::certificate_management(&actor.email, revoke(404)).await;
+    assert_eq!(
+        db::query!("SELECT revoked_at IS NULL FROM device_certificate_pins WHERE fingerprint={fp}")
+            .scalar::<bool>()
+            .await?,
+        Some(true)
+    );
+    integrated_runtime::certificate_management(&other_email, revoke(302)).await;
+    assert_eq!(
+        db::query!("SELECT revoked_at IS NOT NULL FROM device_certificate_pins WHERE fingerprint={fp}")
+            .scalar::<bool>()
+            .await?,
+        Some(true)
+    );
+    assert_eq!(db::query!("SELECT consumed_at IS NOT NULL FROM device_certificate_approvals WHERE request_id=CAST({request_id} AS uuid)").scalar::<bool>().await?,Some(true));
+    assert_eq!(
+        db::query!(
+            "SELECT count(*)=0 FROM device_credentials WHERE device_id=CAST({device} AS uuid) AND revoked_at IS NULL"
+        )
+        .scalar::<bool>()
+        .await?,
+        Some(true)
+    );
+    assert_eq!(db::query!("SELECT consumed_at IS NOT NULL FROM device_auth_challenges WHERE device_id=CAST({device} AS uuid) AND nonce=repeat('c',64)").scalar::<bool>().await?,Some(true));
+    assert_eq!(db::query!("SELECT closed_at IS NOT NULL AND close_reason='authorization_lost' FROM device_sessions WHERE id=CAST({session_id} AS uuid)").scalar::<bool>().await?,Some(true));
+    assert_eq!(db::query!("SELECT count(*)=1 FROM device_certificate_revocations WHERE fingerprint={fp} AND revoked_by={other} AND reason='operator_revoked'").scalar::<bool>().await?,Some(true));
+    assert!(live.offer(mutation_id).await.is_err());
+    integrated_runtime::certificate_management(&other_email, revoke(404)).await;
+    println!(
+        "PASS: real Web certificate approval, foreign owner denial, live pin revocation, pending approval/challenge/credential invalidation, session close and exact revocation audit"
+    );
     println!(
         "PASS: isolated IPC Read and native Mutation, sibling account continued after workspace/OAuth revocation between Claim and GO; no second claim, exact history/quota"
     );

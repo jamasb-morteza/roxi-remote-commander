@@ -59,6 +59,34 @@ if "--process-token-only" in sys.argv:
     # The fixture caller captures this value through a private pipe, never a log.
     sys.stdout.write(tokens["access_token"])
     sys.exit(0)
+if "--certificate-management" in sys.argv:
+    # Reuse the actual authenticated browser session for each fixture user.
+    # Do not bypass the login throttle or share cookies between users.
+    cookie_file=root/"session.json"
+    if cookie_file.exists():
+        s.cookies.update(json.loads(cookie_file.read_text()))
+    else:
+        request("GET",origin+"/login",200)
+        request("POST",origin+"/login",302,headers=csrf(),data={"email":f["email"],"password":f["password"]})
+    org=str(uuid.UUID(f["organization"]))
+    if f["action"]=="approve":
+        path=f"/organizations/{org}/certificates/approve"
+        data={"request_json":json.dumps(f["request"])}
+    elif f["action"]=="revoke":
+        device=str(uuid.UUID(f["device"]))
+        fingerprint=f["fingerprint"]
+        assert len(fingerprint)==64 and all(c in "0123456789abcdef" for c in fingerprint)
+        path=f"/organizations/{org}/certificates/{device}/{fingerprint}/revoke"
+        data={}
+    else:
+        raise AssertionError("unknown fixture operation")
+    response=request("POST",origin+path,f["status"],headers=csrf(),data=data)
+    if f["status"]==302:
+        assert response.headers["Location"].endswith(f"/organizations/{org}/monitoring")
+    cookie_file.write_text(json.dumps(s.cookies.get_dict()))
+    cookie_file.chmod(0o600)
+    print("PASS: certificate management HTTP",f["action"],f["status"])
+    sys.exit(0)
 if "--revoke-fixture-device" in sys.argv:
     request("GET",origin+"/login",200)
     request("POST",origin+"/login",302,headers=csrf(),data={"email":f["email"],"password":f["password"]})

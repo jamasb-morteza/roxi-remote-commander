@@ -364,6 +364,38 @@ pub async fn rpc(token: &str, name: &str, arguments: serde_json::Value) -> serde
     response.json().await.unwrap()
 }
 
+pub async fn certificate_management(email: &str, action: serde_json::Value) {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = root().join(format!("certificate-client-{}", hex::encode(email.as_bytes())));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .unwrap();
+    std::fs::copy(root().join("client-ca.pem"), dir.join("cert.pem")).unwrap();
+    let mut fixture = action;
+    fixture["email"] = serde_json::json!(email);
+    fixture["password"] = serde_json::json!("password");
+    std::fs::write(dir.join("fixture.json"), serde_json::to_vec(&fixture).unwrap()).unwrap();
+    let output = Command::new("python3")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/restricted-application-client.py"))
+        .arg(&dir)
+        .arg("--certificate-management")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    std::fs::remove_file(dir.join("fixture.json")).unwrap();
+    assert!(
+        output.status.success(),
+        "Certificate management fixture: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    println!("{}", String::from_utf8_lossy(&output.stdout));
+}
 pub async fn revoke_fixture_token(token: &str, client_id: &str) {
     let response = client()
         .post("https://127.0.0.1:55445/oauth/revoke")

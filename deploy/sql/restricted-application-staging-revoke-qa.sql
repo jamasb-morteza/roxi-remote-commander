@@ -35,6 +35,11 @@ BEGIN
        END IF;
    END LOOP;
    EXECUTE format('REVOKE EXECUTE ON FUNCTION public.roxi_request_quota_lock(uuid,bigint),public.roxi_request_quota_snapshot(uuid,bigint,timestamptz) FROM %I',r);
+   FOR t IN SELECT p.oid,p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='public' AND p.proname IN ('roxi_qa_prune_sessions','roxi_qa_prune_credentials','roxi_qa_prune_observations','roxi_qa_prune_google_logins','roxi_qa_expire_read_leases') AND p.pronargs=0 LOOP
+       EXECUTE format('REVOKE EXECUTE ON FUNCTION public.%I() FROM %I',t.proname,r);
+       IF has_function_privilege(r,t.oid,'EXECUTE') THEN RAISE EXCEPTION 'Residual maintenance routine authority: % %',r,t.proname; END IF;
+   END LOOP;
    EXECUTE format('REVOKE ALL ON SCHEMA public FROM %I',r);
    EXECUTE format('REVOKE CONNECT ON DATABASE %I FROM %I',current_database(),r);
    IF has_database_privilege(r,current_database(),'CONNECT') OR has_function_privilege(r,'public.roxi_request_quota_lock(uuid,bigint)','EXECUTE') OR has_function_privilege(r,'public.roxi_request_quota_snapshot(uuid,bigint,timestamptz)','EXECUTE') OR EXISTS(SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND CASE WHEN c.relkind='S' THEN has_sequence_privilege(r,c.oid,'USAGE,SELECT,UPDATE') ELSE false END) THEN

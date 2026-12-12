@@ -2,6 +2,13 @@ use laravel::db;
 
 /// Deletes expired or consumed auth challenges (>1d) and expired/revoked device credentials (>7d).
 pub async fn execute() -> laravel::Result<u64> {
+    #[cfg(feature = "qa-restricted-runtime")]
+    {
+        use crate::domains::shared::actions::maintenance_authority::{self, Task};
+        if let Some(count) = maintenance_authority::execute(Task::Credentials).await? {
+            return Ok(count);
+        }
+    }
     db::transaction(async |tx| {
         let challenges = db::query!(
             tx,

@@ -19,10 +19,13 @@ SELECT 'roxi_qa_web',t,p,ARRAY['*'] FROM (VALUES
  ('organization_memberships,organization_invitations,project_memberships,workspace_grants','DELETE'),
  ('google_login_replays,oauth_grants,oauth_authorization_codes,oauth_refresh_tokens,api_tokens','SELECT,INSERT,UPDATE,DELETE'),
  ('device_resource_samples,device_certificate_issuances,device_certificate_pins,device_credentials,device_auth_challenges,device_sessions,oauth_clients,mcp_local_account_bindings','SELECT'),
- ('device_certificate_approvals','SELECT,INSERT,UPDATE'),
- ('device_certificate_revocations,jobs','SELECT,INSERT')
+ ('device_certificate_approvals,device_certificate_revocations','SELECT'),
+ ('jobs','SELECT,INSERT')
 ) v(tables,privs) CROSS JOIN LATERAL unnest(string_to_array(tables,',')) t CROSS JOIN LATERAL unnest(string_to_array(privs,',')) p;
 INSERT INTO expected_application_acl VALUES
+ ('roxi_qa_web','device_certificate_approvals','INSERT',ARRAY['request_id','organization_id','device_id','approved_by','csr_digest','previous_fingerprint','expires_at']),
+ ('roxi_qa_web','device_certificate_approvals','UPDATE',ARRAY['expires_at','approved_by','consumed_at']),
+ ('roxi_qa_web','device_certificate_revocations','INSERT',ARRAY['organization_id','device_id','fingerprint','revoked_by']),
  ('roxi_qa_web','device_certificate_pins','UPDATE',ARRAY['revoked_at']),
  ('roxi_qa_web','device_credentials','UPDATE',ARRAY['revoked_at']),
  ('roxi_qa_web','device_auth_challenges','UPDATE',ARRAY['consumed_at']),
@@ -39,19 +42,7 @@ INSERT INTO expected_application_acl VALUES
  ('roxi_qa_worker','jobs','UPDATE',ARRAY['*']),
  ('roxi_qa_worker','jobs','DELETE',ARRAY['*']),
  ('roxi_qa_worker','failed_jobs','SELECT',ARRAY['*']),
- ('roxi_qa_worker','failed_jobs','INSERT',ARRAY['*']),
- ('roxi_qa_scheduler','device_sessions','SELECT',ARRAY['closed_at','last_seen_at']),
- ('roxi_qa_scheduler','device_sessions','UPDATE',ARRAY['closed_at','close_reason']),
- ('roxi_qa_scheduler','device_auth_challenges','SELECT',ARRAY['expires_at']),
- ('roxi_qa_scheduler','device_credentials','SELECT',ARRAY['expires_at','revoked_at']),
- ('roxi_qa_scheduler','device_enrollments','SELECT',ARRAY['approved_at','consumed_at','expires_at']),
- ('roxi_qa_scheduler','device_resource_samples','SELECT',ARRAY['received_at']),
- ('roxi_qa_scheduler','google_login_replays','SELECT',ARRAY['expires_at']),
- ('roxi_qa_scheduler','remote_job_intents','SELECT',ARRAY['id','state','lease_expires_at']),
- ('roxi_qa_scheduler','remote_job_intents','UPDATE',ARRAY['state','finished_at']),
- ('roxi_qa_scheduler','remote_job_intent_events','INSERT',ARRAY['intent_id','event']);
-INSERT INTO expected_application_acl SELECT 'roxi_qa_scheduler',t,'DELETE',ARRAY['*']
-FROM unnest(ARRAY['device_auth_challenges','device_credentials','device_enrollments','device_resource_samples','google_login_replays']) t;
+ ('roxi_qa_worker','failed_jobs','INSERT',ARRAY['*']);
 INSERT INTO expected_application_acl SELECT 'roxi_qa_mcp',t,'SELECT',ARRAY['*']
 FROM unnest(ARRAY['organizations','organization_memberships','projects','project_memberships','workspaces','workspace_device_bindings','workspace_grants','project_machine_context','api_tokens','oauth_grants','mcp_local_account_bindings']) t;
 INSERT INTO expected_application_acl SELECT 'roxi_qa_mcp',t,'UPDATE',ARRAY['roxi_application_lock_guard']
@@ -100,18 +91,30 @@ BEGIN
        WHERE d.classid='pg_class'::regclass AND d.objid=rel.oid AND d.refclassid='pg_class'::regclass AND d.deptype IN ('a','i')
        AND ((r='roxi_qa_web' AND owner_table.relname IN ('users','api_tokens','oauth_grants','oauth_authorization_codes','oauth_refresh_tokens','device_certificate_revocations','jobs','remote_job_intent_events'))
           OR (r='roxi_qa_worker' AND owner_table.relname='failed_jobs')
-          OR (r IN ('roxi_qa_mcp','roxi_qa_scheduler') AND owner_table.relname='remote_job_intent_events'))
+          OR (r='roxi_qa_mcp' AND owner_table.relname='remote_job_intent_events'))
      ) INTO expected;
      IF has_sequence_privilege(r,rel.oid,'USAGE') IS DISTINCT FROM expected
         OR has_sequence_privilege(r,rel.oid,'SELECT,UPDATE,USAGE WITH GRANT OPTION')
      THEN RAISE EXCEPTION 'Unexpected sequence privilege: % %',r,rel.relname; END IF;
      checks:=checks+1;
    END LOOP;
+   FOR rel IN SELECT p.oid,p.proname,p.proowner,p.prosecdef,p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
+       WHERE n.nspname='public' AND p.proname IN ('roxi_qa_prune_sessions','roxi_qa_prune_credentials','roxi_qa_prune_observations','roxi_qa_prune_google_logins','roxi_qa_expire_read_leases') AND p.pronargs=0 LOOP
+       IF rel.proowner<>'roxi_test'::regrole OR NOT rel.prosecdef
+          OR NOT coalesce('search_path=pg_catalog, pg_temp'=ANY(rel.proconfig),false)
+          OR NOT coalesce('TimeZone=UTC'=ANY(rel.proconfig),false)
+          OR has_function_privilege(r,rel.oid,'EXECUTE') IS DISTINCT FROM (r='roxi_qa_scheduler')
+          OR has_function_privilege(r,rel.oid,'EXECUTE WITH GRANT OPTION')
+          OR EXISTS(SELECT 1 FROM pg_proc p CROSS JOIN LATERAL aclexplode(coalesce(p.proacl,acldefault('f',p.proowner))) acl_entry WHERE p.oid=rel.oid AND acl_entry.grantee=0 AND acl_entry.privilege_type='EXECUTE')
+       THEN RAISE EXCEPTION 'Unexpected maintenance authority: % % %',r,rel.proname,rel.proconfig; END IF;
+       checks:=checks+1;
+   END LOOP;
    IF has_function_privilege(r,'public.roxi_request_quota_lock(uuid,bigint)','EXECUTE') IS DISTINCT FROM (r IN ('roxi_qa_web','roxi_qa_mcp'))
       OR has_function_privilege(r,'public.roxi_request_quota_snapshot(uuid,bigint,timestamptz)','EXECUTE') IS DISTINCT FROM (r IN ('roxi_qa_web','roxi_qa_mcp'))
    THEN RAISE EXCEPTION 'Unexpected quota function authority: %',r; END IF;
  END LOOP;
- RAISE NOTICE 'PASS: % effective application relation/column/sequence privilege checks',checks;
+ IF (SELECT count(*) FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname='public' AND p.proname IN ('roxi_qa_prune_sessions','roxi_qa_prune_credentials','roxi_qa_prune_observations','roxi_qa_prune_google_logins','roxi_qa_expire_read_leases') AND p.pronargs=0)<>5 THEN RAISE EXCEPTION 'Missing maintenance routine'; END IF;
+ RAISE NOTICE 'PASS: % effective application relation/column/sequence/routine privilege checks',checks;
 END
 $audit$;
 COMMIT;

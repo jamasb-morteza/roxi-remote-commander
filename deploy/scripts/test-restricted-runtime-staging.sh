@@ -8,6 +8,7 @@ cd "$(dirname "$0")/../.."
 bin="$(pg_config --bindir)"
 [[ "$("$bin/postgres" --version)" == *" 18."* ]] || { echo 'PostgreSQL 18 required'; exit 2; }
 umask 077
+source deploy/scripts/qa-stage-port-lock.sh
 tmp="$(mktemp -d /tmp/roxi-runtime-staging.XXXXXXXX)"
 cleanup() {
     local status=$?

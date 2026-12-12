@@ -34,8 +34,10 @@ GRANT SELECT,INSERT,UPDATE ON organizations,organization_memberships,organizatio
 GRANT DELETE ON organization_memberships,organization_invitations,project_memberships,workspace_grants TO roxi_qa_web;
 GRANT SELECT,INSERT,UPDATE,DELETE ON google_login_replays TO roxi_qa_web;
 GRANT SELECT ON device_resource_samples,device_certificate_issuances TO roxi_qa_web;
-GRANT SELECT,INSERT,UPDATE ON device_certificate_approvals TO roxi_qa_web;
-GRANT SELECT,INSERT ON device_certificate_revocations TO roxi_qa_web;
+GRANT SELECT ON device_certificate_approvals TO roxi_qa_web;
+GRANT INSERT (request_id,organization_id,device_id,approved_by,csr_digest,previous_fingerprint,expires_at),UPDATE (expires_at,approved_by,consumed_at) ON device_certificate_approvals TO roxi_qa_web;
+GRANT SELECT ON device_certificate_revocations TO roxi_qa_web;
+GRANT INSERT (organization_id,device_id,fingerprint,revoked_by) ON device_certificate_revocations TO roxi_qa_web;
 -- Web may revoke/close authority through the reviewed management paths,
 -- but never rewrite token digests, certificates, expiry or heartbeat data.
 GRANT SELECT ON device_certificate_pins,device_credentials,device_auth_challenges,device_sessions TO roxi_qa_web;
@@ -87,20 +89,13 @@ GRANT SELECT,INSERT ON jobs TO roxi_qa_web;
 -- Worker: queue management only. No project, user, OAuth or remote-job tables.
 GRANT SELECT,UPDATE,DELETE ON jobs TO roxi_qa_worker;
 GRANT SELECT,INSERT ON failed_jobs TO roxi_qa_worker;
--- Scheduler: existing retention and expiry commands only.
-GRANT SELECT (closed_at,last_seen_at),UPDATE (closed_at,close_reason) ON device_sessions TO roxi_qa_scheduler;
-GRANT SELECT (expires_at),DELETE ON device_auth_challenges TO roxi_qa_scheduler;
-GRANT SELECT (expires_at,revoked_at),DELETE ON device_credentials TO roxi_qa_scheduler;
-GRANT SELECT (approved_at,consumed_at,expires_at),DELETE ON device_enrollments TO roxi_qa_scheduler;
-GRANT SELECT (received_at),DELETE ON device_resource_samples TO roxi_qa_scheduler;
-GRANT SELECT (expires_at),DELETE ON google_login_replays TO roxi_qa_scheduler;
-GRANT SELECT (id,state,lease_expires_at),UPDATE (state,finished_at) ON remote_job_intents TO roxi_qa_scheduler;
-GRANT INSERT (intent_id,event) ON remote_job_intent_events TO roxi_qa_scheduler;
+-- Scheduler has no direct table or audit-write authority.
+\ir restricted-maintenance-authority-qa.sql
 -- Only sequences backing explicitly inserted identity columns.
 DO $seq$
 DECLARE t text; seq text; r text;
 BEGIN
- FOR t,r IN SELECT * FROM (VALUES ('users','roxi_qa_web'),('api_tokens','roxi_qa_web'),('oauth_grants','roxi_qa_web'),('oauth_authorization_codes','roxi_qa_web'),('oauth_refresh_tokens','roxi_qa_web'),('device_certificate_revocations','roxi_qa_web'),('jobs','roxi_qa_web'),('failed_jobs','roxi_qa_worker'),('remote_job_intent_events','roxi_qa_web'),('remote_job_intent_events','roxi_qa_mcp'),('remote_job_intent_events','roxi_qa_scheduler')) AS x(t,r) LOOP
+ FOR t,r IN SELECT * FROM (VALUES ('users','roxi_qa_web'),('api_tokens','roxi_qa_web'),('oauth_grants','roxi_qa_web'),('oauth_authorization_codes','roxi_qa_web'),('oauth_refresh_tokens','roxi_qa_web'),('device_certificate_revocations','roxi_qa_web'),('jobs','roxi_qa_web'),('failed_jobs','roxi_qa_worker'),('remote_job_intent_events','roxi_qa_web'),('remote_job_intent_events','roxi_qa_mcp')) AS x(t,r) LOOP
    SELECT pg_get_serial_sequence(format('public.%I',t),a.attname) INTO seq FROM pg_attribute a WHERE a.attrelid=to_regclass(format('public.%I',t)) AND a.attnum>0 AND NOT a.attisdropped AND pg_get_serial_sequence(format('public.%I',t),a.attname) IS NOT NULL LIMIT 1;
    IF seq IS NOT NULL THEN EXECUTE format('GRANT USAGE ON SEQUENCE %s TO %I',seq,r); END IF;
  END LOOP;
