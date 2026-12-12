@@ -52,6 +52,18 @@ case "$action" in
     stage_container_args "$role"
     # Role-specific transport mounts; no network isolation claim.
     stage_args+=(--env ROXI_QA_INTEGRATED=1)
+    entry=()
+    if [[ "${ROXI_QA_NETWORK:-0}" == 1 ]]; then
+        for i in "${!stage_args[@]}"; do
+            if [[ "${stage_args[$i]}" == --network=host ]]; then stage_args[$i]=--network=none; fi
+        done
+        stage_args+=(--volume "$root/links/db:/links/db:ro")
+        case "$role" in
+            roxi_qa_issuer|roxi_qa_gateway|roxi_qa_web|roxi_qa_mcp)
+                stage_args+=(--volume "$root/links/$role:/links/in:rw");;
+        esac
+        entry=(/usr/local/bin/qa-network-entrypoint "$role")
+    fi
     if [[ "$role" == roxi_qa_issuer || "$role" == roxi_qa_gateway || "$role" == roxi_qa_web || "$role" == roxi_qa_mcp ]]; then
         for file in cert.der key.der root.der; do
             stage_args+=(--secret "$stage_prefix-$role-$file,target=/private/$file,uid=100,gid=100,mode=0400")
@@ -68,9 +80,9 @@ case "$action" in
             stage_args+=(--secret "$stage_prefix-$role-$file,target=/private/$file,uid=100,gid=100,mode=0400")
         done
         stage_args+=(--tmpfs /online:rw,nosuid,nodev,noexec,size=1m,mode=1777)
-        podman run -d "${stage_args[@]}" "$stage_image" /bin/sh -ec 'umask 077; mkdir /online/issuer; for f in root.der issuer.der issuer.pkcs8; do cp "/private/$f" "/online/issuer/$f"; chmod 400 "/online/issuer/$f"; done; exec /usr/local/bin/qa-service serve-transport' >/dev/null
+        podman run -d "${stage_args[@]}" "$stage_image" "${entry[@]}" /bin/sh -ec 'umask 077; mkdir /online/issuer; for f in root.der issuer.der issuer.pkcs8; do cp "/private/$f" "/online/issuer/$f"; chmod 400 "/online/issuer/$f"; done; exec /usr/local/bin/qa-service serve-transport' >/dev/null
     else
-        podman run -d "${stage_args[@]}" "$stage_image" /usr/local/bin/qa-service "$@" >/dev/null
+        podman run -d "${stage_args[@]}" "$stage_image" "${entry[@]}" /usr/local/bin/qa-service "$@" >/dev/null
     fi
     stage_container_ready "$role"
     ;;
@@ -85,7 +97,16 @@ case "$action" in
     for file in public.pem public.key backend-ca.pem roxi-ingress.pem roxi-ingress.key Caddyfile; do
         args+=(--secret "$stage_prefix-ingress-$file,target=/private/$file,uid=100,gid=100,mode=0400")
     done
-    podman run -d "${args[@]}" "$stage_image" /usr/local/bin/caddy run --config /private/Caddyfile --adapter caddyfile >/dev/null
+    entry=()
+    if [[ "${ROXI_QA_NETWORK:-0}" == 1 ]]; then
+        for i in "${!args[@]}"; do
+            if [[ "${args[$i]}" == --network=host ]]; then args[$i]=--network=none; fi
+        done
+        args+=(--volume "$root/links/roxi_qa_web:/links/web:ro"
+            --volume "$root/links/roxi_qa_mcp:/links/mcp:ro" --volume "$root/links/ingress:/links/in:rw")
+        entry=(/usr/local/bin/qa-network-entrypoint ingress)
+    fi
+    podman run -d "${args[@]}" "$stage_image" "${entry[@]}" /usr/local/bin/caddy run --config /private/Caddyfile --adapter caddyfile >/dev/null
     for _ in {1..100}; do
         if curl --silent --fail --noproxy '*' --cacert "$root/client-ca.pem" https://127.0.0.1:55445/login >/dev/null; then
             echo 'PASS: Caddy ingress HTTPS and authenticated Web upstream ready'
@@ -95,6 +116,29 @@ case "$action" in
     done
     podman logs "$stage_prefix-ingress" 2>&1 | tail -20
     exit 1
+    ;;
+ network-assert)
+    [[ "${ROXI_QA_NETWORK:-0}" == 1 ]]
+    namespaces=()
+    for role in "${roles[@]}" ingress; do
+        container="$stage_prefix-$role"
+        [[ "$(podman inspect --format '{{.HostConfig.NetworkMode}}' "$container")" == none ]]
+        ns=$(podman exec "$container" /bin/readlink /proc/self/ns/net)
+        [[ "$ns" != "$(readlink /proc/self/ns/net)" ]]
+        namespaces+=("$ns")
+        podman exec "$container" /bin/sh -ec '
+            test "$(awk -F: "NR>2 {gsub(/ /,\"\",\$1); print \$1}" /proc/net/dev)" = lo
+            test "$(awk "END{print NR}" /proc/net/route)" = 1
+            ! /usr/local/bin/socat -u OPEN:/dev/null TCP4:192.0.2.1:443,connect-timeout=1 2>/dev/null
+            case "$1" in
+                ingress) test ! -S /links/db/db.sock; test -S /links/web/in.sock; test -S /links/mcp/in.sock;;
+                *) test -S /links/db/db.sock; test ! -S /links/web/in.sock; test ! -S /links/mcp/in.sock;;
+            esac
+        ' sh "$role"
+        echo "PASS: $role network namespace $ns, loopback-only, no external route"
+    done
+    [[ "$(printf '%s\n' "${namespaces[@]}" | sort -u | wc -l)" == 7 ]]
+    echo 'PASS: seven distinct network namespaces and fixed socket capabilities'
     ;;
  ingress-stop)
     podman stop -t 8 "$stage_prefix-ingress" >/dev/null

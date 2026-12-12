@@ -5,6 +5,11 @@ use std::{
     time::Duration,
 };
 use tokio::process::{Child, Command};
+#[path = "isolated_network.rs"]
+mod isolated_network;
+fn network() -> bool {
+    std::env::var("ROXI_QA_NETWORK").as_deref() == Ok("1")
+}
 
 pub fn enabled() -> bool {
     std::env::var("ROXI_QA_INTEGRATED").as_deref() == Ok("1")
@@ -46,6 +51,67 @@ async fn assert_ingress() {
     ] {
         let response = c.get(format!("https://127.0.0.1:55445{path}")).send().await.unwrap();
         assert_eq!(response.status().as_u16(), status, "ingress path {path}");
+    }
+    if network() {
+        for port in [55449, 55446] {
+            assert!(
+                tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(),
+                "private backend port exposed"
+            );
+        }
+        // Probe through the fixture operator's Unix socket, not an exposed
+        // host port. Verify correct server trust/name and no client identity.
+        for (role, host) in [
+            ("roxi_qa_web", "roxi-web.qa.invalid"),
+            ("roxi_qa_mcp", "roxi-mcp.qa.invalid"),
+        ] {
+            let socket = root().join("links").join(role).join("in.sock");
+            let ca = root().join("ingress/backend-ca.pem");
+            let mut child = Command::new("openssl")
+                .args([
+                    "s_client",
+                    "-quiet",
+                    "-tls1_3",
+                    "-verify_return_error",
+                    "-verify_hostname",
+                    host,
+                    "-servername",
+                    host,
+                    "-CAfile",
+                ])
+                .arg(ca)
+                .arg("-unix")
+                .arg(socket)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()
+                .unwrap();
+            use tokio::io::AsyncWriteExt;
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"GET /login HTTP/1.1\r\nHost: 127.0.0.1:55445\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let out = tokio::time::timeout(Duration::from_secs(8), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!out.status.success());
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                err.contains("certificate required"),
+                "expected TLS client certificate alert: {err}"
+            );
+            assert!(out.stdout.is_empty());
+        }
+        println!(
+            "PASS: no private host backend ports; correct TLS server identity without ingress client cert rejected"
+        );
+        return;
     }
     let ca = reqwest::Certificate::from_pem(&std::fs::read(root().join("ingress/backend-ca.pem")).unwrap()).unwrap();
     for (host, port, path) in [
@@ -92,10 +158,10 @@ async fn containers(args: &[&str]) -> String {
     );
     stdout.into_owned()
 }
-pub struct Services(Vec<(String, Child)>);
+pub struct Services(Vec<(String, Child)>, Option<isolated_network::NetworkRelays>);
 impl Services {
     pub async fn start(pki: &Path) -> Self {
-        let mut services = Self(Vec::new());
+        let mut services = Self(Vec::new(), None);
         for role in LISTENERS {
             let dir = root().join(role);
             for (source, target) in [
@@ -126,6 +192,9 @@ impl Services {
                     String::from_utf8_lossy(&out.stderr)
                 );
             }
+            if network() {
+                services.1 = Some(isolated_network::NetworkRelays::start(&root()).await);
+            }
             println!("{}", containers(&["prepare"]).await);
             for role in LISTENERS {
                 let arg = if role == "roxi_qa_issuer" || role == "roxi_qa_gateway" {
@@ -155,6 +224,9 @@ impl Services {
             println!("{}", containers(&["assert"]).await);
             if ingress() {
                 println!("{}", containers(&["ingress-start"]).await);
+                if network() {
+                    println!("{}", containers(&["network-assert"]).await);
+                }
                 assert_ingress().await;
             }
             return services;
@@ -205,6 +277,9 @@ impl Services {
                 "roxi_qa_issuer",
             ] {
                 println!("{}", containers(&["stop", role]).await);
+            }
+            if let Some(relays) = self.1.take() {
+                relays.stop().await;
             }
             return;
         }

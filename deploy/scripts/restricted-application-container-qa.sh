@@ -5,7 +5,7 @@ stage_image_prepare() {
     mkdir -p "$stage_context/rootfs/tmp/roxi-stage/resources" "$stage_context/rootfs/usr/local/bin" "$stage_context/rootfs/bin" "$stage_context/rootfs/private"
     install -m755 "$exe" "$stage_context/rootfs/usr/local/bin/qa-service"
     install -m755 /usr/bin/busybox "$stage_context/rootfs/bin/busybox"
-    for applet in sh id stat grep cut touch cp chmod mkdir; do ln -s busybox "$stage_context/rootfs/bin/$applet"; done
+    for applet in sh id stat grep cut touch cp chmod mkdir sleep readlink awk; do ln -s busybox "$stage_context/rootfs/bin/$applet"; done
     for binary in "$exe" /usr/bin/busybox; do
         while IFS= read -r lib; do
             cp -L --parents "$lib" "$stage_context/rootfs/"
@@ -25,6 +25,14 @@ stage_image_prepare() {
         install -m755 "$tmp/caddy" "$stage_context/rootfs/usr/local/bin/caddy"
         mkdir -p "$stage_context/rootfs/"{config,data}
         touch "$stage_context/rootfs/private/"{ingress-ca.der,public.pem,public.key,backend-ca.pem,roxi-ingress.pem,roxi-ingress.key,Caddyfile}
+    fi
+    if [[ "${ROXI_QA_NETWORK:-0}" == 1 ]]; then
+        install -m755 /usr/bin/socat "$stage_context/rootfs/usr/local/bin/socat"
+        while IFS= read -r lib; do
+            cp -L --parents "$lib" "$stage_context/rootfs/"
+        done < <(ldd /usr/bin/socat | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}')
+        install -m755 deploy/scripts/qa-network-entrypoint.sh "$stage_context/rootfs/usr/local/bin/qa-network-entrypoint"
+        mkdir -p "$stage_context/rootfs/links/"{db,in,web,mcp}
     fi
     # All runtime files are immutable and contain no secret.
     chmod -R a+rX "$stage_context/rootfs"
