@@ -34,3 +34,6 @@ CREATE TRIGGER qa_request_role BEFORE INSERT OR UPDATE ON remote_job_intents FOR
 CREATE TRIGGER qa_prune_sessions_role BEFORE UPDATE ON device_sessions FOR EACH ROW EXECUTE FUNCTION qa_require_application_identity();
 CREATE TRIGGER qa_prune_challenge_role BEFORE DELETE ON device_auth_challenges FOR EACH ROW EXECUTE FUNCTION qa_require_application_identity();
 CREATE TRIGGER qa_prune_observation_role BEFORE DELETE ON device_resource_samples FOR EACH ROW EXECUTE FUNCTION qa_require_application_identity();
+CREATE TRIGGER qa_prune_credential_role BEFORE DELETE ON device_credentials FOR EACH ROW EXECUTE FUNCTION qa_require_application_identity();
+CREATE TRIGGER qa_prune_enrollment_role BEFORE DELETE ON device_enrollments FOR EACH ROW EXECUTE FUNCTION qa_require_application_identity();
+CREATE TRIGGER qa_prune_google_role BEFORE DELETE ON google_login_replays FOR EACH ROW EXECUTE FUNCTION qa_require_application_identity();

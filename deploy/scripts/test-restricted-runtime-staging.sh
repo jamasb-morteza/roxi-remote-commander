@@ -97,6 +97,7 @@ for mode in "${@:-executable_live}"; do
         done
         "${qa[@]}" -q -c 'GRANT CONNECT ON DATABASE roxi_remote_commander_operational_qa TO roxi_qa_web,roxi_qa_mcp,roxi_qa_worker,roxi_qa_scheduler'
         "${qa[@]}" -f deploy/sql/restricted-application-staging-qa.sql >/dev/null
+        "${qa[@]}" -f deploy/sql/restricted-application-acl-assert.sql >/dev/null
         "${qa[@]}" -f tests/fixtures/integrated-runtime-evidence.sql >/dev/null
     fi
 
@@ -164,6 +165,7 @@ SQL
         done
         "${qa[@]}" -q -c 'GRANT CONNECT ON DATABASE roxi_remote_commander_operational_qa TO roxi_qa_web,roxi_qa_mcp,roxi_qa_worker,roxi_qa_scheduler'
         "${qa[@]}" -f deploy/sql/restricted-application-staging-qa.sql >/dev/null
+        "${qa[@]}" -f deploy/sql/restricted-application-acl-assert.sql >/dev/null
         "${qa[@]}" -f deploy/sql/operational-transport-qa-grants.sql >/dev/null
         [[ "$("${qa[@]}" -Atq -c "$acl_sql")" == "$acl_before" ]]
         [[ "$("${qa[@]}" -Atq -c "$digest_sql")" == "$before" ]]

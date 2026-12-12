@@ -46,6 +46,11 @@ done
 "${qa[@]}" -q -c "REVOKE CONNECT,TEMP ON DATABASE $db FROM PUBLIC; GRANT CONNECT ON DATABASE $db TO roxi_qa_web,roxi_qa_mcp,roxi_qa_worker,roxi_qa_scheduler"
 cargo build --locked -j 2 --features qa-restricted-runtime --example qa_service_runtime
 exe="$(realpath target/debug/examples/qa_service_runtime)"
+current_exe="$exe"
+if [[ -n "${ROXI_QA_PREVIOUS_HUB:-}" ]]; then
+    [[ "$container_mode" == 0 && "$ROXI_QA_PREVIOUS_HUB" == /tmp/roxi-legacy-hub.*/target/debug/examples/qa_service_runtime && -x "$ROXI_QA_PREVIOUS_HUB" ]]
+    [[ "$(sha256sum "$current_exe" | cut -d' ' -f1)" != "$(sha256sum "$ROXI_QA_PREVIOUS_HUB" | cut -d' ' -f1)" ]]
+fi
 # Shell built-in writes a 0600 file; neither database URL nor app key is argv.
 for role in "${roles[@]}"; do
     printf '%s\n' "DATABASE_URL=postgres://$role:${passwords[$role]}@127.0.0.1:55444/$db" "APP_KEY=${keys[$role]}" > "$tmp/$role.credentials"
@@ -63,6 +68,7 @@ run_role() {
 }
 run_role roxi_test migrate --force
 "${qa[@]}" -f deploy/sql/restricted-application-staging-qa.sql >/dev/null
+"${qa[@]}" -f deploy/sql/restricted-application-acl-assert.sql >/dev/null
 run_role roxi_test seed
 # Confirm actual SQLSTATE 42501, not a misspelled column or failed connection.
 denied() {
@@ -82,6 +88,19 @@ denied roxi_qa_mcp 'UPDATE remote_job_intents SET process_authorized_at=now() WH
 denied roxi_qa_mcp 'UPDATE request_quota_policies SET request_limit=999 WHERE false'
 denied roxi_qa_web 'UPDATE mcp_local_account_bindings SET can_submit=true WHERE false'
 denied roxi_qa_web 'UPDATE remote_job_intents SET receipt=NULL WHERE false'
+denied roxi_qa_web 'UPDATE device_credentials SET token_digest=token_digest WHERE false'
+denied roxi_qa_web 'UPDATE device_credentials SET expires_at=now() WHERE false'
+denied roxi_qa_web 'UPDATE device_certificate_pins SET fingerprint=fingerprint WHERE false'
+denied roxi_qa_web 'UPDATE device_auth_challenges SET nonce=nonce WHERE false'
+denied roxi_qa_web 'UPDATE device_sessions SET generation=1 WHERE false'
+denied roxi_qa_web 'UPDATE device_sessions SET last_seen_at=now() WHERE false'
+denied roxi_qa_mcp 'DELETE FROM device_credentials WHERE false'
+denied roxi_qa_worker 'DELETE FROM device_enrollments WHERE false'
+denied roxi_qa_scheduler 'UPDATE device_credentials SET expires_at=now() WHERE false'
+denied roxi_qa_scheduler 'UPDATE device_enrollments SET approved_at=now() WHERE false'
+denied roxi_qa_scheduler 'UPDATE device_sessions SET last_seen_at=now() WHERE false'
+denied roxi_qa_scheduler 'DELETE FROM remote_job_intents WHERE false'
+
 denied roxi_qa_worker 'SELECT secret_hash FROM api_tokens'
 denied roxi_qa_worker 'SELECT id FROM remote_job_intents'
 denied roxi_qa_worker 'SELECT password FROM users'
@@ -101,6 +120,7 @@ FROM workspace_device_bindings b JOIN workspace_grants g ON g.binding_id=b.id;
 INSERT INTO remote_job_intent_events(intent_id,event) SELECT id,'created' FROM remote_job_intents;
 INSERT INTO device_auth_challenges(device_id,nonce,expires_at) SELECT id,repeat('a',64),clock_timestamp()-interval '2 days' FROM devices;
 SQL
+"${qa[@]}" -f tests/fixtures/restricted-maintenance-fixture.sql >/dev/null
 "${qa[@]}" -f tests/fixtures/restricted-application-evidence.sql >/dev/null
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj '/CN=127.0.0.1' -addext 'subjectAltName=IP:127.0.0.1' -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null
 openssl x509 -in "$tmp/cert.pem" -outform DER -out "$tmp/cert.der"
@@ -157,8 +177,23 @@ fi
 # Restart both private services; the original encrypted session must survive,
 # and the revoked MCP token must not become usable again.
 stop_services
+if [[ -n "${ROXI_QA_PREVIOUS_HUB:-}" ]]; then
+    release_digest="SELECT md5(coalesce((SELECT string_agg(to_jsonb(j)::text,E'\\n' ORDER BY id) FROM remote_job_intents j),''))||'|'||md5(coalesce((SELECT string_agg(to_jsonb(e)::text,E'\\n' ORDER BY seq) FROM remote_job_intent_events e),''))||'|'||md5(coalesce((SELECT string_agg(to_jsonb(q)::text,E'\\n' ORDER BY organization_id,actor_id) FROM request_quota_policies q),''))"
+    before_release=$("${qa[@]}" -Atq -c "$release_digest")
+    exe="$ROXI_QA_PREVIOUS_HUB"
+    start_services
+    python3 tests/fixtures/restricted-application-client.py "$tmp" --after-restart --keep-restart-fixture
+    stop_services
+    [[ "$("${qa[@]}" -Atq -c "$release_digest")" == "$before_release" ]]
+    echo 'PASS: archived Hub rollback retained authenticated session, revoked-token denial and exact job/event/quota history'
+    exe="$current_exe"
+fi
 start_services
 python3 tests/fixtures/restricted-application-client.py "$tmp" --after-restart
+if [[ -n "${ROXI_QA_PREVIOUS_HUB:-}" ]]; then
+    [[ "$("${qa[@]}" -Atq -c "$release_digest")" == "$before_release" ]]
+    echo 'PASS: current Hub upgrade retained session, revocation and exact history'
+fi
 if [[ "$container_mode" == 1 ]]; then
     stage_container_start roxi_qa_worker queue:work database --queue diagnostics --sleep 1 --concurrency 1
     stage_container_start roxi_qa_scheduler schedule:work
@@ -196,7 +231,16 @@ run_role roxi_qa_scheduler roxi:prune-google-logins
 run_role roxi_qa_scheduler schedule:run
 "${qa[@]}" -c "SELECT lane,login_role,event,count(*) FROM qa_application_evidence GROUP BY lane,login_role,event ORDER BY lane,event"
 [[ "$("${qa[@]}" -Atq -c "SELECT count(DISTINCT lane) FROM qa_application_evidence")" == 4 ]]
-[[ "$("${qa[@]}" -Atq -c "SELECT (SELECT count(*) FROM jobs)=0 AND (SELECT count(*) FROM failed_jobs)=0 AND (SELECT count(*) FROM remote_job_intents WHERE state='unknown')=1 AND (SELECT count(*) FROM remote_job_intents WHERE state='cancelled')=1 AND (SELECT count(*) FROM device_sessions WHERE close_reason='timeout')=1 AND (SELECT count(*) FROM device_auth_challenges)=0")" == t ]]
+[[ "$("${qa[@]}" -Atq -c "SELECT (SELECT count(*) FROM jobs)=0 AND (SELECT count(*) FROM failed_jobs)=0 AND (SELECT count(*) FROM remote_job_intents WHERE state='unknown')=1 AND (SELECT count(*) FROM remote_job_intents WHERE state='cancelled')=1 AND (SELECT count(*) FROM device_sessions WHERE close_reason='timeout')=1 AND (SELECT count(*) FROM device_auth_challenges WHERE expires_at<clock_timestamp())=0")" == t ]]
+[[ "$("${qa[@]}" -Atq -f tests/fixtures/restricted-maintenance-assert.sql)" == t ]]
+echo 'PASS: expired credential/enrollment/observation/Google records pruned; fresh and approved/consumed records retained'
+# A real owner request revokes the enrolled profile and its credential.
+# A new live session proves that the DB trigger closes it under the Web role.
+"${qa[@]}" -q -c "UPDATE devices SET connection_generation=2; INSERT INTO device_sessions(organization_id,device_id,credential_id,generation) SELECT organization_id,device_id,id,2 FROM device_credentials WHERE revoked_at IS NULL"
+"${qa[@]}" -Atq -c 'SELECT id FROM devices' > "$tmp/revoke-device-id"
+python3 tests/fixtures/restricted-application-client.py "$tmp" --revoke-fixture-device
+[[ "$("${qa[@]}" -Atq -c "SELECT (SELECT count(*) FROM agent_profiles WHERE revoked_at IS NOT NULL)=1 AND (SELECT count(*) FROM devices WHERE revoked_at IS NOT NULL AND connection_generation=3)=1 AND (SELECT count(*) FROM device_credentials WHERE revoked_at IS NULL)=0 AND (SELECT count(*) FROM device_sessions WHERE generation=2 AND close_reason='credential_revoked')=1 AND (SELECT count(*) FROM device_auth_challenges WHERE nonce=repeat('b',64) AND consumed_at IS NOT NULL)=1")" == t ]]
+echo 'PASS: actual Web device/profile revocation, challenge consumption, credential revocation and active session close under restricted column grants'
 echo 'PASS: four separate application roles and native queue/maintenance execution'
 # Stop both listeners before disabling credentials. Rollback must preserve
 # committed job, audit and quota state byte-for-byte.

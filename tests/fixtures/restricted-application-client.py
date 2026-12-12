@@ -59,12 +59,20 @@ if "--process-token-only" in sys.argv:
     # The fixture caller captures this value through a private pipe, never a log.
     sys.stdout.write(tokens["access_token"])
     sys.exit(0)
+if "--revoke-fixture-device" in sys.argv:
+    request("GET",origin+"/login",200)
+    request("POST",origin+"/login",302,headers=csrf(),data={"email":f["email"],"password":f["password"]})
+    device = str(uuid.UUID((root/"revoke-device-id").read_text().strip()))
+    request("POST",origin+f"/organizations/{f['organization']}/devices/{device}/revoke",302,headers=csrf())
+    print("PASS: authenticated fixture owner revoked its own device")
+    sys.exit(0)
 if "--after-restart" in sys.argv:
     state = json.loads((root / "restart-fixture.json").read_text())
     s.cookies.update(state["cookies"])
     request("GET",origin+"/oauth/authorize",200,headers={"Accept":"application/json"},params=state["params"])
     rpc("list_projects",{},state["revoked_token"],401)
-    (root / "restart-fixture.json").unlink()
+    if "--keep-restart-fixture" not in sys.argv:
+        (root / "restart-fixture.json").unlink()
     print("PASS: restarted Web retained authenticated database session; restarted MCP rejected revoked token")
     sys.exit(0)
 request("GET",mcp+"/login",404)

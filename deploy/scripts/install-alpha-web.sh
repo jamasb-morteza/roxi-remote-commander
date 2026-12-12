@@ -13,6 +13,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 [[ $# -ge 1 ]] || fail "Usage: $0 prepare | stage RELEASE ARTIFACT_DIR | migrate RELEASE | activate RELEASE | console COMMAND ..."
 mode=$1
 shift
+source "$ROOT/deploy/scripts/alpha-migration-status.sh"
 prepare() {
     if id roxi-web >/dev/null 2>&1 && ! id roxi_commander_web >/dev/null 2>&1 && [[ -d "$STATE" && "$(stat -c '%U' "$STATE")" == roxi-web ]]; then
         fail "Legacy preparation detected. Follow the documented account rename before prepare."
@@ -76,6 +77,30 @@ assert_env() {
 run_console() {
     local path=$1; shift
     systemd-run --quiet --wait --pipe --collect --property=User=roxi_commander_web --property=Group=roxi_commander_web --property=WorkingDirectory="$path" --property=EnvironmentFile="$ENV_FILE" --property=UMask=0077 "$path/roxi-remote-commander" "$@"
+}
+migration_status_current() {
+    local status
+    status="$(run_console "$1" migrate:status)" || return 1
+    printf '%s\n' "$status"
+    alpha_migration_status_current <<< "$status"
+}
+release_ready() {
+    local path=$1 name
+    name="${path##*/}"
+    [[ "$path" == "$BASE/releases/$name" && "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$ ]] || return 1
+    [[ -d "$path" && ! -L "$path" && -x "$path/roxi-remote-commander" ]] || return 1
+    (cd "$path" && sha256sum --strict -c SHA256SUMS >/dev/null) || return 1
+    [[ "$(readlink "$path/storage")" == "$STATE/storage" ]] || return 1
+    if grep -Fxq 'ROXI_GOOGLE_ONLY=true' "$ENV_FILE"; then
+        run_console "$path" roxi:google-login-ready || return 1
+    fi
+    if grep -Fxq 'ROXI_WEB_LOCAL_AUTH=true' "$ENV_FILE"; then
+        run_console "$path" roxi:local-login-ready || return 1
+    fi
+    if grep -Fxq 'ROXI_WEB_ENROLLMENT_ENABLED=true' "$ENV_FILE"; then
+        run_console "$path" roxi:enrollment-bootstrap-ready || return 1
+    fi
+    migration_status_current "$path"
 }
 health() {
     local tries=0
@@ -141,9 +166,7 @@ case "$mode" in
             -p User=postgres -p "WorkingDirectory=$dest" -p "EnvironmentFile=$ENV_FILE" -p UMask=0077 \
             /usr/bin/env 'DATABASE_URL=postgres://postgres@localhost:5432/roxi_remote_commander?host=%2Fvar%2Frun%2Fpostgresql' \
             "$dest/roxi-remote-commander" migrate --force
-        status="$(run_console "$dest" migrate:status)"
-        printf '%s\n' "$status"
-        ! grep -Eiq 'pending|not registered|no migrations' <<< "$status" || fail "Migration status is not current."
+        migration_status_current "$dest" || fail "Migration status is not current."
         echo "Migration complete; active release unchanged."
         ;;
     activate)
@@ -157,18 +180,7 @@ case "$mode" in
         [[ ! -e "$BASE/.current-new" && ! -L "$BASE/.current-new" ]] || fail "Stale release switch; inspect manually."
         if [[ -e "$BASE/current" && ! -L "$BASE/current" ]]; then fail "Current must be a symlink."; fi
         old="$(readlink "$BASE/current" || true)"
-        if grep -Fxq 'ROXI_GOOGLE_ONLY=true' "$ENV_FILE"; then
-            run_console "$dest" roxi:google-login-ready || fail "Release does not support Google-only mode."
-        fi
-        if grep -Fxq 'ROXI_WEB_LOCAL_AUTH=true' "$ENV_FILE"; then
-            run_console "$dest" roxi:local-login-ready || fail "Release does not support local login."
-        fi
-        if grep -Fxq 'ROXI_WEB_ENROLLMENT_ENABLED=true' "$ENV_FILE"; then
-            run_console "$dest" roxi:enrollment-bootstrap-ready || fail "Managed enrollment trust configuration is not ready."
-        fi
-        status="$(run_console "$dest" migrate:status)"
-        printf '%s\n' "$status"
-        ! grep -Eiq 'pending|not registered|no migrations' <<< "$status" || fail "Migration status is not current. DBA must review."
+        release_ready "$dest" || fail "Release compatibility or migration status is not current. DBA must review."
         systemctl start roxi-alpha-web-firewall.service
         nft list table inet roxi_alpha_web >/dev/null
         systemctl stop "${UNITS[@]}"
@@ -177,10 +189,16 @@ case "$mode" in
             systemctl enable "${UNITS[@]}" roxi-alpha-web-firewall.service
             echo "Activated $1; local health and three services passed."
         else
-            systemctl stop "${UNITS[@]}" || true
+            systemctl stop "${UNITS[@]}" || fail "Failed release could not be stopped; no rollback switch attempted. Inspect Alpha units."
             if [[ -n "$old" && -x "$old/roxi-remote-commander" ]]; then
+                # Health failure does not authorize an incompatible downgrade.
+                # Recheck the old artifact, current config and live schema.
+                release_ready "$old" || fail "Automatic rollback refused: prior release is incompatible; Alpha units remain stopped. DBA must review."
                 switch_to "$old"
-                systemctl start "${UNITS[@]}" && health || fail "Rollback health failed; inspect services."
+                systemctl start "${UNITS[@]}" && health || {
+                    systemctl stop "${UNITS[@]}" || fail "Rollback health and service stop failed; inspect Alpha units immediately."
+                    fail "Rollback health failed; Alpha units remain stopped. Inspect services."
+                }
             else
                 rm -f "$BASE/current"
             fi

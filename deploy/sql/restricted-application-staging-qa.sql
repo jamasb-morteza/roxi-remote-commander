@@ -36,7 +36,12 @@ GRANT SELECT,INSERT,UPDATE,DELETE ON google_login_replays TO roxi_qa_web;
 GRANT SELECT ON device_resource_samples,device_certificate_issuances TO roxi_qa_web;
 GRANT SELECT,INSERT,UPDATE ON device_certificate_approvals TO roxi_qa_web;
 GRANT SELECT,INSERT ON device_certificate_revocations TO roxi_qa_web;
-GRANT SELECT,UPDATE ON device_certificate_pins,device_credentials,device_auth_challenges,device_sessions TO roxi_qa_web;
+-- Web may revoke/close authority through the reviewed management paths,
+-- but never rewrite token digests, certificates, expiry or heartbeat data.
+GRANT SELECT ON device_certificate_pins,device_credentials,device_auth_challenges,device_sessions TO roxi_qa_web;
+GRANT UPDATE (revoked_at) ON device_certificate_pins,device_credentials TO roxi_qa_web;
+GRANT UPDATE (consumed_at) ON device_auth_challenges TO roxi_qa_web;
+GRANT UPDATE (closed_at,close_reason) ON device_sessions TO roxi_qa_web;
 GRANT SELECT ON oauth_clients,mcp_local_account_bindings TO roxi_qa_web;
 GRANT SELECT,INSERT,UPDATE,DELETE ON oauth_grants,oauth_authorization_codes,oauth_refresh_tokens,api_tokens TO roxi_qa_web;
 -- Web must lock the admission binding, but cannot change it.
