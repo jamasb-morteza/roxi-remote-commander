@@ -283,15 +283,22 @@ mod stage {
         use laravel::config::database::ConnectionConfig;
         identity(&app, &role).await?;
         assert!(integrated());
-        let chain = vec![CertificateDer::from(std::fs::read(root.join("cert.der")).unwrap())];
-        let key = PrivatePkcs8KeyDer::from(std::fs::read(root.join("key.der")).unwrap()).into();
-        let ca = std::fs::read(root.join("root.der")).unwrap();
+        let container = std::env::var("ROXI_QA_CONTAINER").as_deref() == Ok("1");
+        let secrets = if container { Path::new("/private") } else { root };
+        let online = if container {
+            Path::new("/online/issuer").to_path_buf()
+        } else {
+            root.join("online")
+        };
+        let chain = vec![CertificateDer::from(std::fs::read(secrets.join("cert.der")).unwrap())];
+        let key = PrivatePkcs8KeyDer::from(std::fs::read(secrets.join("key.der")).unwrap()).into();
+        let ca = std::fs::read(secrets.join("root.der")).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(ca.clone())).unwrap();
         if role == "roxi_qa_gateway" {
             let manager = app.resolve::<db::DatabaseManager>().await;
             let (url, _) = service_credentials();
-            let jobs = std::fs::read_to_string(root.join("jobs.credentials")).unwrap();
+            let jobs = std::fs::read_to_string(secrets.join("jobs.credentials")).unwrap();
             let jobs = jobs.trim_end();
             assert!(
                 jobs.strip_prefix("postgres://roxi_operational_transport:")
@@ -306,19 +313,33 @@ mod stage {
         app.scope(async || {
             let port = if role == "roxi_qa_issuer" { 55447 } else { 55448 };
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
-            println!("QA SERVICE READY {role} pid={} port={port}", std::process::id());
-            let result = if role == "roxi_qa_issuer" {
-                let issuer = NativeIssuer::from_private_directory(&root.join("online"))?.with_test_validity(3600)?;
-                issuer_http::serve(listener, Arc::new(issuer), chain, key).await
+            let mut shutdown = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("QA transport shutdown");
+            let issuer = if role == "roxi_qa_issuer" {
+                Some(Arc::new(
+                    NativeIssuer::from_private_directory(&online)?.with_test_validity(3600)?,
+                ))
             } else {
-                gateway::serve_restricted_qa(
-                    listener,
-                    roots,
-                    chain,
-                    key,
-                    Arc::new(gateway::MutationFaults::default()),
-                )
-                .await
+                None
+            };
+            println!("QA SERVICE READY {role} pid={} port={port}", std::process::id());
+            let transport = async {
+                if let Some(issuer) = issuer {
+                    issuer_http::serve(listener, issuer, chain, key).await
+                } else {
+                    gateway::serve_restricted_qa(
+                        listener,
+                        roots,
+                        chain,
+                        key,
+                        Arc::new(gateway::MutationFaults::default()),
+                    )
+                    .await
+                }
+            };
+            let result = tokio::select! {
+                result=transport=>result,
+                _=shutdown.recv()=>{println!("QA SERVICE STOPPED {role}");Ok(())}
             };
             result.map_err(|_| laravel::abort(500))
         })

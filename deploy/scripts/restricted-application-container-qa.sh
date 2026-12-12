@@ -1,13 +1,11 @@
-# Sourced only by the disposable application staging harness.
-# No host project, runtime socket, host credentials or owner DB secret is mounted.
-stage_container_prepare() {
-    stage_image="localhost/roxi-application-stage-$$:fixture"
-    stage_prefix="roxi-app-qa-$$"
+# Shared offline image construction. The caller owns a private temporary
+# directory and supplies only a previously built QA executable.
+stage_image_prepare() {
     stage_context="$tmp/image"
     mkdir -p "$stage_context/rootfs/tmp/roxi-stage/resources" "$stage_context/rootfs/usr/local/bin" "$stage_context/rootfs/bin" "$stage_context/rootfs/private"
     install -m755 "$exe" "$stage_context/rootfs/usr/local/bin/qa-service"
     install -m755 /usr/bin/busybox "$stage_context/rootfs/bin/busybox"
-    for applet in sh id stat grep cut touch; do ln -s busybox "$stage_context/rootfs/bin/$applet"; done
+    for applet in sh id stat grep cut touch cp chmod mkdir; do ln -s busybox "$stage_context/rootfs/bin/$applet"; done
     for binary in "$exe" /usr/bin/busybox; do
         while IFS= read -r lib; do
             cp -L --parents "$lib" "$stage_context/rootfs/"
@@ -21,10 +19,20 @@ stage_container_prepare() {
     cp -a resources/views "$stage_context/rootfs/tmp/roxi-stage/resources/"
     touch "$stage_context/rootfs/tmp/roxi-stage/stage-marker"
     touch "$stage_context/rootfs/private/"{service.credentials,cert.der,key.der}
+    mkdir -p "$stage_context/rootfs/online"
+    touch "$stage_context/rootfs/private/"{root.der,issuer.der,issuer.pkcs8,jobs.credentials}
     # All runtime files are immutable and contain no secret.
     chmod -R a+rX "$stage_context/rootfs"
     printf 'FROM scratch\nCOPY rootfs /\n' > "$stage_context/Containerfile"
     podman build --pull=never --network=none --layers=false -t "$stage_image" "$stage_context" >/dev/null
+}
+
+# Sourced only by the disposable application staging harness.
+# No host project, runtime socket, host credentials or owner DB secret is mounted.
+stage_container_prepare() {
+    stage_image="localhost/roxi-application-stage-$$:fixture"
+    stage_prefix="roxi-app-qa-$$"
+    stage_image_prepare
     for role in roxi_qa_web roxi_qa_mcp roxi_qa_worker roxi_qa_scheduler; do
         podman secret create "$stage_prefix-$role" "$tmp/$role.credentials" >/dev/null
     done
@@ -58,7 +66,7 @@ stage_container_args() {
         --env ROXI_QA_SERVICE_CREDENTIAL_FILE=/private/service.credentials
         --secret "$stage_prefix-$role,target=/private/service.credentials,uid=100,gid=100,mode=0400"
         --workdir /tmp/roxi-stage)
-    if [[ "$role" == roxi_qa_web || "$role" == roxi_qa_mcp ]]; then
+    if [[ "${ROXI_QA_COMBINED:-0}" != 1 && ( "$role" == roxi_qa_web || "$role" == roxi_qa_mcp ) ]]; then
         stage_args+=(--secret "$stage_prefix-cert,target=/private/cert.der,uid=100,gid=100,mode=0400"
             --secret "$stage_prefix-key,target=/private/key.der,uid=100,gid=100,mode=0400")
     fi
@@ -75,7 +83,7 @@ stage_container_start() {
 stage_container_stop() {
     local role=$1
     podman stop -t 8 "$stage_prefix-$role" >/dev/null
-    if [[ "$role" == roxi_qa_web || "$role" == roxi_qa_mcp ]]; then
+    if [[ "$role" == roxi_qa_web || "$role" == roxi_qa_mcp || "$role" == roxi_qa_issuer || "$role" == roxi_qa_gateway ]]; then
         [[ "$(podman inspect --format '{{.State.ExitCode}}' "$stage_prefix-$role")" == 0 ]]
         podman logs "$stage_prefix-$role" 2>&1 | grep "QA SERVICE STOPPED $role"
     fi

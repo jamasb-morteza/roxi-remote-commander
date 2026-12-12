@@ -10,8 +10,13 @@ bin="$(pg_config --bindir)"
 umask 077
 tmp="$(mktemp -d /tmp/roxi-runtime-staging.XXXXXXXX)"
 cleanup() {
+    local status=$?
+    if [[ "${ROXI_QA_COMBINED:-0}" == 1 && "${ROXI_QA_INTEGRATED_ROOT:-}" == "$tmp/services" ]]; then
+        bash deploy/scripts/qa-integrated-containers.sh cleanup || status=1
+    fi
     "$bin/pg_ctl" -D "$tmp/data" -m fast -w stop >/dev/null 2>&1 || true
     rm -rf -- "$tmp"
+    return "$status"
 }
 trap cleanup EXIT
 mkdir "$tmp/socket"
@@ -40,6 +45,9 @@ export ROXI_QA_JOBS_URL="postgres://roxi_operational_transport:$jobs_pw@127.0.0.
 export ROXI_QA_PROCESS_ONLY=1
 integrated="${ROXI_QA_INTEGRATED:-0}"
 [[ "$integrated" == 0 || "$integrated" == 1 ]]
+if [[ "${ROXI_QA_COMBINED:-0}" == 1 ]]; then
+    [[ "$integrated" == 1 && $# -le 1 ]] || { echo 'Combined fixture requires integrated mode and a single workload'; exit 2; }
+fi
 if [[ "$integrated" == 1 ]]; then
     # The independent service path is deliberately limited to unfaulted
     # executable workloads; in-process fault injection remains separate.
@@ -94,6 +102,10 @@ SQL
         if [[ "$integrated" == 1 ]]; then
             for role in roxi_qa_issuer roxi_qa_gateway roxi_qa_web roxi_qa_mcp; do
                 echo "QA diagnostics: $role"
+                if [[ "${ROXI_QA_COMBINED:-0}" == 1 ]]; then
+                    bash deploy/scripts/qa-integrated-containers.sh logs "$role" 2>&1 | grep -E 'QA SERVICE|QA job rejected|QA gateway auth rejected|panicked|permission denied' | tail -15 || true
+                    continue
+                fi
                 grep -E 'QA SERVICE|QA job rejected|QA gateway auth rejected|panicked|permission denied' "$ROXI_QA_INTEGRATED_ROOT/$role/service.log" | tail -15 || true
             done
             "${qa[@]}" -c "SELECT id,state,operation->>'kind' AS kind,process_authorized_at IS NOT NULL AS authorized,receipt IS NOT NULL AS received FROM remote_job_intents"

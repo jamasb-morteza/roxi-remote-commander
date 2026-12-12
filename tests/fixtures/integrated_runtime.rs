@@ -30,11 +30,34 @@ fn command(role: &str, args: &[&str]) -> Command {
         .kill_on_drop(true);
     cmd
 }
+const LISTENERS: [&str; 4] = ["roxi_qa_issuer", "roxi_qa_gateway", "roxi_qa_web", "roxi_qa_mcp"];
+fn combined() -> bool {
+    std::env::var("ROXI_QA_COMBINED").as_deref() == Ok("1")
+}
+async fn containers(args: &[&str]) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/scripts/qa-integrated-containers.sh");
+    let out = Command::new("bash")
+        .arg(path)
+        .args(args)
+        .kill_on_drop(true)
+        .output()
+        .await
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "Combined fixture command {:?} failed: {} {}",
+        args,
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout.into_owned()
+}
 pub struct Services(Vec<(String, Child)>);
 impl Services {
     pub async fn start(pki: &Path) -> Self {
         let mut services = Self(Vec::new());
-        for role in ["roxi_qa_issuer", "roxi_qa_gateway", "roxi_qa_web", "roxi_qa_mcp"] {
+        for role in LISTENERS {
             let dir = root().join(role);
             for (source, target) in [
                 ("server.der", "cert.der"),
@@ -52,6 +75,40 @@ impl Services {
                     std::fs::copy(pki.join("online").join(name), online.join(name)).unwrap();
                 }
             }
+        }
+        std::fs::copy(pki.join("ca.pem"), root().join("client-ca.pem")).unwrap();
+        if combined() {
+            println!("{}", containers(&["prepare"]).await);
+            for role in LISTENERS {
+                let arg = if role == "roxi_qa_issuer" || role == "roxi_qa_gateway" {
+                    "serve-transport"
+                } else {
+                    "serve-private"
+                };
+                println!("{}", containers(&["start", role, arg]).await);
+            }
+            println!(
+                "{}",
+                containers(&[
+                    "start",
+                    "roxi_qa_worker",
+                    "queue:work",
+                    "database",
+                    "--queue",
+                    "diagnostics",
+                    "--sleep",
+                    "1",
+                    "--concurrency",
+                    "1"
+                ])
+                .await
+            );
+            println!("{}", containers(&["start", "roxi_qa_scheduler", "schedule:work"]).await);
+            println!("{}", containers(&["assert"]).await);
+            return services;
+        }
+        for role in LISTENERS {
+            let dir = root().join(role);
             let log = dir.join("service.log");
             let f = std::fs::File::create(&log).unwrap();
             let arg = if role == "roxi_qa_issuer" || role == "roxi_qa_gateway" {
@@ -80,10 +137,22 @@ impl Services {
             .unwrap();
             println!("Independent service ready: {role} PID {}", child.id().unwrap());
         }
-        std::fs::copy(pki.join("ca.pem"), root().join("client-ca.pem")).unwrap();
         services
     }
     pub async fn stop(mut self) {
+        if combined() {
+            for role in [
+                "roxi_qa_worker",
+                "roxi_qa_scheduler",
+                "roxi_qa_mcp",
+                "roxi_qa_web",
+                "roxi_qa_gateway",
+                "roxi_qa_issuer",
+            ] {
+                println!("{}", containers(&["stop", role]).await);
+            }
+            return;
+        }
         for (role, mut child) in self.0.drain(..) {
             child.kill().await.unwrap();
             child.wait().await.unwrap();
@@ -92,6 +161,29 @@ impl Services {
     }
 }
 pub async fn cli(role: &str, args: &[&str]) {
+    if combined() {
+        if role == "roxi_qa_worker" {
+            // The already-running real worker owns the queue. Do not start a
+            // competing consumer just to satisfy the CLI probe.
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let logs = containers(&["logs", role]).await;
+                    if logs.contains("ROXI_NATIVE_QUEUE_PROBE_COMPLETED") {
+                        println!("PASS: concurrent native Worker completed probe");
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            })
+            .await
+            .unwrap();
+        } else {
+            let mut command = vec!["exec", role];
+            command.extend_from_slice(args);
+            println!("{}", containers(&command).await);
+        }
+        return;
+    }
     let out = command(role, args).output().await.unwrap();
     assert!(
         out.status.success(),
