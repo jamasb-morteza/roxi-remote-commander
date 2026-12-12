@@ -193,23 +193,54 @@ case "$action" in
     [[ " ${roles[*]} " == *" $role "* ]]
     podman logs "$stage_prefix-$role" 2>&1
     ;;
+ authority-crash)
+    [[ "${ROXI_QA_JOB_IPC:-0}" == 1 && "${ROXI_QA_PROCESS_RECOVERY:-}" == executable_ipc_crash ]]
+    # Only the per-run disposable authority container.
+    name="$stage_prefix-roxi_operational_transport"
+    [[ "$(podman inspect --format '{{.State.Running}}' "$name")" == true ]]
+    podman kill --signal KILL "$name" >/dev/null
+    [[ "$(podman wait "$name")" == 137 ]]
+    podman rm "$name" >/dev/null
+    [[ -S "$root/links/authority/authority.sock" && ! -L "$root/links/authority/authority.sock" ]]
+    rm -- "$root/links/authority/authority.sock"
+    echo 'PASS: disposable Job Authority killed (137), stale socket retired'
+    ;;
  stop)
     role="${1:?}"
     [[ " ${roles[*]} " == *" $role "* ]]
     stage_container_stop "$role"
     ;;
  cleanup)
-    podman rm -f "$stage_prefix-ingress" "$stage_prefix-caddy-source" >/dev/null 2>&1 || true
-    for file in public.pem public.key backend-ca.pem roxi-ingress.pem roxi-ingress.key Caddyfile; do
-        podman secret rm "$stage_prefix-ingress-$file" >/dev/null 2>&1 || true
-    done
-    for role in "${roles[@]}"; do
-        podman rm -f "$stage_prefix-$role" >/dev/null 2>&1 || true
-        for suffix in '' -cert.der -key.der -root.der -issuer.der -issuer.pkcs8 -jobs.credentials -ingress-ca.der -ipc-ca.der -ipc-cert.der -ipc-key.der -ipc-peer.der; do
-            podman secret rm "$stage_prefix-$role$suffix" >/dev/null 2>&1 || true
+    # A transient Podman failure must not silently leave a running fixture.
+    cleanup_retry() {
+        local attempt
+        for attempt in 1 2 3; do
+            if "$@" >/dev/null; then return 0; fi
+            sleep .5
         done
+        return 1
+    }
+    failed=0
+    for role in ingress caddy-source "${roles[@]}"; do
+        cleanup_retry podman rm -f --ignore "$stage_prefix-$role" || failed=1
     done
-    podman image rm "$stage_image" >/dev/null 2>&1 || true
+    # Keep secrets until every container has been removed. If removal
+    # failed, report the exact run prefix for operator cleanup.
+    if [[ "$failed" == 0 ]]; then
+        for file in public.pem public.key backend-ca.pem roxi-ingress.pem roxi-ingress.key Caddyfile; do
+            cleanup_retry podman secret rm --ignore "$stage_prefix-ingress-$file" || failed=1
+        done
+        for role in "${roles[@]}"; do
+            for suffix in '' -cert.der -key.der -root.der -issuer.der -issuer.pkcs8 -jobs.credentials -ingress-ca.der -ipc-ca.der -ipc-cert.der -ipc-key.der -ipc-peer.der; do
+                cleanup_retry podman secret rm --ignore "$stage_prefix-$role$suffix" || failed=1
+            done
+        done
+        cleanup_retry podman image rm --ignore "$stage_image" || failed=1
+    fi
+    if [[ "$failed" != 0 ]]; then
+        echo "QA cleanup incomplete: $stage_prefix" >&2
+        exit 1
+    fi
     ;;
  *) exit 2;;
 esac

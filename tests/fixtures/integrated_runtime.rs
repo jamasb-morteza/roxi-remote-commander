@@ -161,6 +161,17 @@ async fn containers(args: &[&str]) -> String {
     );
     stdout.into_owned()
 }
+pub async fn crash_authority() {
+    assert!(ipc() && network() && combined());
+    println!("{}", containers(&["authority-crash"]).await);
+}
+pub async fn restart_authority() {
+    assert!(ipc() && network() && combined());
+    println!(
+        "{}",
+        containers(&["start", "roxi_operational_transport", "serve-job-authority"]).await
+    );
+}
 pub struct Services(Vec<(String, Child)>, Option<isolated_network::NetworkRelays>);
 impl Services {
     pub async fn start(pki: &Path) -> Self {

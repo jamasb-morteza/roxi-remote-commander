@@ -6764,7 +6764,7 @@ async fn executable_process_fixture(
         "executable_live" | "executable_legacy" => ("/usr/bin/make", vec!["build", "test"]),
         "executable_git" => ("/usr/bin/git", vec!["log", "-1", "--format=%s"]),
         "executable_fail" => ("/usr/bin/make", vec!["fail"]),
-        "executable_stop" | "executable_crash" => ("/usr/bin/make", vec!["managed_hold"]),
+        "executable_stop" | "executable_crash" | "executable_ipc_crash" => ("/usr/bin/make", vec!["managed_hold"]),
         "executable_loss" | "executable_truncated" => ("/usr/bin/make", vec!["managed_noisy"]),
         "executable_policy" => ("/usr/bin/git", vec!["status"]),
         _ => panic!("unsupported executable mode"),
@@ -7193,6 +7193,97 @@ async fn executable_process_fixture(
             assert!(observed["data"].as_str().unwrap().contains("BUILD_OK"));
             gate.release();
         }
+    }
+    #[cfg(feature = "qa-restricted-runtime")]
+    if mode == "executable_ipc_crash" {
+        assert!(external);
+        // Wait for a committed output prefix from the real running sandbox.
+        // No timing-only assumption about when GO or claim occurred.
+        tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let observed = page(0, "stdout").await;
+                if observed["data"] == "HOLD_READY\n" {
+                    assert_eq!(observed["state"], "claimed");
+                    assert_eq!(observed["source"], "observed");
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("committed live output before authority crash");
+        integrated_runtime::crash_authority().await;
+        // Gateway is still running; loss of control authority must stop
+        // the sandbox rather than rerun the accepted job.
+        until("idle").await;
+        let (stop, daemon) = normal.unwrap();
+        stop.send(()).unwrap();
+        daemon.await.unwrap().unwrap();
+        let identity = JobIdentity {
+            id,
+            project_id: Uuid::parse_str(project).unwrap(),
+            workspace_id: Uuid::parse_str(workspace).unwrap(),
+            actor_id: actor.id,
+        };
+        let store = Store::open(state).unwrap();
+        let journal = Journal::open_process(&store.profile_dir(profile), profile)
+            .await
+            .unwrap();
+        let receipt = journal
+            .receipt(identity)
+            .await
+            .unwrap()
+            .expect("verified local cancellation receipt");
+        assert_eq!(receipt.state, TerminalState::Cancelled);
+        assert_eq!(receipt.stdout, "HOLD_READY\n");
+        assert_eq!(journal.unreconciled_receipts().await.unwrap().len(), 1);
+        journal.close().await;
+        drop(store);
+        assert!(
+            roxi_agent::process::sandbox_slots()
+                .unwrap()
+                .iter()
+                .all(|slot| !slot.occupied_or_fenced)
+        );
+        let current = get_project_job::result(actor.id, org, project, &id.to_string()).await?;
+        assert_eq!(current.status.state, "claimed");
+        assert!(current.receipt.is_none());
+        integrated_runtime::restart_authority().await;
+        let (stop, daemon) = start();
+        ready().await;
+        for _ in 0..2 {
+            assert!(
+                local(Process::Reconcile {
+                    profile_id: profile,
+                    job_id: id
+                })
+                .await
+                .ok
+            );
+            assert_eq!(until("reconciled").await["job_id"], id.to_string());
+        }
+        stop.send(()).unwrap();
+        daemon.await.unwrap().unwrap();
+        let final_result = get_project_job::result(actor.id, org, project, &id.to_string()).await?;
+        assert_eq!(final_result.status.state, "cancelled");
+        assert!(final_result.receipt.is_none());
+        let final_page = page(0, "stdout").await;
+        assert_eq!(final_page["data"], "HOLD_READY\n");
+        assert_eq!(final_page["eof"], true);
+        assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+        let id_text = id.to_string();
+        let audit=db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
+        assert_eq!(audit, "created,claimed,process_authorized,cancelled");
+        let store = Store::open(state).unwrap();
+        let journal = Journal::open_process(&store.profile_dir(profile), profile)
+            .await
+            .unwrap();
+        assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
+        journal.close().await;
+        println!(
+            "PASS: real authority SIGKILL after GO/output; local cancellation, two reconciliations, one claim/GO, exact quota and retained output"
+        );
+        return Ok(());
     }
     until("idle").await;
     let (stop, daemon) = normal.unwrap();

@@ -11,12 +11,13 @@ umask 077
 tmp="$(mktemp -d /tmp/roxi-runtime-staging.XXXXXXXX)"
 cleanup() {
     local status=$?
+    trap - EXIT
     if [[ "${ROXI_QA_COMBINED:-0}" == 1 && "${ROXI_QA_INTEGRATED_ROOT:-}" == "$tmp/services" ]]; then
         bash deploy/scripts/qa-integrated-containers.sh cleanup || status=1
     fi
     "$bin/pg_ctl" -D "$tmp/data" -m fast -w stop >/dev/null 2>&1 || true
     rm -rf -- "$tmp"
-    return "$status"
+    exit "$status"
 }
 trap cleanup EXIT
 mkdir "$tmp/socket"
@@ -61,7 +62,8 @@ if [[ "$integrated" == 1 ]]; then
     # The independent service path is deliberately limited to unfaulted
     # executable workloads; in-process fault injection remains separate.
     for mode in "${@:-executable_live}"; do
-        [[ "$mode" == executable_git || "$mode" == executable_live || "$mode" == executable_legacy ]] || exit 2
+        [[ "$mode" == executable_git || "$mode" == executable_live || "$mode" == executable_legacy ||
+            ( "$mode" == executable_ipc_crash && "${ROXI_QA_JOB_IPC:-0}" == 1 ) ]] || exit 2
     done
     export ROXI_QA_INTEGRATED_ROOT="$tmp/services"
     mkdir "$ROXI_QA_INTEGRATED_ROOT"

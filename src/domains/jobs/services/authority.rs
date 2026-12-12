@@ -414,6 +414,135 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn saturated_authority_admits_next_peer_when_slot_frees() {
+        let f = Fixture::new();
+        let server = f.server();
+        let listener = UnixListener::bind(f.path()).unwrap();
+        let entered = Arc::new(AtomicUsize::new(0));
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Semaphore::new(0));
+        let next = request();
+        let next_job = next.command.job();
+        let (entered_handler, active_handler, peak_handler, release_handler) =
+            (entered.clone(), active.clone(), peak.clone(), release.clone());
+        let service = tokio::spawn(async move {
+            server
+                .serve_with(listener, move |request| {
+                    let (entered, active, peak, release) = (
+                        entered_handler.clone(),
+                        active_handler.clone(),
+                        peak_handler.clone(),
+                        release_handler.clone(),
+                    );
+                    async move {
+                        struct Active(Arc<AtomicUsize>);
+                        impl Drop for Active {
+                            fn drop(&mut self) {
+                                self.0.fetch_sub(1, Ordering::SeqCst);
+                            }
+                        }
+                        let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _guard = Active(active);
+                        peak.fetch_max(n, Ordering::SeqCst);
+                        entered.fetch_add(1, Ordering::SeqCst);
+                        if request.command.job() != next_job {
+                            release.acquire().await.unwrap().forget();
+                        }
+                        Ok(Outcome::Read(managed_read::Outcome::Current))
+                    }
+                })
+                .await
+                .unwrap()
+        });
+        let client = f.client();
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..MAX_CONNECTIONS {
+            let client = client.clone();
+            calls.spawn(async move { client.call(request()).await });
+        }
+        timeout(Duration::from_secs(2), async {
+            while entered.load(Ordering::SeqCst) != MAX_CONNECTIONS {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("all slots admitted");
+        let sibling = tokio::spawn(async move { client.call(next).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(entered.load(Ordering::SeqCst), MAX_CONNECTIONS);
+        assert!(!sibling.is_finished());
+        release.add_permits(1);
+        assert!(matches!(
+            timeout(Duration::from_secs(1), sibling)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap(),
+            Outcome::Read(managed_read::Outcome::Current)
+        ));
+        assert_eq!(entered.load(Ordering::SeqCst), MAX_CONNECTIONS + 1);
+        assert_eq!(peak.load(Ordering::SeqCst), MAX_CONNECTIONS);
+        release.add_permits(MAX_CONNECTIONS - 1);
+        while let Some(call) = calls.join_next().await {
+            assert!(matches!(
+                call.unwrap().unwrap(),
+                Outcome::Read(managed_read::Outcome::Current)
+            ));
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        service.abort();
+        let _ = service.await;
+    }
+
+    #[tokio::test]
+    async fn handler_deadline_releases_slot_without_retry() {
+        let f = Fixture::new();
+        let server = f.server();
+        let listener = UnixListener::bind(f.path()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let blocked = request();
+        let job = blocked.command.job();
+        let (count, finished) = (calls.clone(), drops.clone());
+        let service = tokio::spawn(async move {
+            server
+                .serve_with(listener, move |request| {
+                    let (count, finished) = (count.clone(), finished.clone());
+                    async move {
+                        count.fetch_add(1, Ordering::SeqCst);
+                        if request.command.job() == job {
+                            struct Dropped(Arc<AtomicUsize>);
+                            impl Drop for Dropped {
+                                fn drop(&mut self) {
+                                    self.0.fetch_add(1, Ordering::SeqCst);
+                                }
+                            }
+                            let _guard = Dropped(finished);
+                            std::future::pending::<()>().await;
+                        }
+                        Ok(Outcome::Read(managed_read::Outcome::Current))
+                    }
+                })
+                .await
+                .unwrap()
+        });
+        let client = f.client();
+        let start = tokio::time::Instant::now();
+        assert!(client.call(blocked).await.is_err());
+        assert!(start.elapsed() >= SERVER_DEADLINE - Duration::from_millis(100));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            client.call(request()).await.unwrap(),
+            Outcome::Read(managed_read::Outcome::Current)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        service.abort();
+        let _ = service.await;
+    }
+
+    #[tokio::test]
     async fn uncertain_reply_does_not_retry_handler() {
         let f = Fixture::new();
         let server = f.server();
