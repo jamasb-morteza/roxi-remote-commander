@@ -16,16 +16,25 @@ fn is_isolated_test_url(url: &str) -> bool {
         )
 }
 
+fn staged_target(url: &str, role: &str, port: &str) -> bool {
+    url.strip_prefix(&format!("postgres://{role}:"))
+        .and_then(|s| s.split_once('@'))
+        .is_some_and(|(password, target)| {
+            password.len() >= 32
+                && password.bytes().all(|b| b.is_ascii_alphanumeric())
+                && target == format!("127.0.0.1:{port}/roxi_remote_commander_operational_qa")
+        })
+}
+
 fn staged_test_url(env: &Env, url: &str) -> bool {
     cfg!(feature = "qa-restricted-runtime")
         && env.get::<String>("ROXI_QA_RESTRICTED_RUNTIME").as_deref() == Some("1")
-        && url
-            .strip_prefix("postgres://roxi_test:")
-            .and_then(|s| s.split_once('@'))
-            .is_some_and(|(password, target)| {
-                password.len() >= 32
-                    && password.bytes().all(|b| b.is_ascii_alphanumeric())
-                    && target == "127.0.0.1:55440/roxi_remote_commander_operational_qa"
+        && (staged_target(url, "roxi_test", "55440")
+            || match env.get::<String>("ROXI_QA_SERVICE_ROLE").as_deref() {
+                Some(role @ ("roxi_qa_web" | "roxi_qa_mcp" | "roxi_qa_worker" | "roxi_qa_scheduler" | "roxi_test")) => {
+                    staged_target(url, role, "55444")
+                }
+                _ => false,
             })
 }
 
