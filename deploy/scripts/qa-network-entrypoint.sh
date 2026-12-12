@@ -11,7 +11,7 @@ relay_unix() {
     /usr/local/bin/socat "UNIX-LISTEN:/links/in/in.sock,mode=0666,fork" "TCP4:127.0.0.1:$1" &
 }
 case "$role" in
-    roxi_qa_issuer|roxi_qa_gateway|roxi_qa_web|roxi_qa_mcp|roxi_qa_worker|roxi_qa_scheduler)
+    roxi_qa_issuer|roxi_qa_gateway|roxi_qa_web|roxi_qa_mcp|roxi_qa_worker|roxi_qa_scheduler|roxi_operational_transport)
         relay_tcp 55440 /links/db/db.sock
         # Wait until local DB adapter is accepting before booting framework.
         for _ in 1 2 3 4 5 6 7 8 9 10; do

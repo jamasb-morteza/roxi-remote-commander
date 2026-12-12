@@ -10,6 +10,10 @@ tmp="${root%/services}"
 stage_prefix="roxi-combined-$(basename "$tmp" | cut -d. -f2 | tr '[:upper:]' '[:lower:]')"
 stage_image="localhost/$stage_prefix:fixture"
 roles=(roxi_qa_issuer roxi_qa_gateway roxi_qa_web roxi_qa_mcp roxi_qa_worker roxi_qa_scheduler)
+if [[ "${ROXI_QA_JOB_IPC:-0}" == 1 ]]; then
+    [[ "${ROXI_QA_NETWORK:-0}" == 1 ]]
+    roles+=(roxi_operational_transport)
+fi
 source deploy/scripts/restricted-application-container-qa.sh
 action="${1:?}"; shift
 case "$action" in
@@ -44,7 +48,16 @@ case "$action" in
     for file in issuer.der issuer.pkcs8; do
         podman secret create "$stage_prefix-roxi_qa_issuer-$file" "$root/roxi_qa_issuer/online/$file" >/dev/null
     done
-    podman secret create "$stage_prefix-roxi_qa_gateway-jobs.credentials" "$root/roxi_qa_gateway/jobs.credentials" >/dev/null
+    if [[ "${ROXI_QA_JOB_IPC:-0}" == 1 ]]; then
+        mkdir -m 777 "$root/links/authority"
+        for role in roxi_qa_gateway roxi_operational_transport; do
+            for file in ipc-ca.der ipc-cert.der ipc-key.der ipc-peer.der; do
+                podman secret create "$stage_prefix-$role-$file" "$root/$role/$file" >/dev/null
+            done
+        done
+    else
+        podman secret create "$stage_prefix-roxi_qa_gateway-jobs.credentials" "$root/roxi_qa_gateway/jobs.credentials" >/dev/null
+    fi
     ;;
  start)
     role="${1:?}"; shift
@@ -72,7 +85,15 @@ case "$action" in
     if [[ "${ROXI_QA_INGRESS:-0}" == 1 && ( "$role" == roxi_qa_web || "$role" == roxi_qa_mcp ) ]]; then
         stage_args+=(--env ROXI_QA_INGRESS=1 --secret "$stage_prefix-$role-ingress-ca.der,target=/private/ingress-ca.der,uid=100,gid=100,mode=0400")
     fi
-    if [[ "$role" == roxi_qa_gateway ]]; then
+    if [[ "${ROXI_QA_JOB_IPC:-0}" == 1 && ( "$role" == roxi_qa_gateway || "$role" == roxi_operational_transport ) ]]; then
+        stage_args+=(--env ROXI_QA_JOB_IPC=1)
+        mode=ro
+        [[ "$role" != roxi_operational_transport ]] || mode=rw
+        stage_args+=(--volume "$root/links/authority:/links/authority:$mode")
+        for file in ipc-ca.der ipc-cert.der ipc-key.der ipc-peer.der; do
+            stage_args+=(--secret "$stage_prefix-$role-$file,target=/private/$file,uid=100,gid=100,mode=0400")
+        done
+    elif [[ "$role" == roxi_qa_gateway ]]; then
         stage_args+=(--secret "$stage_prefix-$role-jobs.credentials,target=/private/jobs.credentials,uid=100,gid=100,mode=0400")
     fi
     if [[ "$role" == roxi_qa_issuer ]]; then
@@ -137,8 +158,8 @@ case "$action" in
         ' sh "$role"
         echo "PASS: $role network namespace $ns, loopback-only, no external route"
     done
-    [[ "$(printf '%s\n' "${namespaces[@]}" | sort -u | wc -l)" == 7 ]]
-    echo 'PASS: seven distinct network namespaces and fixed socket capabilities'
+    [[ "$(printf '%s\n' "${namespaces[@]}" | sort -u | wc -l)" == $(("${#roles[@]}"+1)) ]]
+    echo "PASS: distinct network namespaces and fixed socket capabilities: ${#namespaces[@]}"
     ;;
  ingress-stop)
     podman stop -t 8 "$stage_prefix-ingress" >/dev/null
@@ -153,13 +174,14 @@ case "$action" in
         podman exec "$stage_prefix-$role" /bin/sh -ec '
             case "$1" in
               roxi_qa_issuer) test -s /private/issuer.pkcs8; test -s /online/issuer/issuer.pkcs8; test "$(stat -c %a /online/issuer)" = 700; test ! -s /private/jobs.credentials;;
-              roxi_qa_gateway) test -s /private/jobs.credentials; test ! -s /private/issuer.pkcs8;;
-              *) test ! -s /private/jobs.credentials; test ! -s /private/issuer.pkcs8;;
+              roxi_qa_gateway) if test "${ROXI_QA_JOB_IPC:-0}" = 1; then test ! -s /private/jobs.credentials; test -S /links/authority/authority.sock; test -s /private/ipc-key.der; else test -s /private/jobs.credentials; fi; test ! -s /private/issuer.pkcs8;;
+              roxi_operational_transport) test ! -s /private/jobs.credentials; test ! -s /private/issuer.pkcs8; test -s /private/ipc-key.der; test -S /links/authority/authority.sock; test ! -s /private/key.der;;
+              *) test ! -s /private/jobs.credentials; test ! -s /private/issuer.pkcs8; test ! -s /private/ipc-key.der; test ! -S /links/authority/authority.sock;;
             esac
         ' sh "$role"
     done
-    [[ "$(printf '%s\n' "${uids[@]}" | sort -u | wc -l)" == 6 ]]
-    echo 'PASS: six simultaneous isolated services; six distinct host UIDs; transport secrets scoped to intended roles'
+    [[ "$(printf '%s\n' "${uids[@]}" | sort -u | wc -l)" == "${#roles[@]}" ]]
+    echo "PASS: ${#roles[@]} simultaneous isolated services; distinct host UIDs; transport secrets scoped to intended roles"
     ;;
  exec)
     role="${1:?}"; shift
@@ -183,7 +205,7 @@ case "$action" in
     done
     for role in "${roles[@]}"; do
         podman rm -f "$stage_prefix-$role" >/dev/null 2>&1 || true
-        for suffix in '' -cert.der -key.der -root.der -issuer.der -issuer.pkcs8 -jobs.credentials -ingress-ca.der; do
+        for suffix in '' -cert.der -key.der -root.der -issuer.der -issuer.pkcs8 -jobs.credentials -ingress-ca.der -ipc-ca.der -ipc-cert.der -ipc-key.der -ipc-peer.der; do
             podman secret rm "$stage_prefix-$role$suffix" >/dev/null 2>&1 || true
         done
     done

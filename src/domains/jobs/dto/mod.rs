@@ -11,3 +11,6 @@ pub mod managed_mutation;
 pub mod process;
 
 pub mod managed_process;
+
+#[cfg(feature = "qa-restricted-runtime")]
+pub mod authority;

@@ -12,7 +12,7 @@ pub struct Request {
     pub request_id: Uuid,
     pub command: Command,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
     Offer {
@@ -55,7 +55,7 @@ pub struct Reply {
     pub request_id: Uuid,
     pub result: Outcome,
 }
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum Outcome {
     Offer(ReadOffer),

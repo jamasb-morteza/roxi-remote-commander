@@ -54,6 +54,9 @@ fi
 if [[ "${ROXI_QA_NETWORK:-0}" == 1 ]]; then
     [[ "${ROXI_QA_INGRESS:-0}" == 1 ]] || { echo 'Network fixture requires authenticated ingress'; exit 2; }
 fi
+if [[ "${ROXI_QA_JOB_IPC:-0}" == 1 ]]; then
+    [[ "${ROXI_QA_NETWORK:-0}" == 1 ]] || { echo 'Job IPC fixture requires isolated network mode'; exit 2; }
+fi
 if [[ "$integrated" == 1 ]]; then
     # The independent service path is deliberately limited to unfaulted
     # executable workloads; in-process fault injection remains separate.
@@ -80,7 +83,13 @@ SQL
         esac
         printf '%s\n' "DATABASE_URL=postgres://$role:$password@127.0.0.1:55440/$db" "APP_KEY=base64:$(openssl rand -base64 32)" > "$root/service.credentials"
     done
-    printf '%s\n' "$ROXI_QA_JOBS_URL" > "$ROXI_QA_INTEGRATED_ROOT/roxi_qa_gateway/jobs.credentials"
+    if [[ "${ROXI_QA_JOB_IPC:-0}" == 1 ]]; then
+        root="$ROXI_QA_INTEGRATED_ROOT/roxi_operational_transport"
+        mkdir "$root"
+        printf '%s\n' "DATABASE_URL=$ROXI_QA_JOBS_URL" "APP_KEY=base64:$(openssl rand -base64 32)" > "$root/service.credentials"
+    else
+        printf '%s\n' "$ROXI_QA_JOBS_URL" > "$ROXI_QA_INTEGRATED_ROOT/roxi_qa_gateway/jobs.credentials"
+    fi
     cargo build --locked -j2 --features qa-restricted-runtime --example qa_service_runtime
     export ROXI_QA_INTEGRATED_EXE="$(realpath target/debug/examples/qa_service_runtime)"
 fi

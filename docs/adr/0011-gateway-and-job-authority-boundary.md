@@ -1,7 +1,6 @@
 # ADR-0011: Gateway and job-authority deployment boundary
 
-Status: proposed implementation decision, accepted as the next QA design;
-not production activation or completed process separation.
+Status: QA vertical slice implemented and verified; production activation, active-job fault acceptance and release gates remain open. See docs/acceptance/alpha-06b3c2b2b2b2-job-authority-ipc.md.
 
 ## Context
 
@@ -63,6 +62,6 @@ independent sibling sessions, exact committed job/output history and
 mixed-version rejection. Demonstrate that unsupported IPC versions
 fail closed and do not reopen or duplicate a claimed job.
 
-Do not claim this separation from the present two-pool implementation.
+The opt-in combined IPC QA topology now implements the independent service and uses mutual TLS with exact peer leaf pinning for cross-user-namespace peer identity. Prior QA modes retain the two-pool implementation; do not claim process separation in those modes.
 Do not enable production operational transport until the remaining
 role/maintenance boundaries and all deployment acceptance gates pass.

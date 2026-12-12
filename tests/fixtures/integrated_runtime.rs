@@ -7,6 +7,9 @@ use std::{
 use tokio::process::{Child, Command};
 #[path = "isolated_network.rs"]
 mod isolated_network;
+fn ipc() -> bool {
+    std::env::var("ROXI_QA_JOB_IPC").as_deref() == Ok("1")
+}
 fn network() -> bool {
     std::env::var("ROXI_QA_NETWORK").as_deref() == Ok("1")
 }
@@ -196,6 +199,12 @@ impl Services {
                 services.1 = Some(isolated_network::NetworkRelays::start(&root()).await);
             }
             println!("{}", containers(&["prepare"]).await);
+            if ipc() {
+                println!(
+                    "{}",
+                    containers(&["start", "roxi_operational_transport", "serve-job-authority"]).await
+                );
+            }
             for role in LISTENERS {
                 let arg = if role == "roxi_qa_issuer" || role == "roxi_qa_gateway" {
                     "serve-transport"
@@ -277,6 +286,9 @@ impl Services {
                 "roxi_qa_issuer",
             ] {
                 println!("{}", containers(&["stop", role]).await);
+            }
+            if ipc() {
+                println!("{}", containers(&["stop", "roxi_operational_transport"]).await);
             }
             if let Some(relays) = self.1.take() {
                 relays.stop().await;

@@ -34,6 +34,10 @@ stage_image_prepare() {
         install -m755 deploy/scripts/qa-network-entrypoint.sh "$stage_context/rootfs/usr/local/bin/qa-network-entrypoint"
         mkdir -p "$stage_context/rootfs/links/"{db,in,web,mcp}
     fi
+    if [[ "${ROXI_QA_JOB_IPC:-0}" == 1 ]]; then
+        mkdir -p "$stage_context/rootfs/links/authority"
+        touch "$stage_context/rootfs/private/"{ipc-ca.der,ipc-cert.der,ipc-key.der,ipc-peer.der}
+    fi
     # All runtime files are immutable and contain no secret.
     chmod -R a+rX "$stage_context/rootfs"
     printf 'FROM scratch\nCOPY rootfs /\n' > "$stage_context/Containerfile"
@@ -96,7 +100,7 @@ stage_container_start() {
 stage_container_stop() {
     local role=$1
     podman stop -t 8 "$stage_prefix-$role" >/dev/null
-    if [[ "$role" == roxi_qa_web || "$role" == roxi_qa_mcp || "$role" == roxi_qa_issuer || "$role" == roxi_qa_gateway ]]; then
+    if [[ "$role" == roxi_qa_web || "$role" == roxi_qa_mcp || "$role" == roxi_qa_issuer || "$role" == roxi_qa_gateway || "$role" == roxi_operational_transport ]]; then
         [[ "$(podman inspect --format '{{.State.ExitCode}}' "$stage_prefix-$role")" == 0 ]]
         podman logs "$stage_prefix-$role" 2>&1 | grep "QA SERVICE STOPPED $role"
     fi

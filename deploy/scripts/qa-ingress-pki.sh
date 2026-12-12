@@ -39,3 +39,18 @@ cp "$pki/server.pem" public.pem
 cp "$pki/server.key" public.key
 # Only leaf/client keys are retained in this disposable directory.
 rm -f backend-ca.key ingress-client-ca.key roxi-web.key roxi-mcp.key ./*.csr ./*.srl
+
+if [[ "${ROXI_QA_JOB_IPC:-0}" == 1 ]]; then
+    ca authority-ca
+    leaf roxi-job-authority authority-ca serverAuth
+    leaf roxi-gateway-ipc authority-ca clientAuth
+    for role in roxi_qa_gateway roxi_operational_transport; do
+        if [[ "$role" == roxi_qa_gateway ]]; then own=roxi-gateway-ipc; peer=roxi-job-authority; else own=roxi-job-authority; peer=roxi-gateway-ipc; fi
+        target="$root/$role"
+        openssl x509 -in authority-ca.pem -outform DER -out "$target/ipc-ca.der"
+        openssl x509 -in "$own.pem" -outform DER -out "$target/ipc-cert.der"
+        openssl pkcs8 -topk8 -nocrypt -in "$own.key" -outform DER -out "$target/ipc-key.der"
+        openssl x509 -in "$peer.pem" -outform DER -out "$target/ipc-peer.der"
+    done
+    rm -f authority-ca.key roxi-job-authority.key roxi-gateway-ipc.key ./*.csr ./*.srl
+fi

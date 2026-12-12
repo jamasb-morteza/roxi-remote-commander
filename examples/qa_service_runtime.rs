@@ -299,6 +299,38 @@ mod stage {
         println!("QA SERVICE STOPPED {role}");
         Ok(())
     }
+    fn ipc_enabled() -> bool {
+        std::env::var("ROXI_QA_JOB_IPC").as_deref() == Ok("1")
+    }
+    fn ipc_identity() -> app::domains::jobs::services::authority::Identity {
+        use app::domains::jobs::services::authority::Identity;
+        let root = Path::new("/private");
+        Identity {
+            trust: CertificateDer::from(std::fs::read(root.join("ipc-ca.der")).unwrap()),
+            certificate: CertificateDer::from(std::fs::read(root.join("ipc-cert.der")).unwrap()),
+            key: PrivatePkcs8KeyDer::from(std::fs::read(root.join("ipc-key.der")).unwrap()).into(),
+            peer: CertificateDer::from(std::fs::read(root.join("ipc-peer.der")).unwrap()),
+        }
+    }
+    async fn serve_job_authority(app: Application, role: String) -> laravel::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(integrated() && ipc_enabled() && std::env::var("ROXI_QA_CONTAINER").as_deref() == Ok("1"));
+        identity(&app, &role).await?;
+        app.scope(async || {
+            let path = Path::new("/links/authority/authority.sock");
+            let listener = tokio::net::UnixListener::bind(path).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o666)).unwrap();
+            let server = app::domains::jobs::services::authority::Server::new(ipc_identity()).unwrap();
+            let mut shutdown = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+            println!("QA SERVICE READY {role} pid={}", std::process::id());
+            tokio::select! {
+                result=server.serve(listener)=>result.map_err(|_|laravel::abort(500)),
+                _=shutdown.recv()=>{println!("QA SERVICE STOPPED {role}");Ok(())}
+            }
+        })
+        .await
+    }
+
     async fn serve_transport(app: Application, role: String, root: &Path) -> laravel::Result<()> {
         use app::domains::connections::services::{gateway, issuer::NativeIssuer, issuer_http};
         use laravel::config::database::ConnectionConfig;
@@ -316,7 +348,7 @@ mod stage {
         let ca = std::fs::read(secrets.join("root.der")).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(CertificateDer::from(ca.clone())).unwrap();
-        if role == "roxi_qa_gateway" {
+        if role == "roxi_qa_gateway" && !ipc_enabled() {
             let manager = app.resolve::<db::DatabaseManager>().await;
             let (url, _) = service_credentials();
             let jobs = std::fs::read_to_string(secrets.join("jobs.credentials")).unwrap();
@@ -347,6 +379,13 @@ mod stage {
             let transport = async {
                 if let Some(issuer) = issuer {
                     issuer_http::serve(listener, issuer, chain, key).await
+                } else if ipc_enabled() {
+                    let client = app::domains::jobs::services::authority::Client::new(
+                        Path::new("/links/authority/authority.sock"),
+                        ipc_identity(),
+                    )
+                    .unwrap();
+                    gateway::serve_restricted_ipc_qa(listener, roots, chain, key, client).await
                 } else {
                     gateway::serve_restricted_qa(
                         listener,
@@ -385,6 +424,7 @@ mod stage {
             "roxi_qa_web" => matches!(command, "serve-private" | "roxi:queue-probe"),
             "roxi_qa_mcp" => command == "serve-private",
             "roxi_qa_issuer" | "roxi_qa_gateway" => integrated() && command == "serve-transport",
+            "roxi_operational_transport" => integrated() && ipc_enabled() && command == "serve-job-authority",
             "roxi_qa_worker" => command == "queue:work",
             "roxi_qa_scheduler" => matches!(
                 command,
@@ -400,7 +440,10 @@ mod stage {
         };
         assert!(allowed, "command not permitted for QA role");
         let b = builder(&role, &root);
-        if matches!(command, "seed" | "serve-private" | "serve-transport") {
+        if matches!(
+            command,
+            "seed" | "serve-private" | "serve-transport" | "serve-job-authority"
+        ) {
             let app = b.create();
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -410,6 +453,8 @@ mod stage {
                     if command == "seed" {
                         identity(&app, &role).await?;
                         seed(&app, &root).await
+                    } else if command == "serve-job-authority" {
+                        serve_job_authority(app, role).await
                     } else if command == "serve-transport" {
                         serve_transport(app, role, &root).await
                     } else {
