@@ -33,6 +33,12 @@ mod stage {
     // A service receives its own disposable credentials through a private
     // file, not through command-line arguments. Scheduler children inherit
     // only the file path. The file is outside the public asset tree.
+    fn integrated() -> bool {
+        std::env::var("ROXI_QA_INTEGRATED").as_deref() == Ok("1")
+    }
+    fn database_port() -> u16 {
+        if integrated() { 55440 } else { 55444 }
+    }
     fn service_credentials() -> (String, String) {
         use std::os::unix::fs::PermissionsExt;
         let path = std::path::PathBuf::from(
@@ -66,7 +72,7 @@ mod stage {
                 .and_then(|s| s.split_once('@'))
                 .is_some_and(|(p, t)| p.len() >= 32
                     && p.bytes().all(|b| b.is_ascii_alphanumeric())
-                    && t == "127.0.0.1:55444/roxi_remote_commander_operational_qa")
+                    && t == format!("127.0.0.1:{}/roxi_remote_commander_operational_qa", database_port()))
         );
         // Use private base directory with only the built assets linked; no
         // checkout .env or production environment file is loaded.
@@ -78,6 +84,7 @@ mod stage {
                 ("APP_URL", ORIGIN),
                 ("ROXI_QA_RESTRICTED_RUNTIME", "1"),
                 ("ROXI_QA_SERVICE_ROLE", role),
+                ("ROXI_QA_INTEGRATED", if integrated() { "1" } else { "0" }),
                 ("DB_CONNECTION", "postgres"),
                 ("DB_WRITE_URL", ""),
                 ("DB_READ_HOSTS", ""),
@@ -86,7 +93,14 @@ mod stage {
                 ("ROXI_GOOGLE_ONLY", "false"),
                 ("ROXI_WEB_INVITE_ONLY", "true"),
                 ("ROXI_WEB_ENROLLMENT_ENABLED", "false"),
-                ("ROXI_MANAGED_TRANSPORT_ENABLED", "0"),
+                (
+                    "ROXI_MANAGED_TRANSPORT_ENABLED",
+                    if integrated() && role == "roxi_qa_issuer" {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                ),
                 (
                     "SESSION_DRIVER",
                     if role == "roxi_qa_web" { "database" } else { "memory" },
@@ -124,7 +138,7 @@ mod stage {
     async fn identity(app: &Application, role: &str) -> laravel::Result<()> {
         app.scope(async || {
             let actual=db::query!("SELECT current_user::text || '|' || current_database() || '|' || inet_server_port()").scalar::<String>().await?;
-            assert_eq!(actual.as_deref(),Some(format!("{role}|roxi_remote_commander_operational_qa|55444").as_str()));
+            assert_eq!(actual.as_deref(),Some(format!("{role}|roxi_remote_commander_operational_qa|{}",database_port()).as_str()));
             if role!="roxi_test" {
                 assert_eq!(db::query!("SELECT NOT rolsuper AND NOT rolcreaterole AND NOT rolcreatedb AND NOT rolbypassrls FROM pg_roles WHERE rolname=current_user").scalar::<bool>().await?,Some(true));
                 assert_eq!(db::query!("SELECT has_schema_privilege(current_user,'public','CREATE')").scalar::<bool>().await?,Some(false));
@@ -264,6 +278,53 @@ mod stage {
         println!("QA SERVICE STOPPED {role}");
         Ok(())
     }
+    async fn serve_transport(app: Application, role: String, root: &Path) -> laravel::Result<()> {
+        use app::domains::connections::services::{gateway, issuer::NativeIssuer, issuer_http};
+        use laravel::config::database::ConnectionConfig;
+        identity(&app, &role).await?;
+        assert!(integrated());
+        let chain = vec![CertificateDer::from(std::fs::read(root.join("cert.der")).unwrap())];
+        let key = PrivatePkcs8KeyDer::from(std::fs::read(root.join("key.der")).unwrap()).into();
+        let ca = std::fs::read(root.join("root.der")).unwrap();
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(ca.clone())).unwrap();
+        if role == "roxi_qa_gateway" {
+            let manager = app.resolve::<db::DatabaseManager>().await;
+            let (url, _) = service_credentials();
+            let jobs = std::fs::read_to_string(root.join("jobs.credentials")).unwrap();
+            let jobs = jobs.trim_end();
+            assert!(
+                jobs.strip_prefix("postgres://roxi_operational_transport:")
+                    .and_then(|v| v.split_once('@'))
+                    .is_some_and(|(p, t)| p.len() >= 32
+                        && p.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && t == "127.0.0.1:55440/roxi_remote_commander_operational_qa")
+            );
+            manager.add_connection("qa_gateway", ConnectionConfig::new(url).max_connections(4));
+            manager.add_connection("qa_jobs", ConnectionConfig::new(jobs).max_connections(4));
+        }
+        app.scope(async || {
+            let port = if role == "roxi_qa_issuer" { 55447 } else { 55448 };
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+            println!("QA SERVICE READY {role} pid={} port={port}", std::process::id());
+            let result = if role == "roxi_qa_issuer" {
+                let issuer = NativeIssuer::from_private_directory(&root.join("online"))?.with_test_validity(3600)?;
+                issuer_http::serve(listener, Arc::new(issuer), chain, key).await
+            } else {
+                gateway::serve_restricted_qa(
+                    listener,
+                    roots,
+                    chain,
+                    key,
+                    Arc::new(gateway::MutationFaults::default()),
+                )
+                .await
+            };
+            result.map_err(|_| laravel::abort(500))
+        })
+        .await
+    }
+
     pub fn main() -> std::process::ExitCode {
         let role = std::env::var("ROXI_QA_SERVICE_ROLE").expect("explicit service role");
         let root = std::path::PathBuf::from(std::env::var("ROXI_QA_SERVICE_ROOT").expect("private staging directory"));
@@ -281,6 +342,7 @@ mod stage {
             "roxi_test" => matches!(command, "migrate" | "seed"),
             "roxi_qa_web" => matches!(command, "serve-private" | "roxi:queue-probe"),
             "roxi_qa_mcp" => command == "serve-private",
+            "roxi_qa_issuer" | "roxi_qa_gateway" => integrated() && command == "serve-transport",
             "roxi_qa_worker" => command == "queue:work",
             "roxi_qa_scheduler" => matches!(
                 command,
@@ -296,7 +358,7 @@ mod stage {
         };
         assert!(allowed, "command not permitted for QA role");
         let b = builder(&role, &root);
-        if matches!(command, "seed" | "serve-private") {
+        if matches!(command, "seed" | "serve-private" | "serve-transport") {
             let app = b.create();
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
@@ -306,6 +368,8 @@ mod stage {
                     if command == "seed" {
                         identity(&app, &role).await?;
                         seed(&app, &root).await
+                    } else if command == "serve-transport" {
+                        serve_transport(app, role, &root).await
                     } else {
                         serve(app, role, &root).await
                     }

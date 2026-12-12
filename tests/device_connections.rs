@@ -1,3 +1,6 @@
+#[cfg(feature = "qa-restricted-runtime")]
+#[path = "fixtures/integrated_runtime.rs"]
+mod integrated_runtime;
 use app::{
     domains::{
         connections::{
@@ -1719,7 +1722,13 @@ fn isolated_mcp_read_app() -> Application {
     ]);
     #[cfg(feature = "local-mcp-oauth")]
     if local_oauth_qa() {
-        let origin = "https://roxi.example.invalid";
+        let origin =
+            if cfg!(feature = "qa-restricted-runtime") && std::env::var("ROXI_QA_INTEGRATED").as_deref() == Ok("1") {
+                "https://127.0.0.1:55445"
+            } else {
+                "https://roxi.example.invalid"
+            };
+        let resource = format!("{origin}/api/mcp/projects");
         return app::mcp::local_oauth::configure(builder)
             .with_envs([
                 ("ROXI_MCP_OAUTH_TEST_ENABLED", "true"),
@@ -1730,10 +1739,7 @@ fn isolated_mcp_read_app() -> Application {
                 ("APP_URL", origin),
                 ("MCP_AUTHORIZATION_SERVERS", origin),
                 ("ROXI_MCP_OAUTH_ISSUER", origin),
-                (
-                    "ROXI_MCP_OAUTH_RESOURCE",
-                    "https://roxi.example.invalid/api/mcp/projects",
-                ),
+                ("ROXI_MCP_OAUTH_RESOURCE", resource.as_str()),
             ])
             .create();
     }
@@ -1891,10 +1897,10 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     fs::remove_file(dir.0.join("ca.der.key")).unwrap();
     let signer = Arc::new(NativeIssuer::from_private_directory(&online)?.with_test_validity(3600)?);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let issuer_origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
+    let mut issuer_origin = format!("https://localhost:{}", listener.local_addr().unwrap().port());
     let wss = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = wss.local_addr().unwrap();
-    let gateway_origin = format!("https://localhost:{}", addr.port());
+    let mut gateway_origin = format!("https://localhost:{}", addr.port());
     #[cfg(feature = "qa-restricted-runtime")]
     let restricted = std::env::var("ROXI_QA_RESTRICTED_RUNTIME").as_deref() == Ok("1");
     #[cfg(not(feature = "qa-restricted-runtime"))]
@@ -1903,9 +1909,24 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
     if restricted {
         restricted_runtime_connections(&app).await?;
     }
+    #[cfg(feature = "qa-restricted-runtime")]
+    let integrated = integrated_runtime::enabled();
+    #[cfg(not(feature = "qa-restricted-runtime"))]
+    let integrated = false;
+    #[cfg(feature = "qa-restricted-runtime")]
+    let services = if integrated {
+        assert!(restricted);
+        issuer_origin = "https://localhost:55447".into();
+        gateway_origin = "https://localhost:55448".into();
+        Some(integrated_runtime::Services::start(&dir.0).await)
+    } else {
+        None
+    };
     let issuer_future = issuer_http::serve(listener, signer.clone(), server_chain(), server_key());
     let http = laravel::task::spawn(async move {
-        if restricted {
+        if integrated {
+            std::future::pending::<std::io::Result<()>>().await
+        } else if restricted {
             laravel::db::using_connection("qa_issuer", issuer_future).await
         } else {
             issuer_future.await
@@ -1919,7 +1940,9 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         let fault_listener = mutation_qa && std::env::var_os("ROXI_QA_LOCAL_OAUTH_MUTATION").is_some();
         #[cfg(not(feature = "qa-mutation-faults"))]
         let fault_listener = false;
-        if restricted {
+        if integrated {
+            laravel::task::spawn(std::future::pending::<std::io::Result<()>>())
+        } else if restricted {
             #[cfg(feature = "qa-restricted-runtime")]
             {
                 laravel::task::spawn(gateway::serve_restricted_qa(
@@ -2281,6 +2304,28 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
                 .unwrap()?;
                 http.abort();
                 relay.abort();
+                #[cfg(feature = "qa-restricted-runtime")]
+                if let Some(services) = services {
+                    integrated_runtime::cli("roxi_qa_web", &["roxi:queue-probe"]).await;
+                    integrated_runtime::cli(
+                        "roxi_qa_worker",
+                        &[
+                            "queue:work",
+                            "database",
+                            "--queue",
+                            "diagnostics",
+                            "--sleep",
+                            "1",
+                            "--concurrency",
+                            "1",
+                            "--stop-when-empty",
+                        ],
+                    )
+                    .await;
+                    db::query!("INSERT INTO device_auth_challenges(device_id,nonce,expires_at) SELECT id,repeat('e',64),clock_timestamp()-interval '2 days' FROM devices LIMIT 1").insert().await?;
+                    integrated_runtime::cli("roxi_qa_scheduler", &["roxi:prune-credentials"]).await;
+                    services.stop().await;
+                }
                 return Ok(());
             }
             Box::pin(process_oauth_fixture(
@@ -4123,6 +4168,14 @@ async fn issue_local_operation_token_inner(
     }
     let redirect = "http://127.0.0.1:49191/callback";
     let client = local_mcp::register_public_client("Native operation acceptance", &[redirect.into()]).await?;
+    #[cfg(feature = "qa-restricted-runtime")]
+    if integrated_runtime::enabled() {
+        assert!(process && admit);
+        return Ok((
+            integrated_runtime::authorize_fixture(&user.email, &client).await,
+            client,
+        ));
+    }
     let origin = laravel::config().app.url.clone();
     let resource = format!("{origin}/api/mcp/projects");
     let verifier = crypto::random_hex::<32>()?;
@@ -6721,6 +6774,10 @@ async fn executable_process_fixture(
     app::mcp::tools::read_pilot::register_oauth();
     let before = request_quota::own_usage(actor.id, org).await?.used;
     let call = async |name: &str, arguments: serde_json::Value| {
+        #[cfg(feature = "qa-restricted-runtime")]
+        if integrated_runtime::enabled() {
+            return integrated_runtime::rpc(&token, name, arguments).await;
+        }
         let response = qa_http(
             app.post("/api/mcp/projects")
                 .header("authorization", format!("Bearer {token}"))
@@ -6758,10 +6815,16 @@ async fn executable_process_fixture(
         body["result"]["structuredContent"].clone()
     };
     let gate = Arc::new(gateway::MutationGate::default());
-    if matches!(
-        mode,
-        "executable_live" | "executable_stop" | "executable_loss" | "executable_crash"
-    ) {
+    #[cfg(feature = "qa-restricted-runtime")]
+    let external = integrated_runtime::enabled();
+    #[cfg(not(feature = "qa-restricted-runtime"))]
+    let external = false;
+    if !external
+        && matches!(
+            mode,
+            "executable_live" | "executable_stop" | "executable_loss" | "executable_crash"
+        )
+    {
         faults.arm(id, gateway::MutationFault::PauseOutput(gate.clone()));
     }
     pilot.shutdown().await.unwrap();
@@ -6986,10 +7049,12 @@ async fn executable_process_fixture(
         .await
         .ok
     );
-    if matches!(
-        mode,
-        "executable_live" | "executable_stop" | "executable_loss" | "executable_crash"
-    ) {
+    if !external
+        && matches!(
+            mode,
+            "executable_live" | "executable_stop" | "executable_loss" | "executable_crash"
+        )
+    {
         tokio::time::timeout(Duration::from_secs(15), gate.entered())
             .await
             .unwrap();
@@ -7200,6 +7265,26 @@ async fn executable_process_fixture(
         assert_eq!(hub.exit_code, receipt.exit_code.unwrap());
         assert_eq!(hub.stdout, receipt.stdout);
         assert_eq!(hub.stderr, receipt.stderr);
+        if external {
+            let response = call(
+                "get_job_result",
+                json!({"organization_id":org,"project_id":project,"job_id":id}),
+            )
+            .await;
+            assert_ne!(response["result"]["isError"], true, "{response}");
+            let value = &response["result"]["structuredContent"];
+            assert_eq!(value["status"]["state"], "succeeded");
+            assert_eq!(value["receipt"]["exit_code"], hub.exit_code);
+            assert_eq!(value["receipt"]["stdout"], hub.stdout);
+            assert_eq!(value["receipt"]["stderr"], hub.stderr);
+            for (stream, expected) in [("stdout", &hub.stdout), ("stderr", &hub.stderr)] {
+                let output = page(0, stream).await;
+                assert_eq!(output["source"], "receipt");
+                assert_eq!(output["eof"], true);
+                assert_eq!(output["data"], expected.as_str());
+            }
+            println!("PASS: verified terminal receipt and both streams through independent MCP");
+        }
         match mode {
             "executable_live" | "executable_legacy" => {
                 assert!(

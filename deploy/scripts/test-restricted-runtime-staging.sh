@@ -38,21 +38,92 @@ export ROXI_QA_ISSUER_URL="postgres://roxi_qa_issuer:$issuer_pw@127.0.0.1:55440/
 export ROXI_QA_GATEWAY_URL="postgres://roxi_qa_gateway:$gateway_pw@127.0.0.1:55440/$db"
 export ROXI_QA_JOBS_URL="postgres://roxi_operational_transport:$jobs_pw@127.0.0.1:55440/$db"
 export ROXI_QA_PROCESS_ONLY=1
+integrated="${ROXI_QA_INTEGRATED:-0}"
+[[ "$integrated" == 0 || "$integrated" == 1 ]]
+if [[ "$integrated" == 1 ]]; then
+    # The independent service path is deliberately limited to unfaulted
+    # executable workloads; in-process fault injection remains separate.
+    for mode in "${@:-executable_live}"; do
+        [[ "$mode" == executable_git || "$mode" == executable_live || "$mode" == executable_legacy ]] || exit 2
+    done
+    export ROXI_QA_INTEGRATED_ROOT="$tmp/services"
+    mkdir "$ROXI_QA_INTEGRATED_ROOT"
+    for role in roxi_qa_issuer roxi_qa_gateway roxi_qa_web roxi_qa_mcp roxi_qa_worker roxi_qa_scheduler; do
+        root="$ROXI_QA_INTEGRATED_ROOT/$role"
+        mkdir "$root" "$root/resources"
+        touch "$root/stage-marker"
+        ln -s "$PWD/public" "$root/public"
+        ln -s "$PWD/resources/views" "$root/resources/views"
+        case "$role" in
+            roxi_qa_issuer) password=$issuer_pw;;
+            roxi_qa_gateway) password=$gateway_pw;;
+            *)
+                password=$(openssl rand -hex 24)
+                "${base[@]}" -d postgres -q <<SQL
+CREATE ROLE $role LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD '$password';
+SQL
+                ;;
+        esac
+        printf '%s\n' "DATABASE_URL=postgres://$role:$password@127.0.0.1:55440/$db" "APP_KEY=base64:$(openssl rand -base64 32)" > "$root/service.credentials"
+    done
+    printf '%s\n' "$ROXI_QA_JOBS_URL" > "$ROXI_QA_INTEGRATED_ROOT/roxi_qa_gateway/jobs.credentials"
+    cargo build --locked -j2 --features qa-restricted-runtime --example qa_service_runtime
+    export ROXI_QA_INTEGRATED_EXE="$(realpath target/debug/examples/qa_service_runtime)"
+fi
+
 for mode in "${@:-executable_live}"; do
     "${base[@]}" -d postgres -q -c "CREATE DATABASE $db OWNER roxi_test"
     "${qa[@]}" -q -c "REVOKE CONNECT,TEMP ON DATABASE $db FROM PUBLIC; GRANT CONNECT ON DATABASE $db TO roxi_qa_issuer,roxi_qa_gateway,roxi_operational_transport"
     cargo run --locked -j 2 --features qa-restricted-runtime --example qa_operational_migrate -- migrate --force
     "${qa[@]}" -f deploy/sql/operational-transport-qa-grants.sql >/dev/null
     "${qa[@]}" -f deploy/sql/restricted-transport-staging-qa.sql >/dev/null
+    if [[ "$integrated" == 1 ]]; then
+        for role in roxi_qa_web roxi_qa_mcp roxi_qa_worker roxi_qa_scheduler; do
+            "${base[@]}" -d postgres -q -c "ALTER ROLE $role LOGIN"
+        done
+        "${qa[@]}" -q -c 'GRANT CONNECT ON DATABASE roxi_remote_commander_operational_qa TO roxi_qa_web,roxi_qa_mcp,roxi_qa_worker,roxi_qa_scheduler'
+        "${qa[@]}" -f deploy/sql/restricted-application-staging-qa.sql >/dev/null
+        "${qa[@]}" -f tests/fixtures/integrated-runtime-evidence.sql >/dev/null
+    fi
+
     "${qa[@]}" -f tests/fixtures/restricted-runtime-evidence.sql >/dev/null
     "${base[@]}" -d postgres -q <<SQL
 ALTER ROLE roxi_operational_transport LOGIN PASSWORD '$jobs_pw';
 SQL
-    ROXI_QA_PROCESS_RECOVERY="$mode" cargo test --locked -j 2 --features qa-restricted-runtime --test device_connections managed_issuer_real_https_auto_renewal_and_bound_credentials -- --nocapture
+    if ! ROXI_QA_PROCESS_RECOVERY="$mode" cargo test --locked -j 2 --features qa-restricted-runtime --test device_connections managed_issuer_real_https_auto_renewal_and_bound_credentials -- --nocapture; then
+        if [[ "$integrated" == 1 ]]; then
+            for role in roxi_qa_issuer roxi_qa_gateway roxi_qa_web roxi_qa_mcp; do
+                echo "QA diagnostics: $role"
+                grep -E 'QA SERVICE|QA job rejected|QA gateway auth rejected|panicked|permission denied' "$ROXI_QA_INTEGRATED_ROOT/$role/service.log" | tail -15 || true
+            done
+            "${qa[@]}" -c "SELECT id,state,operation->>'kind' AS kind,process_authorized_at IS NOT NULL AS authorized,receipt IS NOT NULL AS received FROM remote_job_intents"
+            "${qa[@]}" -c "SELECT intent_id,event FROM remote_job_intent_events ORDER BY seq"
+        fi
+        exit 1
+    fi
     "${qa[@]}" -c "SELECT lane,login_role,event,count(*) FROM qa_runtime_evidence GROUP BY lane,login_role,event ORDER BY lane,event"
     [[ "$("${qa[@]}" -Atq -c "SELECT count(DISTINCT lane) FROM qa_runtime_evidence")" == 3 ]]
+    if [[ "$integrated" == 1 ]]; then
+        "${qa[@]}" -c "SELECT lane,login_role,event,count(*) FROM qa_integrated_evidence GROUP BY lane,login_role,event ORDER BY lane,event"
+        [[ "$("${qa[@]}" -Atq -c "SELECT count(DISTINCT lane) FROM qa_integrated_evidence")" == 4 ]]
+    fi
+
     # Exact committed row/event content, not just counts.
     digest_sql="SELECT md5(coalesce((SELECT string_agg(to_jsonb(j)::text,E'\\n' ORDER BY id) FROM remote_job_intents j),''))||'|'||md5(coalesce((SELECT string_agg(to_jsonb(e)::text,E'\\n' ORDER BY seq) FROM remote_job_intent_events e),''))"
+    if [[ "$integrated" == 1 ]]; then
+        digest_sql="$digest_sql||'|'||md5(coalesce((SELECT string_agg(to_jsonb(q)::text,E'\\n' ORDER BY organization_id,actor_id) FROM request_quota_policies q),''))"
+        # Capture the exact explicit grant set for five roles, independent of
+        # ACL array ordering. Includes column, relation, sequence, routine,
+        # schema and database ACLs. PUBLIC grants are separately fenced.
+        acl_sql="WITH grants AS (
+          SELECT 'relation:'||c.oid::text AS object,a.* FROM pg_class c CROSS JOIN LATERAL aclexplode(c.relacl) a
+          UNION ALL SELECT 'column:'||c.attrelid||':'||c.attnum,a.* FROM pg_attribute c CROSS JOIN LATERAL aclexplode(c.attacl) a
+          UNION ALL SELECT 'routine:'||c.oid,a.* FROM pg_proc c CROSS JOIN LATERAL aclexplode(c.proacl) a
+          UNION ALL SELECT 'schema:'||c.oid,a.* FROM pg_namespace c CROSS JOIN LATERAL aclexplode(c.nspacl) a
+          UNION ALL SELECT 'database:'||c.oid,a.* FROM pg_database c CROSS JOIN LATERAL aclexplode(c.datacl) a WHERE c.datname=current_database()
+        ) SELECT md5(coalesce(string_agg(object||':'||grantor||':'||grantee||':'||privilege_type||':'||is_grantable,E'\\n' ORDER BY object,grantor,grantee,privilege_type,is_grantable),'')) FROM grants WHERE grantee IN (SELECT oid FROM pg_roles WHERE rolname IN ('roxi_qa_web','roxi_qa_mcp','roxi_qa_worker','roxi_qa_scheduler','roxi_operational_transport'))"
+        acl_before=$("${qa[@]}" -Atq -c "$acl_sql")
+    fi
     before=$("${qa[@]}" -Atq -c "$digest_sql")
     [[ "$("${qa[@]}" -Atq -c "SELECT count(*) FROM pg_stat_activity WHERE usename='roxi_operational_transport'")" == 0 ]]
     # Rollback removes LOGIN first; active test process and all its pools
@@ -64,6 +135,29 @@ SQL
     # Existing issuer and gateway remain able to read their own session data
     # after job privileges are removed; the gateway cannot read jobs.
     [[ "$(PGPASSWORD="$gateway_pw" "$bin/psql" -XAtq -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55440 -U roxi_qa_gateway -d "$db" -c 'SELECT count(id)>0 FROM device_sessions')" == t ]]
+    if [[ "$integrated" == 1 ]]; then
+        for role in roxi_qa_web roxi_qa_mcp roxi_qa_worker roxi_qa_scheduler; do
+            "${base[@]}" -d postgres -q -c "ALTER ROLE $role NOLOGIN"
+        done
+        "${qa[@]}" -f deploy/sql/restricted-application-staging-revoke-qa.sql >/dev/null
+        [[ "$("${qa[@]}" -Atq -c "$digest_sql")" == "$before" ]]
+        for role in roxi_qa_web roxi_qa_mcp roxi_qa_worker roxi_qa_scheduler; do
+            "${base[@]}" -d postgres -q -c "ALTER ROLE $role LOGIN"
+        done
+        "${qa[@]}" -q -c 'GRANT CONNECT ON DATABASE roxi_remote_commander_operational_qa TO roxi_qa_web,roxi_qa_mcp,roxi_qa_worker,roxi_qa_scheduler'
+        "${qa[@]}" -f deploy/sql/restricted-application-staging-qa.sql >/dev/null
+        "${qa[@]}" -f deploy/sql/operational-transport-qa-grants.sql >/dev/null
+        [[ "$("${qa[@]}" -Atq -c "$acl_sql")" == "$acl_before" ]]
+        [[ "$("${qa[@]}" -Atq -c "$digest_sql")" == "$before" ]]
+        # Retire roles once more. This is ACL regrant, not a binary downgrade.
+        for role in roxi_qa_web roxi_qa_mcp roxi_qa_worker roxi_qa_scheduler; do
+            "${base[@]}" -d postgres -q -c "ALTER ROLE $role NOLOGIN"
+        done
+        "${qa[@]}" -f deploy/sql/restricted-application-staging-revoke-qa.sql >/dev/null
+        "${qa[@]}" -f deploy/sql/operational-transport-qa-revoke.sql >/dev/null
+        [[ "$("${qa[@]}" -Atq -c "$digest_sql")" == "$before" ]]
+        echo 'PASS: shared-stage five-role rollback/regrant exact ACL and job/event/quota history'
+    fi
     "${qa[@]}" -Atq -c "SELECT 'Staged rollback retained exact history of '||count(*)||' job rows' FROM remote_job_intents"
     "${base[@]}" -d postgres -q -c "DROP DATABASE $db"
 done

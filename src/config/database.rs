@@ -33,6 +33,11 @@ fn staged_test_url(env: &Env, url: &str) -> bool {
             || match env.get::<String>("ROXI_QA_SERVICE_ROLE").as_deref() {
                 Some(role @ ("roxi_qa_web" | "roxi_qa_mcp" | "roxi_qa_worker" | "roxi_qa_scheduler" | "roxi_test")) => {
                     staged_target(url, role, "55444")
+                        || (env.get::<String>("ROXI_QA_INTEGRATED").as_deref() == Some("1")
+                            && staged_target(url, role, "55440"))
+                }
+                Some(role @ ("roxi_qa_issuer" | "roxi_qa_gateway")) => {
+                    env.get::<String>("ROXI_QA_INTEGRATED").as_deref() == Some("1") && staged_target(url, role, "55440")
                 }
                 _ => false,
             })

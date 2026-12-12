@@ -36,6 +36,29 @@ def rpc(name, args, token, status=200):
 def success(reply):
     assert not reply.get("isError"), reply.get("content")
     return reply["structuredContent"]
+def authorize(scopes):
+    state=uuid.uuid4().hex
+    request("GET",origin+"/login",200)
+    request("POST",origin+"/login",302,headers=csrf(),data={"email":f["email"],"password":f["password"]})
+    verifier=uuid.uuid4().hex+uuid.uuid4().hex
+    challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
+    params={"client_id":f["client"],"redirect_uri":redirect,"response_type":"code","state":state,"resource":resource,"scope":" ".join(scopes),"code_challenge_method":"S256","code_challenge":challenge}
+    consent=request("GET",origin+"/oauth/authorize",200,headers={"Accept":"application/json"},params=params)
+    approval=request("POST",origin+"/oauth/authorize",200,headers={**csrf(),"Accept":"application/json"},json={"authorization":consent.json()["authorization"],"scopes":params["scope"].split()})
+    callback=urlparse(approval.json()["redirect_to"])
+    fields=parse_qs(callback.query)
+    assert fields["state"]==[state]
+    code=fields["code"][0]
+    exchange={"client_id":f["client"],"grant_type":"authorization_code","redirect_uri":redirect,"resource":resource,"code":code,"code_verifier":verifier}
+    tokens=request("POST",origin+"/oauth/token",200,data=exchange).json()
+    token=tokens["access_token"]
+    assert token.startswith("roximcp_")
+    return tokens, params
+if "--process-token-only" in sys.argv:
+    tokens, _=authorize(["projects.read","jobs.read","jobs.submit","jobs.cancel","process.request"])
+    # The fixture caller captures this value through a private pipe, never a log.
+    sys.stdout.write(tokens["access_token"])
+    sys.exit(0)
 if "--after-restart" in sys.argv:
     state = json.loads((root / "restart-fixture.json").read_text())
     s.cookies.update(state["cookies"])
@@ -46,21 +69,8 @@ if "--after-restart" in sys.argv:
     sys.exit(0)
 request("GET",mcp+"/login",404)
 request("POST",origin+"/api/mcp/projects",404,json={})
-request("GET",origin+"/login",200)
-request("POST",origin+"/login",302,headers=csrf(),data={"email":f["email"],"password":f["password"]})
-verifier="v"*64
-challenge=base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-params={"client_id":f["client"],"redirect_uri":redirect,"response_type":"code","state":"stage-state","resource":resource,"scope":"projects.read jobs.read jobs.submit jobs.cancel","code_challenge_method":"S256","code_challenge":challenge}
-consent=request("GET",origin+"/oauth/authorize",200,headers={"Accept":"application/json"},params=params)
-approval=request("POST",origin+"/oauth/authorize",200,headers={**csrf(),"Accept":"application/json"},json={"authorization":consent.json()["authorization"],"scopes":params["scope"].split()})
-callback=urlparse(approval.json()["redirect_to"])
-fields=parse_qs(callback.query)
-assert fields["state"]==["stage-state"]
-code=fields["code"][0]
-exchange={"client_id":f["client"],"grant_type":"authorization_code","redirect_uri":redirect,"resource":resource,"code":code,"code_verifier":verifier}
-tokens=request("POST",origin+"/oauth/token",200,data=exchange).json()
+tokens, params=authorize(["projects.read","jobs.read","jobs.submit","jobs.cancel"])
 token=tokens["access_token"]
-assert token.startswith("roximcp_")
 projects=success(rpc("list_projects",{},token))["projects"]
 assert [p["id"] for p in projects]==[f["project"]]
 assert rpc("get_project_context",{"organization_id":f["other_organization"],"project":f["other_project"]},token)["isError"]

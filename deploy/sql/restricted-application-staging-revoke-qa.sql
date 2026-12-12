@@ -2,7 +2,7 @@
 \set ON_ERROR_STOP on
 SELECT current_database()='roxi_remote_commander_operational_qa'
  AND current_setting('listen_addresses')='127.0.0.1'
- AND current_setting('port')='55444' AND inet_server_addr() IS NULL AS correct_db \gset
+ AND current_setting('port') IN ('55444','55440') AND inet_server_addr() IS NULL AS correct_db \gset
 \if :correct_db
 \else
 \quit 2

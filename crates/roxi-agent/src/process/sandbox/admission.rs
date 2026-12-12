@@ -113,9 +113,20 @@ fn private_dir(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+// Some managed Linux hosts expose only search permission on the runtime
+// parent (0711). It must still be owned by this UID, not be a symlink,
+// and deny listing and modification to other users. Actual slot directories
+// and files retain the stricter private_dir / 0600 requirements.
+fn runtime_parent(path: &Path) -> Result<()> {
+    let m = fs::symlink_metadata(path)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o066 != 0 {
+        return Err(Error::Isolation);
+    }
+    Ok(())
+}
 fn slot_dir() -> Result<PathBuf> {
     let runtime = PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
-    private_dir(&runtime)?;
+    runtime_parent(&runtime)?;
     let dir = runtime.join("roxi-sandbox-slots");
     use std::os::unix::fs::DirBuilderExt;
     match fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -272,6 +283,27 @@ pub fn slots() -> Result<Vec<SlotStatus>> {
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn search_only_runtime_parent_does_not_relax_private_slot_permissions() {
+        let temp = tempfile::tempdir().unwrap();
+        for mode in [0o700, 0o711, 0o710] {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).unwrap();
+            assert!(runtime_parent(temp.path()).is_ok());
+        }
+        assert!(private_dir(temp.path()).is_err());
+        for mode in [0o755, 0o730, 0o702, 0o744, 0o777] {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).unwrap();
+            assert!(runtime_parent(temp.path()).is_err());
+        }
+        fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let link = temp.path().join("link");
+        std::os::unix::fs::symlink(temp.path(), &link).unwrap();
+        assert!(runtime_parent(&link).is_err());
+        let child = temp.path().join("slots");
+        fs::create_dir(&child).unwrap();
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o711)).unwrap();
+        assert!(Slot::acquire_in(&child, Uuid::new_v4()).is_err());
+    }
     #[test]
     fn slots_are_bounded_and_crash_markers_fail_closed() {
         let temp = tempfile::tempdir().unwrap();

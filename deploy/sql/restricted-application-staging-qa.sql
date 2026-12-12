@@ -2,7 +2,7 @@
 \set ON_ERROR_STOP on
 SELECT current_database()='roxi_remote_commander_operational_qa'
  AND current_setting('listen_addresses')='127.0.0.1'
- AND current_setting('port')='55444' AND inet_server_addr() IS NULL AS correct_db \gset
+ AND current_setting('port') IN ('55444','55440') AND inet_server_addr() IS NULL AS correct_db \gset
 \if :correct_db
 \else
 \quit 2
@@ -40,7 +40,7 @@ GRANT SELECT,UPDATE ON device_certificate_pins,device_credentials,device_auth_ch
 GRANT SELECT ON oauth_clients,mcp_local_account_bindings TO roxi_qa_web;
 GRANT SELECT,INSERT,UPDATE,DELETE ON oauth_grants,oauth_authorization_codes,oauth_refresh_tokens,api_tokens TO roxi_qa_web;
 -- Web must lock the admission binding, but cannot change it.
-ALTER TABLE mcp_local_account_bindings ADD COLUMN roxi_application_lock_guard boolean GENERATED ALWAYS AS (true) VIRTUAL;
+ALTER TABLE mcp_local_account_bindings ADD COLUMN IF NOT EXISTS roxi_application_lock_guard boolean GENERATED ALWAYS AS (true) VIRTUAL;
 GRANT UPDATE (roxi_application_lock_guard) ON mcp_local_account_bindings TO roxi_qa_web,roxi_qa_mcp;
 -- MCP resource server: read project context and token verifier only.
 GRANT SELECT (id,email_verified_at) ON users TO roxi_qa_mcp;
@@ -57,9 +57,17 @@ DO $locks$
 DECLARE t text;
 BEGIN
  FOREACH t IN ARRAY ARRAY['users','organization_memberships','project_memberships','workspace_device_bindings','workspace_grants','devices','agent_profiles','project_machine_context','api_tokens','oauth_grants','oauth_clients','request_quota_policies'] LOOP
-   EXECUTE format('ALTER TABLE public.%I ADD COLUMN roxi_application_lock_guard boolean GENERATED ALWAYS AS (true) VIRTUAL',t);
+   EXECUTE format('ALTER TABLE public.%I ADD COLUMN IF NOT EXISTS roxi_application_lock_guard boolean GENERATED ALWAYS AS (true) VIRTUAL',t);
    EXECUTE format('GRANT UPDATE (roxi_application_lock_guard) ON public.%I TO roxi_qa_mcp',t);
  END LOOP;
+    -- Regrant is allowed only with the same immutable generated guards.
+    FOREACH t IN ARRAY ARRAY['mcp_local_account_bindings','users','organization_memberships','project_memberships','workspace_device_bindings','workspace_grants','devices','agent_profiles','project_machine_context','api_tokens','oauth_grants','oauth_clients','request_quota_policies'] LOOP
+        IF NOT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+          WHERE a.attrelid=to_regclass(format('public.%I',t)) AND a.attname='roxi_application_lock_guard'
+          AND NOT a.attisdropped AND a.attgenerated='v' AND a.atttypid='boolean'::regtype
+          AND pg_get_expr(d.adbin,d.adrelid)='true')
+        THEN RAISE EXCEPTION 'Unsafe application lock guard: %',t; END IF;
+    END LOOP;
 END
 $locks$;
 -- Both requester roles can create intents and request cancellation/control,
