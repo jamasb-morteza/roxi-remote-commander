@@ -2265,6 +2265,52 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
                 if std::env::var("ROXI_QA_PROCESS_RECOVERY").is_ok_and(|v| v.starts_with("mixed_")) {
                     let (other, other_project, other_workspace, other_binding, other_root) =
                         (b.id, pb.clone(), work_b.clone(), bind_b.clone(), root_b.clone());
+                    #[cfg(feature = "qa-restricted-runtime")]
+                    if std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref() == Ok("mixed_ipc") {
+                        Box::pin(ipc_mixed_fixture(
+                            &app,
+                            pilot,
+                            admission,
+                            aid,
+                            bid,
+                            &actor,
+                            other,
+                            &org,
+                            &project,
+                            &workspace,
+                            &binding,
+                            &other_project,
+                            &other_workspace,
+                            &other_binding,
+                            &other_root,
+                            &state,
+                            &binary,
+                        ))
+                        .await?;
+                        http.abort();
+                        relay.abort();
+                        let services = services.expect("independent combined services");
+                        integrated_runtime::cli("roxi_qa_web", &["roxi:queue-probe"]).await;
+                        integrated_runtime::cli(
+                            "roxi_qa_worker",
+                            &[
+                                "queue:work",
+                                "database",
+                                "--queue",
+                                "diagnostics",
+                                "--sleep",
+                                "1",
+                                "--concurrency",
+                                "1",
+                                "--stop-when-empty",
+                            ],
+                        )
+                        .await;
+                        db::query!("INSERT INTO device_auth_challenges(device_id,nonce,expires_at) SELECT id,repeat('e',64),clock_timestamp()-interval '2 days' FROM devices LIMIT 1").insert().await?;
+                        integrated_runtime::cli("roxi_qa_scheduler", &["roxi:prune-credentials"]).await;
+                        services.stop().await;
+                        return Ok(());
+                    }
                     laravel::task::spawn(async move {
                         Box::pin(process_mixed_fixture(
                             &app,
@@ -6390,6 +6436,189 @@ async fn process_recovery_fixture(
     assert!(journal.accept_new(identity, &"ab".repeat(32)).await.is_err());
     println!(
         "Actual daemon process fault {mode}: durable outcome, restart, exact reconciliation twice, no replay passed"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "qa-restricted-runtime")]
+async fn ipc_mixed_fixture(
+    app: &Application,
+    mut pilot: roxi_agent::jobs::managed_pilot::ManagedReadPilot,
+    admission: roxi_agent::scheduler::Admission,
+    profile: Uuid,
+    sibling: Uuid,
+    actor: &User,
+    other: u64,
+    org: &str,
+    project: &str,
+    workspace: &str,
+    binding: &str,
+    other_project: &str,
+    other_workspace: &str,
+    other_binding: &str,
+    other_root: &std::path::Path,
+    state: &std::path::Path,
+    binary: &std::path::Path,
+) -> laravel::Result<()> {
+    use app::domains::{
+        jobs::{
+            actions::{create_project_intent, get_project_job},
+            dto::intent::Operation,
+        },
+        projects::{actions::manage_grant, dto::context::TargetSelector},
+        quota::actions::request_quota,
+    };
+    use roxi_agent::{
+        connections::{managed_mutation::ManagedMutationSession, managed_process::ManagedProcessSession},
+        jobs::mutation::LocalMutationOwner,
+        journal::TerminalState,
+        process::mutation_worker::MutationControl,
+        profiles::Store,
+    };
+    use serde_json::json;
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    assert!(integrated_runtime::enabled());
+    assert_eq!(std::env::var("ROXI_QA_JOB_IPC").as_deref(), Ok("1"));
+    let (before, before_other) = (
+        request_quota::own_usage(actor.id, org).await?.used,
+        request_quota::own_usage(other, org).await?.used,
+    );
+    manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "execute").await?;
+    let (token, client) = Box::pin(issue_local_operation_token(app, actor, org, true)).await?;
+    let response=integrated_runtime::rpc(&token,"start_process",json!({
+        "organization_id":org,"project":project,"machine":"app","workspace":workspace,
+        "request_id":Uuid::new_v4().to_string(),"recipe":"workspace_probe_v1","cwd":".","runtime_ms":1000,"output_limit_bytes":4096
+    })).await;
+    assert_eq!(
+        response["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+        "{response}"
+    );
+    let id = Uuid::parse_str(
+        response["result"]["structuredContent"]["intent"]["id"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let mut process = ManagedProcessSession::open_local(pilot.store(), profile).await.unwrap();
+    let offer = process.offer(id).await.unwrap();
+    let (lease, _) = process.claim(pilot.store(), &offer).await.unwrap();
+    assert!(process.check(id, lease.dispatch_id).await.unwrap());
+    let id_text = id.to_string();
+    assert_eq!(db::query!("SELECT state='claimed' AND process_authorized_at IS NULL FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<bool>().await?,Some(true));
+    manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "read").await?;
+    assert!(matches!(
+        process.authorize(id, lease.dispatch_id).await,
+        Err(roxi_agent::Error::Authentication)
+    ));
+    // While the first profile is denied at the release boundary, the
+    // other account executes its own actual local read, with local consent.
+    let target = || TargetSelector {
+        machine: "db".into(),
+        workspace: Some(other_workspace.into()),
+    };
+    let read = create_project_intent::execute(
+        other,
+        org,
+        other_project,
+        target(),
+        Uuid::new_v4().to_string(),
+        Operation::ReadFile {
+            path: "read.txt".into(),
+        },
+    )
+    .await?;
+    let read_id = Uuid::parse_str(&read.intent.id).unwrap();
+    let offered = pilot.offer(sibling, read_id).await.unwrap();
+    pilot.approve(sibling, offered, other_root).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        while pilot.has_pending() {
+            pilot.tick(admission).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let r = get_project_job::result(other, org, other_project, &read_id.to_string()).await?;
+    assert_eq!(r.status.state, "succeeded");
+    let payload: serde_json::Value = serde_json::from_str(&r.receipt.unwrap().stdout).unwrap();
+    assert_eq!(payload["content"], "beta scoped result");
+    assert!(
+        get_project_job::result(actor.id, org, project, &read_id.to_string())
+            .await
+            .is_err()
+    );
+    pilot.shutdown().await.unwrap();
+    drop(pilot);
+
+    // Restore only the workspace grant, then independently revoke the
+    // originating OAuth token via the real Web service. GO remains denied.
+    manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "execute").await?;
+    assert!(process.check(id, lease.dispatch_id).await.unwrap());
+    integrated_runtime::revoke_fixture_token(&token, &client).await;
+    assert!(matches!(
+        process.authorize(id, lease.dispatch_id).await,
+        Err(roxi_agent::Error::Authentication)
+    ));
+    assert_eq!(db::query!("SELECT state='claimed' AND process_authorized_at IS NULL AND receipt IS NULL FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<bool>().await?,Some(true));
+
+    std::fs::set_permissions(other_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    manage_grant::set(actor.id, org, other_project, other_binding, &other.to_string(), "write").await?;
+    let owner = LocalMutationOwner::new(Store::open(state).unwrap(), binary).unwrap();
+    let mut session = ManagedMutationSession::open_local(owner.store(), sibling)
+        .await
+        .unwrap();
+    let mutation = create_project_intent::execute(
+        other,
+        org,
+        other_project,
+        target(),
+        Uuid::new_v4().to_string(),
+        Operation::CreateDirectory { path: "ipc-qa".into() },
+    )
+    .await?;
+    let mutation_id = Uuid::parse_str(&mutation.intent.id).unwrap();
+    assert!(session.offer(id).await.is_err());
+    let offered = session.offer(mutation_id).await.unwrap();
+    assert!(!other_root.join("ipc-qa").exists());
+    let receipt = Box::pin(owner.execute_managed(session, offered, other_root, Arc::new(MutationControl::default())))
+        .await
+        .unwrap();
+    assert_eq!(receipt.state, TerminalState::Succeeded);
+    assert!(other_root.join("ipc-qa").is_dir());
+    let r = get_project_job::result(other, org, other_project, &mutation_id.to_string()).await?;
+    assert_eq!(r.status.state, "succeeded");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&r.receipt.unwrap().stdout).unwrap(),
+        json!({"kind":"created","path":"ipc-qa"})
+    );
+    Box::pin(
+        owner.reconcile_managed(
+            ManagedMutationSession::open_local(owner.store(), sibling)
+                .await
+                .unwrap(),
+            mutation_id,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(other_root.join("ipc-qa").is_dir());
+    process.unknown(id, lease.dispatch_id).await.unwrap();
+    let final_result = get_project_job::result(actor.id, org, project, &id_text).await?;
+    assert_eq!(final_result.status.state, "unknown");
+    assert!(final_result.receipt.is_none());
+    for (job, expected) in [
+        (id, "created,claimed,unknown"),
+        (read_id, "created,claimed,succeeded"),
+        (mutation_id, "created,claimed,mutation_commit_authorized,succeeded"),
+    ] {
+        let job = job.to_string();
+        let events=db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({job} AS uuid)").scalar::<String>().await?.unwrap();
+        assert_eq!(events, expected);
+    }
+    assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
+    assert_eq!(request_quota::own_usage(other, org).await?.used, before_other + 2);
+    println!(
+        "PASS: isolated IPC Read and native Mutation, sibling account continued after workspace/OAuth revocation between Claim and GO; no second claim, exact history/quota"
     );
     Ok(())
 }

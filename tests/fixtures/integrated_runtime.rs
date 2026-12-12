@@ -364,6 +364,21 @@ pub async fn rpc(token: &str, name: &str, arguments: serde_json::Value) -> serde
     response.json().await.unwrap()
 }
 
+pub async fn revoke_fixture_token(token: &str, client_id: &str) {
+    let response = client()
+        .post("https://127.0.0.1:55445/oauth/revoke")
+        .header("Content-Type", "application/x-www-form-urlencoded")
+        .body(
+            form_urlencoded::Serializer::new(String::new())
+                .append_pair("client_id", client_id)
+                .append_pair("token", token)
+                .finish(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+}
 pub async fn authorize_fixture(email: &str, client_id: &str) -> String {
     let dir = root().join("oauth-client");
     std::fs::create_dir_all(&dir).unwrap();

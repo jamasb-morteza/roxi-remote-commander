@@ -63,7 +63,7 @@ if [[ "$integrated" == 1 ]]; then
     # executable workloads; in-process fault injection remains separate.
     for mode in "${@:-executable_live}"; do
         [[ "$mode" == executable_git || "$mode" == executable_live || "$mode" == executable_legacy ||
-            ( "$mode" == executable_ipc_crash && "${ROXI_QA_JOB_IPC:-0}" == 1 ) ]] || exit 2
+            ( ( "$mode" == executable_ipc_crash || "$mode" == mixed_ipc ) && "${ROXI_QA_JOB_IPC:-0}" == 1 ) ]] || exit 2
     done
     export ROXI_QA_INTEGRATED_ROOT="$tmp/services"
     mkdir "$ROXI_QA_INTEGRATED_ROOT"
