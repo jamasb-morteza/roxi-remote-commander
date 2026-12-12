@@ -34,6 +34,45 @@ const LISTENERS: [&str; 4] = ["roxi_qa_issuer", "roxi_qa_gateway", "roxi_qa_web"
 fn combined() -> bool {
     std::env::var("ROXI_QA_COMBINED").as_deref() == Ok("1")
 }
+fn ingress() -> bool {
+    std::env::var("ROXI_QA_INGRESS").as_deref() == Ok("1")
+}
+async fn assert_ingress() {
+    let c = client();
+    for (path, status) in [
+        ("/login", 200),
+        ("/api/mcp/not-a-tool", 404),
+        ("/__qa_wrong_backend_identity", 502),
+    ] {
+        let response = c.get(format!("https://127.0.0.1:55445{path}")).send().await.unwrap();
+        assert_eq!(response.status().as_u16(), status, "ingress path {path}");
+    }
+    let ca = reqwest::Certificate::from_pem(&std::fs::read(root().join("ingress/backend-ca.pem")).unwrap()).unwrap();
+    for (host, port, path) in [
+        ("roxi-web.qa.invalid", 55449, "/login"),
+        ("roxi-mcp.qa.invalid", 55446, "/api/mcp/projects"),
+    ] {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .add_root_certificate(ca.clone())
+            .resolve(host, std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        assert!(
+            client
+                .get(format!("https://{host}:{port}{path}"))
+                .header("Host", "127.0.0.1:55445")
+                .send()
+                .await
+                .is_err(),
+            "private backend accepted a request without ingress client identity"
+        );
+    }
+    println!(
+        "PASS: Caddy route fencing, wrong backend TLS name rejected, direct backend without client certificate rejected"
+    );
+}
 async fn containers(args: &[&str]) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/scripts/qa-integrated-containers.sh");
     let out = Command::new("bash")
@@ -78,6 +117,15 @@ impl Services {
         }
         std::fs::copy(pki.join("ca.pem"), root().join("client-ca.pem")).unwrap();
         if combined() {
+            if ingress() {
+                let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/scripts/qa-ingress-pki.sh");
+                let out = Command::new("bash").arg(script).arg(pki).output().await.unwrap();
+                assert!(
+                    out.status.success(),
+                    "Fixture PKI failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
             println!("{}", containers(&["prepare"]).await);
             for role in LISTENERS {
                 let arg = if role == "roxi_qa_issuer" || role == "roxi_qa_gateway" {
@@ -105,6 +153,10 @@ impl Services {
             );
             println!("{}", containers(&["start", "roxi_qa_scheduler", "schedule:work"]).await);
             println!("{}", containers(&["assert"]).await);
+            if ingress() {
+                println!("{}", containers(&["ingress-start"]).await);
+                assert_ingress().await;
+            }
             return services;
         }
         for role in LISTENERS {
@@ -141,6 +193,9 @@ impl Services {
     }
     pub async fn stop(mut self) {
         if combined() {
+            if ingress() {
+                println!("{}", containers(&["ingress-stop"]).await);
+            }
             for role in [
                 "roxi_qa_worker",
                 "roxi_qa_scheduler",
@@ -203,7 +258,7 @@ fn client() -> reqwest::Client {
         .unwrap()
 }
 pub async fn rpc(token: &str, name: &str, arguments: serde_json::Value) -> serde_json::Value {
-    let response=client().post("https://127.0.0.1:55446/api/mcp/projects")
+    let response=client().post(if ingress() {"https://127.0.0.1:55445/api/mcp/projects"} else {"https://127.0.0.1:55446/api/mcp/projects"})
         .header("Host","127.0.0.1:55445").header("Accept","application/json")
         .bearer_auth(token).json(&serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":arguments}}))
         .send().await.unwrap();

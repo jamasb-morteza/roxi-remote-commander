@@ -1,0 +1,44 @@
+{
+    admin off
+    auto_https off
+    persist_config off
+}
+https://127.0.0.1:55445 {
+    bind 127.0.0.1
+    tls /private/public.pem /private/public.key {
+        protocols tls1.3 tls1.3
+    }
+    route {
+        @mcp path /api/mcp/projects /.well-known/oauth-protected-resource /.well-known/oauth-protected-resource/api/mcp/projects
+        reverse_proxy @mcp https://127.0.0.1:55446 {
+            header_up Host 127.0.0.1:55445
+            transport http {
+                versions 1.1
+                tls_server_name roxi-mcp.qa.invalid
+                tls_trust_pool file /private/backend-ca.pem
+                tls_client_auth /private/roxi-ingress.pem /private/roxi-ingress.key
+            }
+        }
+        # Test-only negative route: the Web leaf cannot authenticate as MCP.
+        @wrong path /__qa_wrong_backend_identity
+        reverse_proxy @wrong https://127.0.0.1:55449 {
+            transport http {
+                versions 1.1
+                tls_server_name roxi-mcp.qa.invalid
+                tls_trust_pool file /private/backend-ca.pem
+                tls_client_auth /private/roxi-ingress.pem /private/roxi-ingress.key
+            }
+        }
+        @unknown_mcp path /api/mcp /api/mcp/*
+        respond @unknown_mcp 404
+        reverse_proxy https://127.0.0.1:55449 {
+            header_up Host 127.0.0.1:55445
+            transport http {
+                versions 1.1
+                tls_server_name roxi-web.qa.invalid
+                tls_trust_pool file /private/backend-ca.pem
+                tls_client_auth /private/roxi-ingress.pem /private/roxi-ingress.key
+            }
+        }
+    }
+}

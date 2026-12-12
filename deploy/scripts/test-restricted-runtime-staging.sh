@@ -48,6 +48,9 @@ integrated="${ROXI_QA_INTEGRATED:-0}"
 if [[ "${ROXI_QA_COMBINED:-0}" == 1 ]]; then
     [[ "$integrated" == 1 && $# -le 1 ]] || { echo 'Combined fixture requires integrated mode and a single workload'; exit 2; }
 fi
+if [[ "${ROXI_QA_INGRESS:-0}" == 1 ]]; then
+    [[ "$integrated" == 1 && "${ROXI_QA_COMBINED:-0}" == 1 ]] || { echo 'Ingress fixture requires combined mode'; exit 2; }
+fi
 if [[ "$integrated" == 1 ]]; then
     # The independent service path is deliberately limited to unfaulted
     # executable workloads; in-process fault injection remains separate.

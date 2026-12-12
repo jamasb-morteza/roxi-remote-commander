@@ -176,17 +176,38 @@ mod stage {
             app::mcp::tools::read_pilot::register_oauth();
         })
         .await;
-        let port = if role == "roxi_qa_web" { 55445 } else { 55446 };
+        let ingress = std::env::var("ROXI_QA_INGRESS").as_deref() == Ok("1");
+        assert!(!ingress || integrated() && std::env::var("ROXI_QA_CONTAINER").as_deref() == Ok("1"));
+        let port = if role == "roxi_qa_web" {
+            if ingress { 55449 } else { 55445 }
+        } else {
+            55446
+        };
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
         let tls_root = if std::env::var("ROXI_QA_CONTAINER").as_deref() == Ok("1") {
             Path::new("/private")
         } else {
             root
         };
-        let tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
+            .unwrap();
+        let tls = if ingress {
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(CertificateDer::from(
+                    std::fs::read(tls_root.join("ingress-ca.der")).unwrap(),
+                ))
+                .unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .unwrap();
+            tls.with_client_cert_verifier(verifier)
+        } else {
+            tls.with_no_client_auth()
+        };
+        let tls = tls
             .with_single_cert(
                 vec![CertificateDer::from(std::fs::read(tls_root.join("cert.der")).unwrap())],
                 PrivatePkcs8KeyDer::from(std::fs::read(tls_root.join("key.der")).unwrap()).into(),

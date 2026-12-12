@@ -16,6 +16,21 @@ case "$action" in
  prepare)
     exe="${ROXI_QA_INTEGRATED_EXE:?}"
     [[ "$exe" == "$PWD/target/debug/examples/qa_service_runtime" || "$exe" == */debug/examples/qa_service_runtime ]]
+    if [[ "${ROXI_QA_INGRESS:-0}" == 1 ]]; then
+        # Explicitly pin the pre-existing local Caddy artifact; no pulls.
+        caddy_image=sha256:0b71c6f307d7b59fa9239f25f9d1f3af3eef4b53134f29c9d14ac8c3ce4306bd
+        podman create --name "$stage_prefix-caddy-source" --pull=never --network=none --entrypoint /usr/bin/caddy "$caddy_image" version >/dev/null
+        podman cp "$stage_prefix-caddy-source:/usr/bin/caddy" "$tmp/caddy"
+        podman rm "$stage_prefix-caddy-source" >/dev/null
+        chmod 700 "$tmp/caddy"
+        for file in public.pem public.key backend-ca.pem roxi-ingress.pem roxi-ingress.key; do
+            podman secret create "$stage_prefix-ingress-$file" "$root/ingress/$file" >/dev/null
+        done
+        podman secret create "$stage_prefix-ingress-Caddyfile" deploy/scripts/qa-ingress.Caddyfile >/dev/null
+        for role in roxi_qa_web roxi_qa_mcp; do
+            podman secret create "$stage_prefix-$role-ingress-ca.der" "$root/$role/ingress-ca.der" >/dev/null
+        done
+    fi
     stage_image_prepare
     for role in "${roles[@]}"; do
         dir="$root/$role"
@@ -42,6 +57,9 @@ case "$action" in
             stage_args+=(--secret "$stage_prefix-$role-$file,target=/private/$file,uid=100,gid=100,mode=0400")
         done
     fi
+    if [[ "${ROXI_QA_INGRESS:-0}" == 1 && ( "$role" == roxi_qa_web || "$role" == roxi_qa_mcp ) ]]; then
+        stage_args+=(--env ROXI_QA_INGRESS=1 --secret "$stage_prefix-$role-ingress-ca.der,target=/private/ingress-ca.der,uid=100,gid=100,mode=0400")
+    fi
     if [[ "$role" == roxi_qa_gateway ]]; then
         stage_args+=(--secret "$stage_prefix-$role-jobs.credentials,target=/private/jobs.credentials,uid=100,gid=100,mode=0400")
     fi
@@ -55,6 +73,33 @@ case "$action" in
         podman run -d "${stage_args[@]}" "$stage_image" /usr/local/bin/qa-service "$@" >/dev/null
     fi
     stage_container_ready "$role"
+    ;;
+ ingress-start)
+    [[ "${ROXI_QA_INGRESS:-0}" == 1 ]]
+    args=(--name "$stage_prefix-ingress" --pull=never --network=host --userns=auto:size=1024 --user 100:100
+      --pid=private --ipc=private --cap-drop=ALL --security-opt=no-new-privileges
+      --read-only --read-only-tmpfs=false --memory=192m --memory-swap=192m --cpus=1 --pids-limit=64
+      --tmpfs /config:rw,nosuid,nodev,noexec,size=4m,mode=1777 --tmpfs /data:rw,nosuid,nodev,noexec,size=4m,mode=1777
+      --http-proxy=false --unsetenv-all --env HOME=/config --env XDG_CONFIG_HOME=/config --env XDG_DATA_HOME=/data
+      --env GOMAXPROCS=1)
+    for file in public.pem public.key backend-ca.pem roxi-ingress.pem roxi-ingress.key Caddyfile; do
+        args+=(--secret "$stage_prefix-ingress-$file,target=/private/$file,uid=100,gid=100,mode=0400")
+    done
+    podman run -d "${args[@]}" "$stage_image" /usr/local/bin/caddy run --config /private/Caddyfile --adapter caddyfile >/dev/null
+    for _ in {1..100}; do
+        if curl --silent --fail --noproxy '*' --cacert "$root/client-ca.pem" https://127.0.0.1:55445/login >/dev/null; then
+            echo 'PASS: Caddy ingress HTTPS and authenticated Web upstream ready'
+            exit 0
+        fi
+        sleep .1
+    done
+    podman logs "$stage_prefix-ingress" 2>&1 | tail -20
+    exit 1
+    ;;
+ ingress-stop)
+    podman stop -t 8 "$stage_prefix-ingress" >/dev/null
+    [[ "$(podman inspect --format '{{.State.ExitCode}}' "$stage_prefix-ingress")" == 0 ]]
+    podman rm "$stage_prefix-ingress" >/dev/null
     ;;
  assert)
     uids=()
@@ -88,9 +133,13 @@ case "$action" in
     stage_container_stop "$role"
     ;;
  cleanup)
+    podman rm -f "$stage_prefix-ingress" "$stage_prefix-caddy-source" >/dev/null 2>&1 || true
+    for file in public.pem public.key backend-ca.pem roxi-ingress.pem roxi-ingress.key Caddyfile; do
+        podman secret rm "$stage_prefix-ingress-$file" >/dev/null 2>&1 || true
+    done
     for role in "${roles[@]}"; do
         podman rm -f "$stage_prefix-$role" >/dev/null 2>&1 || true
-        for suffix in '' -cert.der -key.der -root.der -issuer.der -issuer.pkcs8 -jobs.credentials; do
+        for suffix in '' -cert.der -key.der -root.der -issuer.der -issuer.pkcs8 -jobs.credentials -ingress-ca.der; do
             podman secret rm "$stage_prefix-$role$suffix" >/dev/null 2>&1 || true
         done
     done

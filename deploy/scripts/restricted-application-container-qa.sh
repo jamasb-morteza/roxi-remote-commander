@@ -21,6 +21,11 @@ stage_image_prepare() {
     touch "$stage_context/rootfs/private/"{service.credentials,cert.der,key.der}
     mkdir -p "$stage_context/rootfs/online"
     touch "$stage_context/rootfs/private/"{root.der,issuer.der,issuer.pkcs8,jobs.credentials}
+    if [[ "${ROXI_QA_INGRESS:-0}" == 1 ]]; then
+        install -m755 "$tmp/caddy" "$stage_context/rootfs/usr/local/bin/caddy"
+        mkdir -p "$stage_context/rootfs/"{config,data}
+        touch "$stage_context/rootfs/private/"{ingress-ca.der,public.pem,public.key,backend-ca.pem,roxi-ingress.pem,roxi-ingress.key,Caddyfile}
+    fi
     # All runtime files are immutable and contain no secret.
     chmod -R a+rX "$stage_context/rootfs"
     printf 'FROM scratch\nCOPY rootfs /\n' > "$stage_context/Containerfile"
