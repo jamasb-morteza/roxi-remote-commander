@@ -63,6 +63,13 @@ case "$action" in
     role="${1:?}"; shift
     [[ " ${roles[*]} " == *" $role "* ]]
     stage_container_args "$role"
+    executable=/usr/local/bin/qa-service
+    if [[ "${ROXI_QA_SELECTED_RELEASE:-current}" == archived ]]; then
+        [[ "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_drain && ( "$role" == roxi_qa_gateway || "$role" == roxi_operational_transport ) ]]
+        executable=/usr/local/bin/qa-service-archived
+    else
+        [[ "${ROXI_QA_SELECTED_RELEASE:-current}" == current ]]
+    fi
     # Role-specific transport mounts; no network isolation claim.
     stage_args+=(--env ROXI_QA_INTEGRATED=1)
     entry=()
@@ -90,6 +97,9 @@ case "$action" in
         mode=ro
         [[ "$role" != roxi_operational_transport ]] || mode=rw
         stage_args+=(--volume "$root/links/authority:/links/authority:$mode")
+        if [[ "$role" == roxi_operational_transport && ( "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_ack || "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_output || "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_executable || "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_files ) ]]; then
+            stage_args+=(--env ROXI_QA_IPC_FAULTS=1)
+        fi
         for file in ipc-ca.der ipc-cert.der ipc-key.der ipc-peer.der; do
             stage_args+=(--secret "$stage_prefix-$role-$file,target=/private/$file,uid=100,gid=100,mode=0400")
         done
@@ -103,9 +113,37 @@ case "$action" in
         stage_args+=(--tmpfs /online:rw,nosuid,nodev,noexec,size=1m,mode=1777)
         podman run -d "${stage_args[@]}" "$stage_image" "${entry[@]}" /bin/sh -ec 'umask 077; mkdir /online/issuer; for f in root.der issuer.der issuer.pkcs8; do cp "/private/$f" "/online/issuer/$f"; chmod 400 "/online/issuer/$f"; done; exec /usr/local/bin/qa-service serve-transport' >/dev/null
     else
-        podman run -d "${stage_args[@]}" "$stage_image" "${entry[@]}" /usr/local/bin/qa-service "$@" >/dev/null
+        podman run -d "${stage_args[@]}" "$stage_image" "${entry[@]}" "$executable" "$@" >/dev/null
     fi
     stage_container_ready "$role"
+    if [[ "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_drain && ( "$role" == roxi_qa_gateway || "$role" == roxi_operational_transport ) ]]; then
+        line=1
+        [[ "$executable" != /usr/local/bin/qa-service-archived ]] || line=2
+        expected=$(awk -v n="$line" 'NR==n{print $1}' "$tmp/ipc-release-sha256")
+        actual=$(podman exec "$stage_prefix-$role" /bin/busybox sha256sum /proc/1/exe | cut -d' ' -f1)
+        [[ -n "$expected" && "$actual" == "$expected" ]]
+        echo "PASS: $role running ${ROXI_QA_SELECTED_RELEASE:-current} binary SHA256 $actual"
+    fi
+    ;;
+ switch-release)
+    [[ "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_drain && "${ROXI_QA_JOB_IPC:-0}" == 1 ]]
+    role="${1:?}"; release="${2:?}"
+    [[ "$role" == roxi_qa_gateway || "$role" == roxi_operational_transport ]]
+    [[ "$release" == current || "$release" == archived ]]
+    # Only the trusted host operator receives this disposable owner secret.
+    # Refuse even a direct switch invocation unless admission is fenced
+    # and every committed claim is settled. No owner secret enters a service.
+    [[ "${ROXI_QA_OWNER_URL:-}" =~ ^postgres://roxi_test:([a-f0-9]{48})@127\.0\.0\.1:55440/roxi_remote_commander_operational_qa$ ]]
+    ready=$(PGPASSWORD="${BASH_REMATCH[1]}" psql -XAtq -v ON_ERROR_STOP=1 -h 127.0.0.1 -p 55440 -U roxi_test -d roxi_remote_commander_operational_qa -c "SELECT current_user='roxi_test' AND current_database()='roxi_remote_commander_operational_qa' AND inet_server_port()=55440 AND NOT accepting AND NOT EXISTS(SELECT 1 FROM public.remote_job_intents WHERE state='claimed') FROM roxi_qa_drain.admission WHERE singleton")
+    if [[ "$ready" != t ]]; then
+        echo 'QA release switch refused: admission open or active claims remain'
+        exit 75
+    fi
+    stage_container_stop "$role"
+    if [[ "$role" == roxi_qa_gateway ]]; then socket="$root/links/$role/in.sock"; arg=serve-transport
+    else socket="$root/links/authority/authority.sock"; arg=serve-job-authority; fi
+    if [[ -e "$socket" ]]; then [[ -S "$socket" && ! -L "$socket" ]]; rm -- "$socket"; fi
+    ROXI_QA_SELECTED_RELEASE="$release" bash "$0" start "$role" "$arg"
     ;;
  ingress-start)
     [[ "${ROXI_QA_INGRESS:-0}" == 1 ]]
@@ -194,7 +232,7 @@ case "$action" in
     podman logs "$stage_prefix-$role" 2>&1
     ;;
  authority-crash)
-    [[ "${ROXI_QA_JOB_IPC:-0}" == 1 && "${ROXI_QA_PROCESS_RECOVERY:-}" == executable_ipc_crash ]]
+    [[ "${ROXI_QA_JOB_IPC:-0}" == 1 && ( "${ROXI_QA_PROCESS_RECOVERY:-}" == executable_ipc_crash || "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_prepared ) ]]
     # Only the per-run disposable authority container.
     name="$stage_prefix-roxi_operational_transport"
     [[ "$(podman inspect --format '{{.State.Running}}' "$name")" == true ]]
@@ -204,6 +242,18 @@ case "$action" in
     [[ -S "$root/links/authority/authority.sock" && ! -L "$root/links/authority/authority.sock" ]]
     rm -- "$root/links/authority/authority.sock"
     echo 'PASS: disposable Job Authority killed (137), stale socket retired'
+    ;;
+ authority-boundary-crash)
+    [[ "${ROXI_QA_JOB_IPC:-0}" == 1 && ( "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_ack || "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_output || "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_executable || "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_files ) ]]
+    [[ -f "$root/links/authority/fault-hit" && ! -L "$root/links/authority/fault-hit" ]]
+    name="$stage_prefix-roxi_operational_transport"
+    [[ "$(podman inspect --format '{{.State.Running}}' "$name")" == true ]]
+    podman kill --signal KILL "$name" >/dev/null
+    [[ "$(timeout 8s podman wait "$name")" == 137 ]]
+    podman rm "$name" >/dev/null
+    [[ -S "$root/links/authority/authority.sock" && ! -L "$root/links/authority/authority.sock" ]]
+    rm -- "$root/links/authority/authority.sock"
+    echo 'PASS: boundary-injected disposable Authority SIGKILL (137), stale socket retired'
     ;;
  stop)
     role="${1:?}"

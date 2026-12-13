@@ -64,7 +64,7 @@ if [[ "$integrated" == 1 ]]; then
     # executable workloads; in-process fault injection remains separate.
     for mode in "${@:-executable_live}"; do
         [[ "$mode" == executable_git || "$mode" == executable_live || "$mode" == executable_legacy ||
-            ( ( "$mode" == executable_ipc_crash || "$mode" == mixed_ipc ) && "${ROXI_QA_JOB_IPC:-0}" == 1 ) ]] || exit 2
+            ( ( "$mode" == executable_ipc_crash || "$mode" == mixed_ipc || "$mode" == mixed_ipc_prepared || "$mode" == mixed_ipc_ack || "$mode" == mixed_ipc_drain || "$mode" == mixed_ipc_output || "$mode" == mixed_ipc_executable || "$mode" == mixed_ipc_files ) && "${ROXI_QA_JOB_IPC:-0}" == 1 ) ]] || exit 2
     done
     export ROXI_QA_INTEGRATED_ROOT="$tmp/services"
     mkdir "$ROXI_QA_INTEGRATED_ROOT"
@@ -113,6 +113,10 @@ for mode in "${@:-executable_live}"; do
         "${qa[@]}" -f tests/fixtures/integrated-runtime-evidence.sql >/dev/null
     fi
 
+    if [[ "$mode" == mixed_ipc_drain ]]; then
+        [[ -x "${ROXI_QA_ARCHIVED_IPC_EXE:?}" ]]
+        "${qa[@]}" -f deploy/sql/restricted-job-drain-qa.sql >/dev/null
+    fi
     "${qa[@]}" -f tests/fixtures/restricted-runtime-evidence.sql >/dev/null
     "${base[@]}" -d postgres -q <<SQL
 ALTER ROLE roxi_operational_transport LOGIN PASSWORD '$jobs_pw';

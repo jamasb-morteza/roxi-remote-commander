@@ -4,9 +4,19 @@ stage_image_prepare() {
     stage_context="$tmp/image"
     mkdir -p "$stage_context/rootfs/tmp/roxi-stage/resources" "$stage_context/rootfs/usr/local/bin" "$stage_context/rootfs/bin" "$stage_context/rootfs/private"
     install -m755 "$exe" "$stage_context/rootfs/usr/local/bin/qa-service"
+    if [[ "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_drain ]]; then
+        archived="${ROXI_QA_ARCHIVED_IPC_EXE:?}"
+        [[ "$archived" =~ ^/tmp/roxi-ipc-release\.[a-zA-Z0-9]+/target/debug/examples/qa_service_runtime$ && -x "$archived" && ! -L "$archived" ]]
+        [[ "$(sha256sum "$exe" | cut -d' ' -f1)" != "$(sha256sum "$archived" | cut -d' ' -f1)" ]]
+        install -m755 "$archived" "$stage_context/rootfs/usr/local/bin/qa-service-archived"
+        # Verify the original distinct artifact, not a relabelled current build.
+        sha256sum "$exe" "$archived"
+    fi
     install -m755 /usr/bin/busybox "$stage_context/rootfs/bin/busybox"
     for applet in sh id stat grep cut touch cp chmod mkdir sleep readlink awk; do ln -s busybox "$stage_context/rootfs/bin/$applet"; done
-    for binary in "$exe" /usr/bin/busybox; do
+    binaries=("$exe" /usr/bin/busybox)
+    if [[ "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_drain ]]; then binaries+=("$archived"); fi
+    for binary in "${binaries[@]}"; do
         while IFS= read -r lib; do
             cp -L --parents "$lib" "$stage_context/rootfs/"
         done < <(ldd "$binary" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i ~ /^\//) print $i}')
@@ -15,6 +25,12 @@ stage_image_prepare() {
     cp -a /usr/share/zoneinfo "$stage_context/rootfs/usr/share/"
     # Strip only debug information from the disposable copy, not the build artifact.
     strip --strip-debug "$stage_context/rootfs/usr/local/bin/qa-service"
+    if [[ "${ROXI_QA_PROCESS_RECOVERY:-}" == mixed_ipc_drain ]]; then
+        # Both runtime copies are byte-identifiable after the same stripping.
+        strip --strip-debug "$stage_context/rootfs/usr/local/bin/qa-service-archived"
+        sha256sum "$stage_context/rootfs/usr/local/bin/qa-service" "$stage_context/rootfs/usr/local/bin/qa-service-archived" > "$tmp/ipc-release-sha256"
+        [[ "$(awk 'NR==1{print $1}' "$tmp/ipc-release-sha256")" != "$(awk 'NR==2{print $1}' "$tmp/ipc-release-sha256")" ]]
+    fi
     cp -a public "$stage_context/rootfs/tmp/roxi-stage/"
     cp -a resources/views "$stage_context/rootfs/tmp/roxi-stage/resources/"
     touch "$stage_context/rootfs/tmp/roxi-stage/stage-marker"

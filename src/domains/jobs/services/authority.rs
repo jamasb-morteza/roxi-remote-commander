@@ -223,6 +223,37 @@ impl Server {
     }
 }
 
+// Only the explicitly selected disposable Authority container can arm
+// this one-shot, job-bound fault. No wire request can choose a fault.
+#[cfg(feature = "qa-restricted-runtime")]
+pub(crate) fn qa_pause_at_crash_boundary(phase: &str, job: &str) {
+    if std::env::var("ROXI_QA_IPC_FAULTS").as_deref() != Ok("1")
+        || std::env::var("ROXI_QA_SERVICE_ROLE").as_deref() != Ok("roxi_operational_transport")
+    {
+        return;
+    }
+    let dir = Path::new("/links/authority");
+    let arm = dir.join("fault-arm");
+    let expected = format!("{phase}:{job}");
+    if std::fs::read_to_string(&arm).ok().as_deref() != Some(expected.as_str()) {
+        return;
+    }
+    if std::fs::remove_file(&arm).is_err() {
+        return;
+    }
+    let marker = dir.join("fault-hit.tmp");
+    std::fs::write(&marker, &expected).expect("record disposable authority fault");
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&marker, std::fs::Permissions::from_mode(0o644))
+        .expect("make QA evidence readable to fixture owner");
+    std::fs::rename(marker, dir.join("fault-hit")).expect("publish QA fault boundary");
+    // Deliberately hold this exact transaction/reply boundary until the
+    // external fixture SIGKILLs the container. A bounded blocking wait
+    // prevents the async handler deadline from unwinding this transaction.
+    std::thread::sleep(Duration::from_secs(12));
+    panic!("QA boundary was not killed by the fixture");
+}
+
 async fn execute(request: Request) -> io::Result<Outcome> {
     // All authority checks and durable transitions remain inside the existing
     // domain transaction. A lost/error reply is not a definitive rejection.
@@ -239,9 +270,57 @@ async fn execute(request: Request) -> io::Result<Outcome> {
     }
     use crate::domains::jobs::dto::{managed_mutation, managed_process, managed_read};
     match request.command {
-        Command::Read(c) => run!(managed_read, Read, c, managed_read::Outcome::Rejected),
-        Command::Mutation(c) => run!(managed_mutation, Mutation, c, managed_mutation::Outcome::Rejected),
-        Command::Process(c) => run!(managed_process, Process, c, managed_process::Outcome::Rejected),
+        Command::Read(c) => {
+            #[cfg(feature = "qa-restricted-runtime")]
+            let job = c.job().to_string();
+            let result = run!(managed_read, Read, c, managed_read::Outcome::Rejected);
+            #[cfg(feature = "qa-restricted-runtime")]
+            match &result {
+                Ok(Outcome::Read(managed_read::Outcome::Lease(_))) => qa_pause_at_crash_boundary("read_claim_committed", &job),
+                Ok(Outcome::Read(managed_read::Outcome::Completion(c))) if c.state == "succeeded" && !c.duplicate => qa_pause_at_crash_boundary("read_completion_committed", &job),
+                _ => {}
+            }
+            result
+        },
+        Command::Mutation(c) => {
+            #[cfg(feature = "qa-restricted-runtime")]
+            let job = c.job().to_string();
+            let result = run!(managed_mutation, Mutation, c, managed_mutation::Outcome::Rejected);
+            #[cfg(feature = "qa-restricted-runtime")]
+            match &result {
+                Ok(Outcome::Mutation(managed_mutation::Outcome::Lease(_))) => qa_pause_at_crash_boundary("mutation_claim_committed", &job),
+                Ok(Outcome::Mutation(managed_mutation::Outcome::Authorized)) => qa_pause_at_crash_boundary("mutation_authorize_committed", &job),
+                Ok(Outcome::Mutation(managed_mutation::Outcome::Completion(c))) if c.state == "succeeded" && !c.duplicate => qa_pause_at_crash_boundary("mutation_completion_committed", &job),
+                _ => {}
+            }
+            result
+        },
+        Command::Process(c) => {
+            #[cfg(feature = "qa-restricted-runtime")]
+            let job = c.job().to_string();
+            #[cfg(feature = "qa-restricted-runtime")]
+            let output_phase = match &c {
+                managed_process::Command::Output { stderr, .. } => Some(if *stderr { "stderr_committed" } else { "stdout_committed" }),
+                managed_process::Command::RecoverOutput { stderr: true, .. } => Some("recover_stderr_committed"),
+                managed_process::Command::RecoverOutput { stderr: false, cursor: 0, .. } => Some("recover_stdout_committed"),
+                _ => None,
+            };
+            let result = run!(managed_process, Process, c, managed_process::Outcome::Rejected);
+            #[cfg(feature = "qa-restricted-runtime")]
+            match &result {
+                Ok(Outcome::Process(managed_process::Outcome::OutputAccepted { .. })) => {
+                    if let Some(phase) = output_phase {
+                        qa_pause_at_crash_boundary(phase, &job);
+                    }
+                }
+                Ok(Outcome::Process(managed_process::Outcome::Authorized)) => qa_pause_at_crash_boundary("go_committed", &job),
+                Ok(Outcome::Process(managed_process::Outcome::Completion(c))) if c.state == "succeeded" && !c.duplicate => {
+                    qa_pause_at_crash_boundary("completion_committed", &job);
+                }
+                _ => {}
+            }
+            result
+        },
     }
 }
 
@@ -409,6 +488,87 @@ mod tests {
             Outcome::Read(managed_read::Outcome::Current)
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+        service.abort();
+        let _ = service.await;
+    }
+
+    #[tokio::test]
+    async fn mixed_release_and_uncorrelated_replies_fail_closed_without_retry() {
+        use crate::domains::jobs::dto::managed_mutation;
+        let f = Fixture::new();
+        let server = f.server();
+        let listener = UnixListener::bind(f.path()).unwrap();
+        let client = f.client();
+        let service = tokio::spawn(async move {
+            for mode in 0..5 {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut stream = server.acceptor.accept(socket).await.unwrap();
+                let req: Request = read_frame(&mut stream).await.unwrap();
+                assert!(req.valid());
+                let mut reply = Reply {
+                    version: authority::VERSION,
+                    request_id: req.request_id,
+                    outcome: Outcome::Read(managed_read::Outcome::Current),
+                };
+                match mode {
+                    0 => reply.version += 1,
+                    1 => reply.request_id = Uuid::new_v4(),
+                    2 => reply.outcome = Outcome::Mutation(managed_mutation::Outcome::Rejected),
+                    3 => {
+                        stream.write_u32(128).await.unwrap();
+                        stream.write_all(b"{").await.unwrap();
+                        stream.shutdown().await.unwrap();
+                        continue;
+                    }
+                    _ => {}
+                }
+                write_frame(&mut stream, &reply).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+        // Each bad response consumes exactly one connection. If the client
+        // retries automatically it will consume the next response instead.
+        for mode in 0..4 {
+            let error = client.call(request()).await.unwrap_err();
+            if mode < 3 {
+                assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            }
+        }
+        assert!(matches!(
+            client.call(request()).await.unwrap(),
+            Outcome::Read(managed_read::Outcome::Current)
+        ));
+        service.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_request_never_enters_handler_and_sibling_remains_available() {
+        let f = Fixture::new();
+        let server = f.server();
+        let listener = UnixListener::bind(f.path()).unwrap();
+        let client = f.client();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let service = tokio::spawn(async move {
+            server
+                .serve_with(listener, move |_| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    async { Ok(Outcome::Read(managed_read::Outcome::Current)) }
+                })
+                .await
+                .unwrap()
+        });
+        let mut partial = raw(&client).await;
+        partial.write_u32(128).await.unwrap();
+        partial.write_all(b"{").await.unwrap();
+        partial.shutdown().await.unwrap();
+        assert_closed(partial).await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(matches!(
+            client.call(request()).await.unwrap(),
+            Outcome::Read(managed_read::Outcome::Current)
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         service.abort();
         let _ = service.await;
     }

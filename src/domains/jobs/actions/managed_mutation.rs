@@ -67,6 +67,8 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     WHERE id=CAST({id} AS uuid) AND state='pending_approval' AND created_at>clock_timestamp()-interval '24 hours'
                     RETURNING dispatch_id::text").scalar::<String>().await?.or_abort(409)?;
                 audit(tx,&id,"claimed").await?;
+                #[cfg(feature = "qa-restricted-runtime")]
+                crate::domains::jobs::services::authority::qa_pause_at_crash_boundary("mutation_claim_uncommitted", &id);
                 Ok(Outcome::Lease(Lease{dispatch_id,expires_in:120}))
             },
             Command::Check{dispatch_id,..}=>{
@@ -86,6 +88,8 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     AND lease_expires_at>clock_timestamp()+interval '10 seconds'").update().await?;
                 laravel::abort_unless(n==1,409)?;
                 audit(tx,&id,"mutation_commit_authorized").await?;
+                #[cfg(feature = "qa-restricted-runtime")]
+                crate::domains::jobs::services::authority::qa_pause_at_crash_boundary("mutation_authorize_uncommitted", &id);
                 Ok(Outcome::Authorized)
             },
             Command::CancelAck{dispatch_id,..}|Command::Unknown{dispatch_id,..}=>{
@@ -140,6 +144,10 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     AND (NOT {success} OR mutation_commit_at IS NOT NULL)").update().await?;
                 laravel::abort_unless(n==1,409)?;
                 audit(tx,&id,state).await?;
+                #[cfg(feature = "qa-restricted-runtime")]
+                if success {
+                    crate::domains::jobs::services::authority::qa_pause_at_crash_boundary("mutation_completion_uncommitted", &id);
+                }
                 Ok(Outcome::Completion(Completion{state:state.clone(),duplicate:false}))
             },
         }

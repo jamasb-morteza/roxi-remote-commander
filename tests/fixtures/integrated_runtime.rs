@@ -165,6 +165,62 @@ pub async fn crash_authority() {
     assert!(ipc() && network() && combined());
     println!("{}", containers(&["authority-crash"]).await);
 }
+pub fn arm_authority_boundary(phase: &str, job: uuid::Uuid) {
+    assert!(ipc() && network() && combined());
+    match std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref() {
+        Ok("mixed_ipc_ack") => assert!(matches!(phase, "go_uncommitted" | "go_committed" | "completion_committed")),
+        Ok("mixed_ipc_output") => assert!(matches!(phase, "stdout_uncommitted" | "stdout_committed" | "stderr_uncommitted" | "stderr_committed" | "recover_stderr_committed")),
+        Ok("mixed_ipc_executable") => assert!(matches!(phase, "executable_stdout_after_prefix_uncommitted" | "recover_stdout_committed" | "stderr_committed")),
+        Ok("mixed_ipc_files") => assert!(matches!(phase,
+            "read_claim_uncommitted" | "read_claim_committed" | "read_completion_uncommitted" | "read_completion_committed" |
+            "mutation_claim_uncommitted" | "mutation_claim_committed" |
+            "mutation_authorize_uncommitted" | "mutation_authorize_committed" |
+            "mutation_completion_uncommitted" | "mutation_completion_committed")),
+        _ => panic!("unsupported IPC fault fixture"),
+    }
+    let dir = root().join("links/authority");
+    assert!(!dir.join("fault-hit").exists());
+    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o644)
+        .open(dir.join("fault-arm")).unwrap();
+    // The test harness has umask 077; permit the isolated Authority UID to read.
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(std::fs::Permissions::from_mode(0o644)).unwrap();
+    write!(file, "{phase}:{job}").unwrap();
+}
+pub async fn wait_authority_boundary(phase: &str, job: uuid::Uuid) {
+    let dir = root().join("links/authority");
+    let marker = dir.join("fault-hit");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.expect("Authority reached the exact fault boundary");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), format!("{phase}:{job}"));
+    assert!(!dir.join("fault-arm").exists());
+}
+pub async fn crash_authority_boundary(phase: &str, job: uuid::Uuid) {
+    wait_authority_boundary(phase, job).await;
+    println!("{}", containers(&["authority-boundary-crash"]).await);
+    std::fs::remove_file(root().join("links/authority/fault-hit")).unwrap();
+}
+// The QA operator alone owns the persistent admission fence. Never
+// stop a runtime until admission is closed and all claims have settled.
+pub async fn switch_drained_release(role: &str, release: &str) -> laravel::Result<bool> {
+    assert!(ipc() && network() && combined());
+    assert_eq!(std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref(), Ok("mixed_ipc_drain"));
+    let out = Command::new("bash")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("deploy/scripts/qa-integrated-containers.sh"))
+        .args(["switch-release", role, release]).kill_on_drop(true).output().await.unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    println!("{stdout}");
+    if out.status.code() == Some(75) {
+        assert!(stdout.contains("QA release switch refused"));
+        return Ok(false);
+    }
+    assert!(out.status.success(), "Release switch failed: {stdout} {}", String::from_utf8_lossy(&out.stderr));
+    Ok(true)
+}
 pub async fn restart_authority() {
     assert!(ipc() && network() && combined());
     println!(
@@ -397,15 +453,14 @@ pub async fn certificate_management(email: &str, action: serde_json::Value) {
     println!("{}", String::from_utf8_lossy(&output.stdout));
 }
 pub async fn revoke_fixture_token(token: &str, client_id: &str) {
+    let body = form_urlencoded::Serializer::new(String::new())
+        .append_pair("client_id", client_id)
+        .append_pair("token", token)
+        .finish();
     let response = client()
         .post("https://127.0.0.1:55445/oauth/revoke")
         .header("Content-Type", "application/x-www-form-urlencoded")
-        .body(
-            form_urlencoded::Serializer::new(String::new())
-                .append_pair("client_id", client_id)
-                .append_pair("token", token)
-                .finish(),
-        )
+        .body(body)
         .send()
         .await
         .unwrap();

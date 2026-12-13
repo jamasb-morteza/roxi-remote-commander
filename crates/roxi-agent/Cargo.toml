@@ -25,6 +25,9 @@ rustls-native-certs = "=0.8.5"
 rcgen = { version = "=0.14.12", default-features = false, features = ["ring", "crypto", "zeroize"] }
 x509-parser = { version = "=0.18.1", default-features = false, features = ["verify"] }
 
+[features]
+qa-pre-go = []
+
 [dev-dependencies]
 tempfile = "3.27.0"
 

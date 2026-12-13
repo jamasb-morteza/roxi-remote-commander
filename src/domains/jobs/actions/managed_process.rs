@@ -101,6 +101,8 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                     AND lease_expires_at>clock_timestamp()+interval '10 seconds'").update().await?;
                 laravel::abort_unless(n==1,409)?;
                 audit(tx,&id,"process_authorized").await?;
+                #[cfg(feature = "qa-restricted-runtime")]
+                crate::domains::jobs::services::authority::qa_pause_at_crash_boundary("go_uncommitted", &id);
                 Ok(Outcome::Authorized)
             },
             Command::PollControl{dispatch_id,..}=>{
@@ -140,6 +142,15 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                 let n=db::query!(tx,"UPDATE remote_job_intents SET process_observed_stdout=process_observed_stdout||CASE WHEN {stderr} THEN '' ELSE {data} END,process_observed_stderr=process_observed_stderr||CASE WHEN {stderr} THEN {data} ELSE '' END
                     WHERE id=CAST({id} AS uuid) AND state='claimed' AND lease_expires_at>clock_timestamp()").update().await?;
                 laravel::abort_unless(n==1,409)?;
+                #[cfg(feature = "qa-restricted-runtime")]
+                if !recovery {
+                    crate::domains::jobs::services::authority::qa_pause_at_crash_boundary(
+                        if stderr {"stderr_uncommitted"} else {"stdout_uncommitted"}, &id);
+                    if offer.executable() && !stderr && cursor > 0 {
+                        crate::domains::jobs::services::authority::qa_pause_at_crash_boundary(
+                            "executable_stdout_after_prefix_uncommitted", &id);
+                    }
+                }
                 Ok(Outcome::OutputAccepted{next_cursor:end as u32})
             },
             Command::CancelAck{dispatch_id,..}|Command::Unknown{dispatch_id,..}=>{

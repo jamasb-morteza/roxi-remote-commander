@@ -33,8 +33,37 @@ const DIAGNOSTIC: &str = "workspace_probe_v1: diagnostic\n";
 pub struct ProcessControl {
     cancelled: AtomicBool,
     resumed: AtomicBool,
+    #[cfg(feature = "qa-pre-go")]
+    qa_gate: std::sync::Mutex<Option<QaReadyGate>>,
+}
+#[cfg(feature = "qa-pre-go")]
+struct QaReadyGate {
+    entered: tokio::sync::oneshot::Sender<u32>,
+    release: std::sync::mpsc::Receiver<()>,
 }
 impl ProcessControl {
+    /// Local acceptance harness only; never exposed through Agent control IPC.
+    #[cfg(feature = "qa-pre-go")]
+    pub fn qa_pause_at_ready(
+        &self,
+        entered: tokio::sync::oneshot::Sender<u32>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        let mut gate = self.qa_gate.lock().unwrap();
+        assert!(gate.is_none());
+        *gate = Some(QaReadyGate { entered, release });
+    }
+    #[cfg(feature = "qa-pre-go")]
+    fn qa_wait_at_ready(&self, pid: u32) -> Result<()> {
+        let gate = self.qa_gate.lock().map_err(|_| Error::Conflict)?.take();
+        if let Some(gate) = gate {
+            gate.entered.send(pid).map_err(|_| Error::Conflict)?;
+            gate.release
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| Error::Conflict)?;
+        }
+        Ok(())
+    }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }
@@ -253,6 +282,11 @@ impl NativeProcessBackend {
                 return Err(Error::Isolation);
             }
             prepared.revalidate()?;
+            #[cfg(feature = "qa-pre-go")]
+            {
+                control.qa_wait_at_ready(evidence.pid)?;
+                check()?;
+            }
             ready(&evidence)?;
             check()?;
             prepared.revalidate()?;

@@ -19,7 +19,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
     db::transaction(async |tx| {
         let p = lock_session(tx, s, peer).await?;
         let session = &s.session_id;
-        match command {
+        let result: laravel::Result<Outcome> = match command {
             Command::Offer { .. } => Ok(Outcome::Offer(read_lease::managed_offer_locked(tx, &p, &id).await?)),
             Command::Claim { signature, .. } => Ok(Outcome::Lease(
                 read_lease::managed_claim_locked(tx, &p, &id, &signature, session).await?,
@@ -40,7 +40,17 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
             } => Ok(Outcome::Completion(
                 read_lease::managed_complete_locked(tx, &p, &id, CompleteRead { dispatch_id, receipt }).await?,
             )),
+        };
+        let result = result?;
+        #[cfg(feature = "qa-restricted-runtime")]
+        match &result {
+            Outcome::Lease(_) => crate::domains::jobs::services::authority::qa_pause_at_crash_boundary("read_claim_uncommitted", &id),
+            Outcome::Completion(c) if c.state == "succeeded" && !c.duplicate => {
+                crate::domains::jobs::services::authority::qa_pause_at_crash_boundary("read_completion_uncommitted", &id)
+            }
+            _ => {}
         }
+        Ok(result)
     })
     .await
 }
