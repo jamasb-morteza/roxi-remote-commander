@@ -71,6 +71,18 @@ impl ProcessOffer {
             }
         )
     }
+    pub fn owner_shell(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::StartProcess {
+                recipe: super::process::ProcessRecipe::OwnerShellV1,
+                ..
+            }
+        )
+    }
+    pub fn streaming_freeform(&self) -> bool {
+        self.executable() || self.owner_shell()
+    }
     pub fn expected_streams(&self) -> laravel::Result<(&'static str, &'static str, bool)> {
         let Operation::StartProcess {
             recipe,
@@ -83,7 +95,7 @@ impl ProcessOffer {
         Ok(super::process::expected_streams(*recipe, *output_limit_bytes as usize))
     }
     pub fn validate_output_chunk(&self, stderr: bool, cursor: u32, data: &str) -> laravel::Result<()> {
-        if self.executable() {
+        if self.streaming_freeform() {
             let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
                 return Err(laravel::abort(422));
             };
@@ -120,7 +132,7 @@ impl ProcessOffer {
         )
     }
     pub fn validate_receipt(&self, receipt: &ReadReceipt) -> laravel::Result<()> {
-        if self.executable() {
+        if self.streaming_freeform() {
             let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
                 return Err(laravel::abort(422));
             };

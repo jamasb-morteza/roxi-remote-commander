@@ -17,6 +17,8 @@ pub enum Operation {
         output_limit_bytes: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         executable: Option<super::process::ExecutableSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell_command: Option<String>,
     },
     ListDirectory {
         path: String,
@@ -80,10 +82,12 @@ impl Operation {
                 runtime_ms,
                 output_limit_bytes,
                 executable,
+                shell_command,
             } => {
                 if *recipe == super::process::ProcessRecipe::WorkspaceExecutableV1 {
                     return laravel::abort_unless(
-                        cwd == "."
+                        shell_command.is_none()
+                            && cwd == "."
                             && (1000..=30000).contains(runtime_ms)
                             && runtime_ms % 1000 == 0
                             && (1..=super::process::EXECUTABLE_OUTPUT_BYTES).contains(output_limit_bytes)
@@ -91,7 +95,19 @@ impl Operation {
                         422,
                     );
                 }
-                laravel::abort_unless(executable.is_none(), 422)?;
+                if *recipe == super::process::ProcessRecipe::OwnerShellV1 {
+                    return laravel::abort_unless(
+                        executable.is_none()
+                            && (cwd == "." || directory_path(cwd))
+                            && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
+                            && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
+                            && shell_command
+                                .as_deref()
+                                .is_some_and(super::process::valid_shell_command),
+                        422,
+                    );
+                }
+                laravel::abort_unless(executable.is_none() && shell_command.is_none(), 422)?;
                 super::process::validate_request(cwd, *runtime_ms, *output_limit_bytes)?;
                 laravel::abort_unless(
                     *recipe != super::process::ProcessRecipe::WorkspaceManifestCheckV1

@@ -23,6 +23,7 @@ pub enum ProcessRecipe {
     WorkspaceProbeDualV1,
     WorkspaceManifestCheckV1,
     WorkspaceExecutableV1,
+    OwnerShellV1,
 }
 
 /// Exact local image and executable contract; no shell expansion or host env.
@@ -54,6 +55,12 @@ impl ExecutableSpec {
 }
 pub const EXECUTABLE_CHUNK_BYTES: usize = 4096;
 pub const EXECUTABLE_OUTPUT_BYTES: u32 = 32768;
+pub const OWNER_SHELL_MAX_RUNTIME_MS: u32 = 60_000;
+pub const OWNER_SHELL_MAX_COMMAND_BYTES: usize = 4096;
+
+pub fn valid_shell_command(command: &str) -> bool {
+    !command.trim().is_empty() && command.len() <= OWNER_SHELL_MAX_COMMAND_BYTES && !command.contains('\0')
+}
 
 pub const MANIFEST_FILES: [&str; 4] = ["composer.json", "composer.lock", "package.json", "package-lock.json"];
 pub const MANIFEST_RECORD_BYTES: usize = 32;
@@ -89,6 +96,8 @@ pub enum ProcessRequest {
         output_limit_bytes: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         executable: Option<ExecutableSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shell_command: Option<String>,
     },
 }
 impl ProcessRequest {
@@ -129,8 +138,18 @@ impl ProcessRequest {
             _ => None,
         }
     }
+    pub(crate) fn shell_command(&self) -> Option<&str> {
+        match self {
+            Self::StartProcess {
+                recipe: ProcessRecipe::OwnerShellV1,
+                shell_command,
+                ..
+            } => shell_command.as_deref(),
+            _ => None,
+        }
+    }
     pub(crate) fn durable_output(&self) -> bool {
-        self.dual_stream() || self.manifest_check() || self.executable().is_some()
+        self.dual_stream() || self.manifest_check() || self.executable().is_some() || self.shell_command().is_some()
     }
     pub(crate) fn parameters(&self) -> (&str, u32, u32) {
         match self {
@@ -144,9 +163,15 @@ impl ProcessRequest {
     }
     pub fn validate(&self) -> Result<()> {
         let (cwd, runtime, output) = self.parameters();
-        let Self::StartProcess { recipe, executable, .. } = self;
+        let Self::StartProcess {
+            recipe,
+            executable,
+            shell_command,
+            ..
+        } = self;
         if *recipe == ProcessRecipe::WorkspaceExecutableV1 {
-            if cwd != "."
+            if shell_command.is_some()
+                || cwd != "."
                 || !(1000..=30000).contains(&runtime)
                 || runtime % 1000 != 0
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
@@ -156,7 +181,19 @@ impl ProcessRequest {
             }
             return Ok(());
         }
+        if *recipe == ProcessRecipe::OwnerShellV1 {
+            if executable.is_some()
+                || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
+                || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
+                || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
+                || !shell_command.as_deref().is_some_and(valid_shell_command)
+            {
+                return Err(Error::Invalid);
+            }
+            return Ok(());
+        }
         if executable.is_some()
+            || shell_command.is_some()
             || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
             || !(100..=8000).contains(&runtime)
             || !(1..=32768).contains(&output)

@@ -12,5 +12,7 @@ pub mod process;
 
 pub mod managed_process;
 
+pub mod managed_ops;
+
 #[cfg(feature = "qa-restricted-runtime")]
 pub mod authority;

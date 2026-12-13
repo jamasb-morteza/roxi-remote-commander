@@ -25,6 +25,7 @@ fn request(runtime_ms: u32, output_limit_bytes: u32) -> ProcessRequest {
         runtime_ms,
         output_limit_bytes,
         executable: None,
+        shell_command: None,
     }
 }
 fn identity() -> JobIdentity {
@@ -115,6 +116,7 @@ fn local_owner_consent_pinned_cwd_bounded_receipt_and_replay() {
             runtime_ms: 1000,
             output_limit_bytes: 100,
             executable: None,
+            shell_command: None,
         };
         assert!(
             owner
@@ -224,6 +226,7 @@ fn process_crash_helper() {
             runtime_ms: 3000,
             output_limit_bytes: 100,
             executable: None,
+            shell_command: None,
         };
         let _ = backend.run_streaming(
             PreparedProcess::new(&base.join("workspace"), request).unwrap(),

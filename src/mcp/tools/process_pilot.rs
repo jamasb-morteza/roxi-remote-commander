@@ -26,6 +26,7 @@ struct StartInput {
     runtime_ms: u32,
     output_limit_bytes: u32,
     executable: Option<crate::domains::jobs::dto::process::ExecutableSpec>,
+    shell_command: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +110,8 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             "workspace_probe_hold_v1",
             "workspace_probe_dual_v1",
             "workspace_manifest_check_v1",
-            "workspace_executable_v1"
+            "workspace_executable_v1",
+            "owner_shell_v1"
         ])
     } else {
         json!(["workspace_probe_v1"])
@@ -122,9 +124,10 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         .text("request_id","Client-generated UUID; reuse only for identical request")
         .argument("recipe",json!({"type":"string","enum":recipes}),true)
         .text("cwd","Workspace-relative directory or '.'")
-        .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":30000}),true)
+        .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":60000}),true)
         .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":32768,"description":"Combined stdout/stderr byte budget. Manifest check requires at least 128 bytes."}),true)
         .argument("executable",json!({"type":"object","additionalProperties":false,"required":["image","entry","argv"],"properties":{"image":{"type":"string","description":"Pinned local sha256 image ID"},"entry":{"type":"string","description":"Absolute executable path in approved image"},"argv":{"type":"array","maxItems":64,"items":{"type":"string"}}}}),false)
+        .optional_text("shell_command","Shell command for owner_shell_v1 (requires explicit local allow_owner_shell policy)")
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).only_adds().idempotent().closed_world()
         .handle_with(|i:StartInput|async move{
             scoped("process.request",async |p|{
@@ -134,13 +137,13 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                     let origin=crate::domains::identity::actions::local_mcp::process_origin(actor,&p.organization_id).await?;
                     return create_project_intent::execute_with_origin(actor,&p.organization_id,&i.project,
                         TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable},
+                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command},
                         Some(&origin)).await;
                 }
                 laravel::abort_unless(i.recipe==ProcessRecipe::WorkspaceProbeV1,403)?;
                 create_project_intent::execute(actor,&p.organization_id,&i.project,
                     TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable}).await
+                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command}).await
             }).await
         }));
     ::mcp::register(::mcp::Tool::new("read_process_output", "Read a bounded UTF-8 page from your own observed process output or final receipt. Follow next_cursor on the same stream. A live or partial observed prefix does not prove process completion. No arbitrary terminal access.")

@@ -10,6 +10,7 @@ pub enum ProcessRecipe {
     WorkspaceProbeDualV1,
     WorkspaceManifestCheckV1,
     WorkspaceExecutableV1,
+    OwnerShellV1,
 }
 
 /// Exact local image and executable contract; no shell expansion or host env.
@@ -86,6 +87,12 @@ pub(crate) fn expected_streams(recipe: ProcessRecipe, limit: usize) -> (&'static
 
 pub const MAX_RUNTIME_MS: u32 = 8_000;
 pub const MAX_OUTPUT_BYTES: u32 = 32_768;
+pub const OWNER_SHELL_MAX_RUNTIME_MS: u32 = 60_000;
+pub const OWNER_SHELL_MAX_COMMAND_BYTES: usize = 4096;
+
+pub fn valid_shell_command(command: &str) -> bool {
+    !command.trim().is_empty() && command.len() <= OWNER_SHELL_MAX_COMMAND_BYTES && !command.contains('\0')
+}
 
 pub fn validate_request(cwd: &str, runtime_ms: u32, output_limit_bytes: u32) -> laravel::Result<()> {
     let relative = !cwd.is_empty()

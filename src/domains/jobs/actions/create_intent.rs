@@ -29,7 +29,8 @@ pub(crate) async fn execute_with_target(
     if matches!(
         &input.operation,
         crate::domains::jobs::dto::intent::Operation::StartProcess {
-            recipe: crate::domains::jobs::dto::process::ProcessRecipe::WorkspaceExecutableV1,
+            recipe: crate::domains::jobs::dto::process::ProcessRecipe::WorkspaceExecutableV1
+                | crate::domains::jobs::dto::process::ProcessRecipe::OwnerShellV1,
             ..
         }
     ) {

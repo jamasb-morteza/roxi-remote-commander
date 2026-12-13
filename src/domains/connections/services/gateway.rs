@@ -168,6 +168,23 @@ pub async fn serve_mtls_operational(
     serve_mtls_inner(listener, roots, server_chain, server_key, true, true, process, None).await
 }
 
+/// Explicit test-only unified ops listener (`roxi.device.ops.v1`).
+pub async fn serve_mtls_ops_pilot(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+) -> io::Result<()> {
+    if laravel::config().app.env.as_str() != "testing" || !listener.local_addr()?.ip().is_loopback() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "ops pilot disabled"));
+    }
+    #[cfg(feature = "local-mcp-oauth")]
+    let process = crate::mcp::local_oauth::enabled();
+    #[cfg(not(feature = "local-mcp-oauth"))]
+    let process = false;
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, true, process, None).await
+}
+
 /// Explicit test-only listener. Production does not advertise the read lane.
 pub async fn serve_mtls_read_pilot(
     listener: TcpListener,
@@ -436,6 +453,7 @@ async fn handle_connection(
     let mut negotiated_read = false;
     let mut negotiated_mutation = false;
     let mut negotiated_process = false;
+    let mut negotiated_ops = false;
     let config = WebSocketConfig::default()
         .read_buffer_size(4096)
         .write_buffer_size(4096)
@@ -458,7 +476,16 @@ async fn handle_connection(
             negotiated_mutation =
                 mutation_pilot && fingerprint.is_some() && protocol == Some("roxi.device.mutation.v1");
             negotiated_process = process_pilot && fingerprint.is_some() && protocol == Some("roxi.device.process.v1");
-            if protocol != Some(SUBPROTOCOL) && !negotiated_read && !negotiated_mutation && !negotiated_process {
+            negotiated_ops = read_pilot
+                && mutation_pilot
+                && fingerprint.is_some()
+                && protocol == Some(crate::domains::jobs::dto::managed_ops::OPS_SUBPROTOCOL);
+            if protocol != Some(SUBPROTOCOL)
+                && !negotiated_read
+                && !negotiated_mutation
+                && !negotiated_process
+                && !negotiated_ops
+            {
                 return Err(refusal(StatusCode::BAD_REQUEST));
             }
             let Some(value) = req
@@ -478,7 +505,9 @@ async fn handle_connection(
             token = Some(value.to_owned());
             resp.headers_mut().insert(
                 "sec-websocket-protocol",
-                HeaderValue::from_static(if negotiated_process {
+                HeaderValue::from_static(if negotiated_ops {
+                    crate::domains::jobs::dto::managed_ops::OPS_SUBPROTOCOL
+                } else if negotiated_process {
                     "roxi.device.process.v1"
                 } else if negotiated_mutation {
                     "roxi.device.mutation.v1"
@@ -530,6 +559,8 @@ async fn handle_connection(
         } else {
             None
         },
+        if negotiated_ops { fingerprint.as_deref() } else { None },
+        process_pilot,
         faults,
     )
     .await;
@@ -543,6 +574,8 @@ async fn run_session(
     read_peer: Option<&str>,
     mutation_peer: Option<&str>,
     _process_peer: Option<&str>,
+    ops_peer: Option<&str>,
+    _ops_process: bool,
     faults: Option<Arc<MutationFaults>>,
 ) -> &'static str {
     let Ok(session_id) = Uuid::parse_str(&s.session_id) else {
@@ -589,6 +622,52 @@ async fn run_session(
           match incoming {
            Some(Ok(Message::Text(text)))=>{
             if !fence.is_online(Instant::now()){return "timeout";}
+            if let Some(peer)=ops_peer {
+                use crate::domains::jobs::dto::managed_ops::{Command as OpsCommand, Outcome as OpsOutcome, Reply as OpsReply, Request as OpsRequest};
+                if let Ok(req)=serde_json::from_str::<OpsRequest>(&text) {
+                    if req.session_id!=session_id || req.generation!=generation || req.request_id.is_nil()
+                        || read_sequence.checked_add(1)!=Some(req.sequence) || fence.last_sequence()==0 {
+                        return "protocol_error";
+                    }
+                    read_sequence=req.sequence;
+                    let ops_result=match req.ops {
+                        OpsCommand::ListPending=>{
+                            match timeout(IO_TIMEOUT,job_database(crate::domains::jobs::actions::list_pending_device::execute(s,peer))).await {
+                                Ok(Ok(jobs))=>OpsOutcome::Pending(jobs),
+                                Ok(Err(_))=>OpsOutcome::Rejected,
+                                Err(_)=>return "transport_error",
+                            }
+                        }
+                        OpsCommand::Read(cmd)=>match timeout(IO_TIMEOUT,dispatch_read(s,peer,req.request_id,cmd)).await {
+                            Ok(Ok(out))=>OpsOutcome::Read(out),
+                            Ok(Err(_))|Err(_)=>return "transport_error",
+                        },
+                        OpsCommand::Mutation(cmd)=>match timeout(IO_TIMEOUT,dispatch_mutation(s,peer,req.request_id,cmd)).await {
+                            Ok(Ok(out))=>OpsOutcome::Mutation(out),
+                            Ok(Err(_))|Err(_)=>return "transport_error",
+                        },
+                        OpsCommand::Process(_cmd)=>{
+                            #[cfg(feature="local-mcp-oauth")]
+                            if _ops_process {
+                                match timeout(IO_TIMEOUT,dispatch_process(s,peer,req.request_id,_cmd)).await {
+                                    Ok(Ok(out))=>OpsOutcome::Process(out),
+                                    Ok(Err(_))|Err(_)=>return "transport_error",
+                                }
+                            } else {
+                                OpsOutcome::Rejected
+                            }
+                            #[cfg(not(feature="local-mcp-oauth"))]
+                            {
+                                OpsOutcome::Rejected
+                            }
+                        }
+                    };
+                    let reply=OpsReply{session_id,generation,sequence:read_sequence,request_id:req.request_id,ops_result};
+                    let Ok(reply)=serde_json::to_string(&reply) else{return "protocol_error"};
+                    if reply.len()>MAX_FRAME_BYTES || !matches!(timeout(IO_TIMEOUT,socket.send(Message::Text(reply.into()))).await,Ok(Ok(()))){return "transport_error";}
+                    continue;
+                }
+            }
             #[cfg(feature="local-mcp-oauth")]
             if let Some(peer)=_process_peer {
                 use crate::domains::jobs::dto::managed_process::{Request,Reply};
