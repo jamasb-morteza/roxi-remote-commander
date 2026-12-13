@@ -100,8 +100,8 @@ pub async fn heartbeat_session_with_status(
               incoming=socket.next()=>match incoming {
                 Some(Ok(Message::Ping(_)))=>{timeout(WAIT,socket.flush()).await.map_err(|_|Error::Transport)?.map_err(|_|Error::Transport)?;},
                 Some(Ok(Message::Pong(_)))=>{},
-                Some(Ok(Message::Close(_)))|None=>return Err(Error::Transport),
-                _=>return Err(Error::Authentication)
+                Some(Ok(Message::Close(_)))|Some(Err(_))|None=>return Err(Error::Transport),
+                Some(Ok(_))=>return Err(Error::Authentication)
               }
             }
         }
