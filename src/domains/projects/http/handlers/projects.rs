@@ -51,7 +51,7 @@ pub async fn show(user: Authenticated<User>, Params((org, id)): Params<(String, 
     };
     Ok(inertia::render(
         "Project",
-        props! { organizationId => org, detail => detail, canManage => can_manage, eligibleMembers => eligible_members, devices => devices, machines => machines, projectContext => context },
+        props! { organizationId => org, detail => detail, canManage => can_manage, eligibleMembers => eligible_members, devices => devices, machines => machines, projectContext => context, operationsEnabled => crate::config::alpha_web::operations_enabled() },
     ))
 }
 pub async fn set_member(

@@ -31,7 +31,7 @@ pub async fn show(
     };
     Ok(inertia::render(
         "JobIntents",
-        props! {organizationId=>org,project=>detail.project,projectContext=>context,intents=>intents,requestQuota=>request_quota,canSubmit=>user.email_verified_at.is_some()},
+        props! {organizationId=>org,project=>detail.project,projectContext=>context,intents=>intents,requestQuota=>request_quota,canSubmit=>user.email_verified_at.is_some(),operationsEnabled=>crate::config::alpha_web::operations_enabled()},
     ))
 }
 pub async fn store(
