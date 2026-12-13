@@ -365,6 +365,48 @@ async fn run() -> Result<()> {
             .await?;
         }
         [cmd, dir] if cmd == "daemon-read-pilot" => roxi_agent::daemon::run_read_pilot(Path::new(dir)).await?,
+        [cmd, dir] if cmd == "daemon-personal" => roxi_agent::daemon::run_personal(Path::new(dir)).await?,
+        [cmd, dir, id] if cmd == "owner-policy-show" => {
+            let s = Store::open(Path::new(dir))?;
+            let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&s.owner_policy(id)?).map_err(|_| Error::Invalid)?
+            );
+        }
+        [cmd, dir, id, read_f, write_f, proc_f, shell_f] if cmd == "owner-policy-set-flags" => {
+            let s = Store::open(Path::new(dir))?;
+            let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let parse_bool = |v: &str| match v {
+                "true" => Ok(true),
+                "false" => Ok(false),
+                _ => Err(Error::Invalid),
+            };
+            let policy = s.set_owner_policy_flags(
+                id,
+                parse_bool(read_f)?,
+                parse_bool(write_f)?,
+                parse_bool(proc_f)?,
+                parse_bool(shell_f)?,
+            )?;
+            println!("{}", serde_json::to_string_pretty(&policy).map_err(|_| Error::Invalid)?);
+        }
+        [cmd, dir, id, project_id, workspace_id, binding_id, local_path] if cmd == "owner-policy-set-root" => {
+            let s = Store::open(Path::new(dir))?;
+            let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let project_id = Uuid::parse_str(project_id).map_err(|_| Error::Invalid)?;
+            let workspace_id = Uuid::parse_str(workspace_id).map_err(|_| Error::Invalid)?;
+            let binding_id = Uuid::parse_str(binding_id).map_err(|_| Error::Invalid)?;
+            let policy = s.set_owner_workspace_root(id, project_id, workspace_id, binding_id, Path::new(local_path))?;
+            println!("{}", serde_json::to_string_pretty(&policy).map_err(|_| Error::Invalid)?);
+        }
+        [cmd, dir, id, binding_id] if cmd == "owner-policy-remove-root" => {
+            let s = Store::open(Path::new(dir))?;
+            let id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
+            let binding_id = Uuid::parse_str(binding_id).map_err(|_| Error::Invalid)?;
+            let policy = s.remove_owner_workspace_root(id, binding_id)?;
+            println!("{}", serde_json::to_string_pretty(&policy).map_err(|_| Error::Invalid)?);
+        }
         [cmd, dir] if cmd == "daemon" => roxi_agent::daemon::run(Path::new(dir)).await?,
         [cmd, dir] if cmd == "monitor-history" => {
             let entries = roxi_agent::daemon::history(Path::new(dir), 0, 1000).await?;
@@ -522,6 +564,7 @@ async fn run() -> Result<()> {
                 runtime_ms: runtime_ms.parse().map_err(|_| Error::Invalid)?,
                 output_limit_bytes: output_limit.parse().map_err(|_| Error::Invalid)?,
                 executable: None,
+                shell_command: None,
             };
             let owner = LocalProcessOwner::new(Store::open(Path::new(dir))?, &std::env::current_exe()?)?;
             let control = Arc::new(ProcessControl::default());

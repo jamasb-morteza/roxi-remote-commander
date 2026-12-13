@@ -14,3 +14,6 @@ pub mod read_pilot;
 pub mod mutation_pilot;
 
 pub mod process_pilot;
+
+pub mod personal;
+pub use personal::{run_personal, run_personal_until};

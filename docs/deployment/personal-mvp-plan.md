@@ -27,11 +27,12 @@ This plan defines the ordered path to a working, single-owner personal MVP repla
 - [x] Update `deploy/scripts/build-alpha-web.sh` (build with `--features local-mcp-oauth`) and `deploy/scripts/install-alpha-web.sh` (allow explicit opt-in Personal MCP environment settings while preserving strict fail-closed validation when disabled).
 - [x] Verify all regression suites pass (`lib` 10, `local_mcp_oauth` 4, `local_mcp_oauth_disabled` 1, `mcp_diagnostics` 1, `mcp_mutation_admission` 1, `mcp_process_admission` 4, and new `production_operations_gate` 1) confirming default production remains fail-closed.
 
-### Step 3 — Owner Execution Policy on `roxi-agent`
-- [ ] Add an explicit opt-in operational daemon mode in `crates/roxi-agent/src/daemon/run.rs` supporting read, mutation, and process lanes on enrolled profiles.
-- [ ] Add a local owner pre-authorization policy bound to explicitly registered pinned workspace roots and verified owner profile identity, eliminating per-request TTY approval prompts on personal workspaces while preserving path confinement, revision guards, and durable journals.
-- [ ] Define and implement the personal process execution mode for `start_process` (either an operator-configured command allowlist or an explicitly opt-in bounded Owner Shell mode with hard runtime/output caps and full audit logging).
-- [ ] Verify with `cargo test --manifest-path crates/roxi-agent/Cargo.toml --locked -j 2` and an end-to-end automated read/write/process test.
+### Step 3 — Owner Execution Policy on `roxi-agent` (Done)
+- [x] Add unified `roxi.device.ops.v1` operational subprotocol with `ListPending` discovery and `owner_shell_v1` process recipe contract (`database/migrations/2026_12_13_010000_add_owner_shell_process_recipe.rs`, `src/domains/jobs/{dto/managed_ops,actions/list_pending_device}.rs`, `src/domains/connections/services/gateway.rs`, `tests/ops_gateway_and_owner_shell.rs`).
+- [x] Add explicit personal operational daemon mode (`roxi-agent daemon-personal DIR` in `crates/roxi-agent/src/daemon/personal.rs` and `crates/roxi-agent/src/connections/managed_ops.rs`) supporting read, mutation, and process lanes over a single mTLS 1.3 session.
+- [x] Add local fail-closed owner pre-authorization policy (`crates/roxi-agent/src/profiles/owner_policy.rs`, `<profile_dir>/owner-policy.json` mode `0600`) with CLI management (`owner-policy-show`, `owner-policy-set-flags`, `owner-policy-set-root`, `owner-policy-remove-root`) bound to canonical pinned workspace roots while preserving path confinement, revision guards, and durable SQLite journals.
+- [x] Implement bounded Owner Shell execution (`crates/roxi-agent/src/process/owner_shell.rs`) running `/usr/bin/bash -lc` inside confined `cwd` in an isolated process group (`setpgid(0, 0)`) with hard runtime cap (`<= 60s`), output cap (`<= 32 KiB`), NUL sanitization, live stdout/stderr streaming, and remote `stop` support.
+- [x] Verify with `roxi-agent` unit tests (`owner_policy`, `owner_shell`), `cargo check --bins`, `tests/ops_gateway_and_owner_shell.rs`, and full end-to-end `tests/personal_daemon_e2e.rs` (`write_file` → `read_file` → `edit_file` → `start_process(owner_shell_v1)` → `read_process_output`).
 
 ### Step 4 — Production Backup, Migrations, and Service Rollout on `joolio-dev`
 - [ ] Take a verified full backup of the production PostgreSQL database `roxi_remote_commander`.
