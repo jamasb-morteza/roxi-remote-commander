@@ -7,7 +7,7 @@ use laravel::db;
 /// Only the actor's current execute-granted process requests, never host PIDs.
 /// Expired claims are projected as unknown, consistently with job status.
 pub async fn execute(actor: u64, org: &str, project_id: &str) -> laravel::Result<Vec<Intent>> {
-    laravel::abort_unless(laravel::config().app.env.as_str() == "testing", 404)?;
+    laravel::abort_unless(crate::config::alpha_web::operations_enabled(), 404)?;
     for id in [org, project_id] {
         validate_id(id)?;
     }

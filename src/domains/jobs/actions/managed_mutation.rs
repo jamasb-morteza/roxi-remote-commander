@@ -48,7 +48,7 @@ async fn audit(tx: &mut db::AnyTransaction<'_>, id: &str, event: &str) -> larave
     Ok(())
 }
 pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -> laravel::Result<Outcome> {
-    laravel::abort_unless(laravel::config().app.env.as_str() == "testing", 404)?;
+    laravel::abort_unless(crate::config::alpha_web::operations_enabled(), 404)?;
     let job = command.job();
     laravel::abort_if(job.is_nil(), 422)?;
     let id = job.to_string();

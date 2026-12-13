@@ -22,6 +22,36 @@ pub struct AlphaWeb {
     pub trusted_proxy: Option<String>,
     #[env("ROXI_WEB_TRUSTED_HOST")]
     pub trusted_host: Option<String>,
+    #[env("ROXI_PRODUCTION_OPERATIONS_ENABLED", default = false)]
+    pub production_operations_enabled: bool,
+}
+
+pub fn production_operations_enabled_in(config: &laravel::config::Config) -> bool {
+    operations_allowed(
+        config.app.env.as_str(),
+        config.section::<AlphaWeb>().production_operations_enabled,
+    )
+}
+
+pub fn production_operations_enabled() -> bool {
+    production_operations_enabled_in(&laravel::config())
+}
+
+pub fn operations_enabled() -> bool {
+    let config = laravel::config();
+    config.app.env.as_str() == "testing" || production_operations_enabled_in(&config)
+}
+
+pub fn env_production_operations_enabled() -> bool {
+    std::env::var("APP_ENV").as_deref() == Ok("production")
+        && matches!(
+            std::env::var("ROXI_PRODUCTION_OPERATIONS_ENABLED").as_deref(),
+            Ok("true" | "1")
+        )
+}
+
+fn operations_allowed(environment: &str, opted_in: bool) -> bool {
+    environment == "production" && opted_in
 }
 
 pub fn google_only() -> bool {
@@ -71,7 +101,22 @@ pub fn trusted_proxy(value: Option<&str>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{registration_allowed, trusted_proxy};
+    use super::{operations_allowed, registration_allowed, trusted_proxy};
+
+    #[test]
+    fn production_operations_switch_is_fail_closed() {
+        assert!(operations_allowed("production", true));
+        for (env, flag) in [
+            ("production", false),
+            ("local", true),
+            ("local", false),
+            ("staging", true),
+            ("testing", true),
+            ("", true),
+        ] {
+            assert!(!operations_allowed(env, flag));
+        }
+    }
 
     #[test]
     fn proxy_trust_accepts_only_single_ipv4_addresses() {

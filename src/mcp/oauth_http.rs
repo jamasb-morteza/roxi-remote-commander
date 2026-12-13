@@ -8,16 +8,21 @@ pub const PATH: &str = "/api/mcp/projects";
 const METADATA: &str = "/.well-known/oauth-protected-resource";
 
 pub(crate) fn configured_resource() -> Option<String> {
-    let config = laravel::config();
+    configured_resource_in(&laravel::config())
+}
+
+pub(crate) fn configured_resource_in(config: &laravel::config::Config) -> Option<String> {
     let mcp = config.section::<::mcp::McpConfig>();
     let oauth = config.section::<McpOAuth>();
     let resource = oauth.resource.as_ref()?;
     let parsed = reqwest::Url::parse(resource).ok()?;
     let issuer = oauth.issuer.as_ref()?;
     let issuer_url = reqwest::Url::parse(issuer).ok()?;
+    let testing_oauth = config.app.env.as_str() == "testing" && oauth.test_enabled;
+    let prod_local = crate::config::alpha_web::production_operations_enabled_in(config);
+    let local_mode = (testing_oauth && oauth.local_test_enabled) || prod_local;
 
-    if config.app.env.as_str() != "testing"
-        || !oauth.test_enabled
+    if !(testing_oauth || prod_local)
         || mcp.http != Some(true)
         || mcp.token.as_deref().is_some_and(|s| !s.is_empty())
         || mcp.tokens.as_deref().is_some_and(|s| !s.is_empty())
@@ -30,7 +35,7 @@ pub(crate) fn configured_resource() -> Option<String> {
         || issuer_url.query().is_some()
         || issuer_url.fragment().is_some()
         || issuer.ends_with('/')
-        || (oauth.local_test_enabled && issuer.as_str() != config.app.url.trim_end_matches('/'))
+        || (local_mode && issuer.as_str() != config.app.url.trim_end_matches('/'))
         || parsed.host_str().is_none()
         || parsed.as_str() != resource
         || parsed.scheme() != "https"

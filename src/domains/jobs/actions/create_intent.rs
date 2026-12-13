@@ -45,7 +45,7 @@ pub(crate) async fn execute_with_target(
     let oauth_grant = origin.map(|o| o.grant_id);
     if process {
         laravel::abort_unless(
-            laravel::config().app.env.as_str() == "testing"
+            crate::config::alpha_web::operations_enabled()
                 && target.is_some_and(|t| {
                     t.workspace.requested_capability == "execute"
                         && matches!(t.environment.as_deref(), Some("development" | "testing"))
@@ -57,13 +57,13 @@ pub(crate) async fn execute_with_target(
         &input.operation,
         crate::domains::jobs::dto::intent::Operation::ListDirectory { .. }
     ) {
-        laravel::abort_unless(laravel::config().app.env.as_str() == "testing" && target.is_some(), 404)?;
+        laravel::abort_unless(crate::config::alpha_web::operations_enabled() && target.is_some(), 404)?;
     }
-    // Pending mutation contracts are available only in the isolated
-    // development path. No unscoped legacy submission or dispatch.
+    // Pending mutation contracts are available only when operations are enabled.
+    // No unscoped legacy submission or dispatch.
     if mutation {
         laravel::abort_unless(
-            laravel::config().app.env.as_str() == "testing"
+            crate::config::alpha_web::operations_enabled()
                 && target.is_some_and(|t| {
                     t.workspace.requested_capability == "write"
                         && matches!(t.environment.as_deref(), Some("development" | "testing"))

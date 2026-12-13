@@ -49,6 +49,10 @@ pub async fn admit_mutation(actor: u64, org: &str) -> laravel::Result<String> {
 pub async fn admit_process(actor: u64, org: &str) -> laravel::Result<String> {
     admit_scoped(actor, org, true, false, true).await
 }
+/// Trusted full-capability owner admission (read, write, and process scopes).
+pub async fn admit_full(actor: u64, org: &str) -> laravel::Result<String> {
+    admit_scoped(actor, org, true, true, true).await
+}
 async fn admit_scoped(
     actor: u64,
     org: &str,

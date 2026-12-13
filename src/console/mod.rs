@@ -21,3 +21,6 @@ pub mod managed_transport;
 mod alpha_user;
 
 mod request_quota;
+
+#[cfg(feature = "local-mcp-oauth")]
+mod mcp_owner;

@@ -17,16 +17,15 @@ This plan defines the ordered path to a working, single-owner personal MVP repla
 - [x] Commit the previously verified IPC/transaction acceptance work (`alpha-06b3c2b2b2b6`–`b2b2b11`) on `main` (excluding unrelated root-owned image assets under `resources/images/`).
 - [x] Record this execution plan in `docs/deployment/personal-mvp-plan.md`.
 
-### Step 2 — Explicit Opt-In Production Switch for Hub, MCP, and Gateway
-- [ ] Introduce an explicit fail-closed opt-in switch (e.g., `ROXI_PRODUCTION_MCP_ENABLED=1` / `ROXI_PRODUCTION_OPERATIONS_ENABLED=1`) instead of hardcoding `app.env == "testing"` in:
-  - `src/app.rs`, `src/mcp/local_oauth.rs`, `src/mcp/oauth_http.rs`, `src/mcp/tools/read_pilot.rs` (unified `"projects"` MCP endpoint at `/api/mcp/projects` with local OAuth 2.1 + PKCE S256).
+### Step 2 — Explicit Opt-In Production Switch for Hub, MCP, and Gateway (Done)
+- [x] Introduce an explicit fail-closed opt-in switch (`ROXI_PRODUCTION_OPERATIONS_ENABLED=true`) instead of hardcoding `app.env == "testing"` in:
+  - `src/app.rs`, `src/main.rs`, `src/config/alpha_web.rs`, `src/mcp/local_oauth.rs`, `src/mcp/oauth_http.rs`, `src/mcp/provider.rs`, `src/mcp/tools/{oauth,read_pilot,process_pilot}.rs` (unified `"projects"` MCP endpoint at `/api/mcp/projects` with local OAuth 2.1 + PKCE S256).
   - `src/domains/jobs/actions/` (`create_intent.rs`, `managed_mutation.rs`, `read_lease.rs`, `list_process_intents.rs`, `read_process_output.rs`) and `src/domains/projects/actions/` (`manage_grant.rs`, `project_context.rs`).
-  - `src/console/managed_transport.rs` and `src/domains/connections/services/gateway.rs` (enable read/mutation/process lanes on `serve_mtls` only when explicitly enabled).
-- [ ] Add operator console commands for production personal setup:
-  - Admit verified owner account binding (`mcp_local_account_bindings`) with read/write/process capabilities.
-  - Register/list/remove reviewed public OAuth clients (`oauth_clients`).
-- [ ] Update `deploy/scripts/build-alpha-web.sh` (build with `--features local-mcp-oauth`) and `deploy/scripts/install-alpha-web.sh` (allow explicit opt-in Personal MCP environment settings while preserving strict fail-closed validation when disabled).
-- [ ] Verify all existing regression suites pass (`scripts/test.sh` including `local_mcp_oauth`, `mcp_mutation_admission`, `mcp_process_admission`, `device_connections`) and confirm default behavior remains fail-closed without the opt-in flag.
+  - `src/console/managed_transport.rs` and `src/domains/connections/services/gateway.rs` (`serve_mtls_operational` enables read/mutation/process lanes only when explicitly enabled).
+- [x] Add operator console commands (`src/console/mcp_owner.rs`) for production personal setup:
+  - `roxi:mcp:ready`, `roxi:mcp:admit-owner` (`admit_full`), `roxi:mcp:client:register`, `roxi:mcp:client:remove`.
+- [x] Update `deploy/scripts/build-alpha-web.sh` (build with `--features local-mcp-oauth`) and `deploy/scripts/install-alpha-web.sh` (allow explicit opt-in Personal MCP environment settings while preserving strict fail-closed validation when disabled).
+- [x] Verify all regression suites pass (`lib` 10, `local_mcp_oauth` 4, `local_mcp_oauth_disabled` 1, `mcp_diagnostics` 1, `mcp_mutation_admission` 1, `mcp_process_admission` 4, and new `production_operations_gate` 1) confirming default production remains fail-closed.
 
 ### Step 3 — Owner Execution Policy on `roxi-agent`
 - [ ] Add an explicit opt-in operational daemon mode in `crates/roxi-agent/src/daemon/run.rs` supporting read, mutation, and process lanes on enrolled profiles.

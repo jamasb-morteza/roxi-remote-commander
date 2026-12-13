@@ -6,7 +6,9 @@ use crate::{
 use laravel::prelude::*;
 
 pub fn selected() -> bool {
-    laravel::config().section::<McpOAuth>().test_enabled
+    let config = laravel::config();
+    (config.app.env.as_str() == "testing" && config.section::<McpOAuth>().test_enabled)
+        || crate::config::alpha_web::production_operations_enabled_in(&config)
 }
 fn settings() -> Option<Settings> {
     let config = laravel::config();
@@ -16,7 +18,9 @@ fn settings() -> Option<Settings> {
 }
 pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
     #[cfg(feature = "local-mcp-oauth")]
-    if laravel::config().section::<McpOAuth>().local_test_enabled {
+    if laravel::config().section::<McpOAuth>().local_test_enabled
+        || crate::config::alpha_web::production_operations_enabled()
+    {
         return crate::mcp::local_oauth::authenticate(token).await;
     }
     let settings = settings()?;
@@ -30,7 +34,9 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
 }
 pub async fn principal(ability: &str) -> laravel::Result<Principal> {
     #[cfg(feature = "local-mcp-oauth")]
-    if laravel::config().section::<McpOAuth>().local_test_enabled {
+    if laravel::config().section::<McpOAuth>().local_test_enabled
+        || crate::config::alpha_web::production_operations_enabled()
+    {
         return crate::mcp::local_oauth::principal(ability).await;
     }
     let settings = settings().or_abort(404)?;

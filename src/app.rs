@@ -48,6 +48,20 @@ pub fn configure() -> ApplicationBuilder {
     builder
 }
 
+pub fn configure_runtime() -> ApplicationBuilder {
+    let builder = configure();
+    #[cfg(feature = "local-mcp-oauth")]
+    if crate::config::alpha_web::env_production_operations_enabled() {
+        return configure_production_local_oauth(builder);
+    }
+    builder
+}
+
+#[cfg(feature = "local-mcp-oauth")]
+pub fn configure_production_local_oauth(builder: ApplicationBuilder) -> ApplicationBuilder {
+    crate::mcp::local_oauth::configure(builder).with_envs([("MCP_HTTP", "true"), ("MCP_ALLOW_WRITES", "true")])
+}
+
 pub fn create() -> Application {
     configure().create()
 }

@@ -34,7 +34,7 @@ pub async fn execute(
     cursor: usize,
     max_bytes: usize,
 ) -> laravel::Result<OutputPage> {
-    laravel::abort_unless(laravel::config().app.env.as_str() == "testing", 404)?;
+    laravel::abort_unless(crate::config::alpha_web::operations_enabled(), 404)?;
     laravel::abort_unless((4..=MAX_PAGE).contains(&max_bytes) && cursor <= MAX_OUTPUT, 422)?;
     let result = get_project_job::process_result(actor, org, project, id).await?;
     let state = result.status.state;

@@ -28,14 +28,28 @@ async fn serve_managed_transport(console: &mut Console) -> laravel::Result<()> {
     laravel::abort_if(https == wss, 422)?;
     let http_listener = TcpListener::bind(https).await.map_err(|_| laravel::abort(500))?;
     let wss_listener = TcpListener::bind(wss).await.map_err(|_| laravel::abort(500))?;
+    let operational = crate::config::alpha_web::production_operations_enabled();
     console.line(format!(
-        "Managed certificate HTTPS: {https}; mTLS WebSocket: {wss}; remote execution disabled"
+        "Managed certificate HTTPS: {https}; mTLS WebSocket: {wss}; remote execution {}",
+        if operational {
+            "enabled (explicit opt-in)"
+        } else {
+            "disabled"
+        }
     ));
     let roots = issuer.roots();
-    tokio::try_join!(
-        issuer_http::serve(http_listener, issuer, chain, key),
-        gateway::serve_mtls(wss_listener, roots, wss_chain, wss_key)
-    )
-    .map_err(|_| laravel::abort(500))?;
+    if operational {
+        tokio::try_join!(
+            issuer_http::serve(http_listener, issuer, chain, key),
+            gateway::serve_mtls_operational(wss_listener, roots, wss_chain, wss_key)
+        )
+        .map_err(|_| laravel::abort(500))?;
+    } else {
+        tokio::try_join!(
+            issuer_http::serve(http_listener, issuer, chain, key),
+            gateway::serve_mtls(wss_listener, roots, wss_chain, wss_key)
+        )
+        .map_err(|_| laravel::abort(500))?;
+    }
     Ok(())
 }

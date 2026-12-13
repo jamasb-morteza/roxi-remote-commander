@@ -8,7 +8,7 @@ output="${1:-$root/storage/local/alpha-web-build}"
 mkdir -p "$output/public" "$output/resources"
 npm run types:check
 npm run build -- --outDir "$output/public/build" --emptyOutDir
-cargo build --release --locked --features mcp-for-laravel-rust -j 2
+cargo build --release --locked --features local-mcp-oauth -j 2
 install -m 0755 target/release/roxi-remote-commander "$output/roxi-remote-commander"
 install -m 0644 public/favicon.ico "$output/public/favicon.ico"
 cp -R resources/views "$output/resources/"

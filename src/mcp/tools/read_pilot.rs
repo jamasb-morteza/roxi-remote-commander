@@ -185,21 +185,21 @@ fn job_base(name: &str, description: &str) -> ::mcp::Tool {
 }
 pub fn register() {
     ::mcp::authenticate_with(authenticate);
-    register_tools(false);
+    register_tools(false, false);
 }
 pub fn register_oauth() {
+    let local_enabled = local_process_interaction_enabled();
+    register_oauth_with_local(local_enabled);
+}
+pub(crate) fn register_oauth_with_local(local_enabled: bool) {
     ::mcp::authenticate_with(super::oauth::authenticate);
-    #[cfg(feature = "local-mcp-oauth")]
-    let mutation = crate::mcp::local_oauth::enabled();
-    #[cfg(not(feature = "local-mcp-oauth"))]
-    let mutation = false;
-    register_tools(mutation);
-    if mutation {
+    register_tools(local_enabled, local_enabled);
+    if local_enabled {
         super::mutation_pilot::register_tools();
-        super::process_pilot::register_tools();
+        super::process_pilot::register_tools_with_local(true);
     }
 }
-fn register_tools(mutation: bool) {
+fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         base(
             "list_projects",
@@ -358,7 +358,7 @@ fn register_tools(mutation: bool) {
             "list_processes",
             "read_process_output",
         ]);
-        if local_process_interaction_enabled() {
+        if local_interaction {
             tools.extend(["interact_process", "interact_with_process", "kill_process"]);
         }
     }

@@ -76,8 +76,12 @@ struct KillInput {
 }
 
 pub(super) fn register_tools() {
+    register_tools_with_local(read_pilot::local_process_interaction_enabled());
+}
+
+pub(super) fn register_tools_with_local(local_enabled: bool) {
     #[cfg(feature = "local-mcp-oauth")]
-    if crate::mcp::local_oauth::enabled() {
+    if local_enabled {
         ::mcp::register(::mcp::Tool::new("kill_process","Request stop of your own approved hold, manifest-check or executable job after GO. Uses the job UUID, never a host PID. Request acceptance does not prove termination.")
             .text("organization_id","Organization UUID").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
             .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
@@ -99,7 +103,7 @@ pub(super) fn register_tools() {
         }
     }
 
-    let recipes = if cfg!(feature = "local-mcp-oauth") && read_pilot::local_process_interaction_enabled() {
+    let recipes = if cfg!(feature = "local-mcp-oauth") && local_enabled {
         json!([
             "workspace_probe_v1",
             "workspace_probe_hold_v1",

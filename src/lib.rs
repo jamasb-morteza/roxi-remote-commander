@@ -13,4 +13,6 @@ pub mod routes;
 pub mod seeders;
 pub mod testing;
 
-pub use app::{configure, create};
+#[cfg(feature = "local-mcp-oauth")]
+pub use app::configure_production_local_oauth;
+pub use app::{configure, configure_runtime, create};

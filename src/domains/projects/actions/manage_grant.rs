@@ -14,7 +14,7 @@ pub async fn set(
     let target = target_user(user)?;
     laravel::abort_unless(matches!(capability, "read" | "execute" | "write"), 422)?;
     if capability == "write" {
-        laravel::abort_unless(laravel::config().app.env.as_str() == "testing", 404)?;
+        laravel::abort_unless(crate::config::alpha_web::operations_enabled(), 404)?;
     }
     let owner = crate::domains::projects::policies::project::role(actor, org, project).await?;
     laravel::abort_unless(owner == "owner", 404)?;

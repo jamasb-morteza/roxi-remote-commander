@@ -42,10 +42,27 @@ valid_release() { [[ "$1" =~ ^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$ ]] || fail "Inval
 assert_env() {
     [[ -f "$ENV_FILE" && ! -L "$ENV_FILE" && "$(stat -c '%U:%G:%a' "$ENV_FILE")" == root:root:600 ]] || fail "Unsafe environment file."
     ! grep -Ev '^[[:space:]]*(#|$)' "$ENV_FILE" | grep -E 'REPLACE_WITH|URL_ENCODED_PASSWORD|^(DB_WRITE_URL|DB_READ_HOSTS|LARAVEL_CLOUD|SESSION_DOMAIN|SESSION_CONNECTION|DB_QUEUE_CONNECTION|DB_QUEUE_FAILED_CONNECTION|DB_CACHE_CONNECTION|DB_CACHE_LOCK_CONNECTION|APP_BASE_PATH)=' >/dev/null || fail "Replace placeholders and remove routing overrides."
-    for pair in APP_ENV=production APP_DEBUG=false APP_URL=https://commander.roxivia.ir DB_CONNECTION=postgres SESSION_DRIVER=database SESSION_ENCRYPT=true SESSION_SECURE_COOKIE=true SESSION_SAME_SITE=lax SESSION_COOKIE=roxi_commander_prod_session CACHE_STORE=database QUEUE_CONNECTION=database MCP_HTTP=false MCP_ALLOW_WRITES=false ROXI_MANAGED_TRANSPORT_ENABLED=0 ROXI_WEB_TRUSTED_PROXY=192.168.50.47 ROXI_WEB_TRUSTED_HOST=commander.roxivia.ir; do
+    for pair in APP_ENV=production APP_DEBUG=false DB_CONNECTION=postgres SESSION_DRIVER=database SESSION_ENCRYPT=true SESSION_SECURE_COOKIE=true SESSION_SAME_SITE=lax SESSION_COOKIE=roxi_commander_prod_session CACHE_STORE=database QUEUE_CONNECTION=database ROXI_MANAGED_TRANSPORT_ENABLED=0 ROXI_WEB_TRUSTED_PROXY=192.168.50.47 ROXI_WEB_TRUSTED_HOST=commander.roxivia.ir; do
         grep -Fxq "$pair" "$ENV_FILE" || fail "Required setting missing: ${pair%%=*}"
         [[ "$(grep -c "^${pair%%=*}=" "$ENV_FILE")" == 1 ]] || fail "Duplicate setting: ${pair%%=*}"
     done
+    local origin="https://$(sed -n 's/^ROXI_WEB_TRUSTED_HOST=//p' "$ENV_FILE")"
+    grep -Fxq "APP_URL=$origin" "$ENV_FILE" || fail "Required setting missing: APP_URL"
+    [[ "$(grep -c '^APP_URL=' "$ENV_FILE")" == 1 ]] || fail "Duplicate setting: APP_URL"
+    [[ "$(grep -c '^ROXI_PRODUCTION_OPERATIONS_ENABLED=' "$ENV_FILE" || true)" -le 1 ]] || fail "Duplicate production operations policy."
+    if grep -Fxq 'ROXI_PRODUCTION_OPERATIONS_ENABLED=true' "$ENV_FILE"; then
+        grep -Fxq 'ROXI_WEB_LOCAL_AUTH=true' "$ENV_FILE" || fail "Production MCP requires local authentication."
+        for pair in MCP_HTTP=true MCP_ALLOW_WRITES=true MCP_PATH=/mcp "MCP_AUTHORIZATION_SERVERS=$origin" "ROXI_MCP_OAUTH_ISSUER=$origin" "ROXI_MCP_OAUTH_RESOURCE=${origin}/api/mcp/projects"; do
+            grep -Fxq "$pair" "$ENV_FILE" || fail "Required MCP setting missing: ${pair%%=*}"
+            [[ "$(grep -c "^${pair%%=*}=" "$ENV_FILE")" == 1 ]] || fail "Duplicate MCP setting: ${pair%%=*}"
+        done
+        ! grep -Eq '^MCP_TOKENS?=.+' "$ENV_FILE" || fail "Static MCP tokens are forbidden when OAuth is enabled."
+    else
+        for pair in MCP_HTTP=false MCP_ALLOW_WRITES=false; do
+            grep -Fxq "$pair" "$ENV_FILE" || fail "Required setting missing: ${pair%%=*}"
+            [[ "$(grep -c "^${pair%%=*}=" "$ENV_FILE")" == 1 ]] || fail "Duplicate setting: ${pair%%=*}"
+        done
+    fi
     [[ "$(grep -c '^APP_KEY=' "$ENV_FILE")" == 1 && "$(grep -c '^DATABASE_URL=' "$ENV_FILE")" == 1 ]] || fail "Duplicate or missing key/DB URL."
     local key url
     key="$(sed -n 's/^APP_KEY=base64://p' "$ENV_FILE")"
@@ -99,6 +116,9 @@ release_ready() {
     fi
     if grep -Fxq 'ROXI_WEB_ENROLLMENT_ENABLED=true' "$ENV_FILE"; then
         run_console "$path" roxi:enrollment-bootstrap-ready || return 1
+    fi
+    if grep -Fxq 'ROXI_PRODUCTION_OPERATIONS_ENABLED=true' "$ENV_FILE"; then
+        run_console "$path" roxi:mcp:ready || return 1
     fi
     migration_status_current "$path"
 }
@@ -210,11 +230,11 @@ case "$mode" in
         assert_env
         [[ -L "$BASE/current" && -x "$BASE/current/roxi-remote-commander" ]] || fail "No active release."
         case "$1" in
-            roxi:user:create|roxi:user:approve-local|roxi:user:verify|roxi:user:admin|roxi:quota:set)
+            roxi:user:create|roxi:user:approve-local|roxi:user:verify|roxi:user:admin|roxi:quota:set|roxi:mcp:admit-owner|roxi:mcp:client:register|roxi:mcp:client:remove)
                 [[ $# -eq 1 && -t 0 && -t 1 ]] || fail "Interactive terminal required."
                 exec systemd-run --quiet --wait --pty --collect --property=User=roxi_commander_web --property=Group=roxi_commander_web --property=WorkingDirectory="$BASE/current" --property=EnvironmentFile="$ENV_FILE" --property=UMask=0077 "$BASE/current/roxi-remote-commander" "$@"
                 ;;
-            migrate:status|roxi:queue-probe|queue:failed|schedule:list) run_console "$BASE/current" "$@" ;;
+            migrate:status|roxi:queue-probe|queue:failed|schedule:list|roxi:mcp:ready) run_console "$BASE/current" "$@" ;;
             *) fail "Command is not in the operator allowlist." ;;
         esac
         ;;

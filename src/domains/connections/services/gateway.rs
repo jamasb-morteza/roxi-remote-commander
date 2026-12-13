@@ -146,6 +146,28 @@ pub async fn serve_mtls(
     serve_mtls_inner(listener, roots, server_chain, server_key, false, false, false, None).await
 }
 
+/// Explicit opt-in production operational gateway (read, mutation, and process lanes).
+pub async fn serve_mtls_operational(
+    listener: TcpListener,
+    roots: rustls::RootCertStore,
+    server_chain: Vec<CertificateDer<'static>>,
+    server_key: PrivateKeyDer<'static>,
+) -> io::Result<()> {
+    if !(crate::config::managed_transport::production_enabled()
+        && crate::config::alpha_web::production_operations_enabled())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "production operations disabled",
+        ));
+    }
+    #[cfg(feature = "local-mcp-oauth")]
+    let process = crate::mcp::local_oauth::enabled();
+    #[cfg(not(feature = "local-mcp-oauth"))]
+    let process = false;
+    serve_mtls_inner(listener, roots, server_chain, server_key, true, true, process, None).await
+}
+
 /// Explicit test-only listener. Production does not advertise the read lane.
 pub async fn serve_mtls_read_pilot(
     listener: TcpListener,
@@ -569,7 +591,7 @@ async fn run_session(
             if !fence.is_online(Instant::now()){return "timeout";}
             #[cfg(feature="local-mcp-oauth")]
             if let Some(peer)=_process_peer {
-                use crate::domains::jobs::dto::managed_process::{Request,Reply,Outcome};
+                use crate::domains::jobs::dto::managed_process::{Request,Reply};
                 if let Ok(req)=serde_json::from_str::<Request>(&text) {
                     if req.session_id!=session_id || req.generation!=generation || req.request_id.is_nil()
                         || read_sequence.checked_add(1)!=Some(req.sequence) || fence.last_sequence()==0 {

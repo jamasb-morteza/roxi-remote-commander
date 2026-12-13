@@ -16,11 +16,14 @@ use laravel_rust_oauth::{Client, ClientKind, OAuthServiceProvider};
 laravel::db::migrations!(fn local_migrations = "database/local_mcp_oauth_migrations");
 
 pub fn enabled() -> bool {
-    let config = laravel::config();
-    config.app.env.as_str() == "testing"
-        && config.section::<McpOAuth>().local_test_enabled
-        && config.section::<McpOAuth>().test_enabled
-        && super::oauth_http::configured_resource().is_some()
+    enabled_in(&laravel::config())
+}
+
+pub fn enabled_in(config: &laravel::config::Config) -> bool {
+    let oauth = config.section::<McpOAuth>();
+    let testing_local = config.app.env.as_str() == "testing" && oauth.local_test_enabled && oauth.test_enabled;
+    let prod_local = crate::config::alpha_web::production_operations_enabled_in(config);
+    (testing_local || prod_local) && super::oauth_http::configured_resource_in(config).is_some()
 }
 pub fn resource() -> String {
     crate::mcp::oauth_http::configured_resource().unwrap_or_default()
