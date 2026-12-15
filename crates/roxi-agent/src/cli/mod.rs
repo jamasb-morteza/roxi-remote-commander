@@ -1,4 +1,4 @@
-//! Friendly, interactive, graphical CLI for `roxi` (and `roxi-agent` short commands).
+//! Friendly, interactive, graphical CLI for `roxicommander` (and `roxi-agent` short commands).
 //! Designed so non-technical users can connect a computer, allow folders without UUIDs,
 //! and manage the background worker with simple Enter defaults.
 pub mod ui;
@@ -389,7 +389,7 @@ fn format_permissions(policy: &OwnerPolicy) -> String {
     }
 }
 
-/// Entry point for short, human-friendly commands (`roxi` or `roxi-agent <short-cmd>`).
+/// Entry point for short, human-friendly commands (`roxicommander` or `roxi-agent <short-cmd>`).
 /// Returns `Ok(true)` if the command was handled, `Ok(false)` to fall through to legacy CLI.
 pub async fn try_dispatch(args: &[String]) -> Result<bool> {
     let mut dir_override: Option<PathBuf> = None;
@@ -704,7 +704,7 @@ async fn cmd_setup(dir: &Path, url_arg: Option<&str>) -> Result<()> {
                 }
                 sp.finish_ok("Background worker service enabled & running").await;
             } else {
-                sp.finish_warn("Could not start systemd user service automatically. Run: roxi run")
+                sp.finish_warn("Could not start systemd user service automatically. Run: roxicommander run")
                     .await;
             }
         }
@@ -713,7 +713,7 @@ async fn cmd_setup(dir: &Path, url_arg: Option<&str>) -> Result<()> {
         if wait_until_online(dir, id, 12).await {
             sp.finish_ok(&format!("Connected! \"{label}\" is now Online")).await;
         } else {
-            sp.finish_warn("Worker started — still connecting in the background. Check with: roxi status")
+            sp.finish_warn("Worker started — still connecting in the background. Check with: roxicommander status")
                 .await;
         }
     } else {
@@ -721,7 +721,7 @@ async fn cmd_setup(dir: &Path, url_arg: Option<&str>) -> Result<()> {
         if let Ok(s) = Store::open(dir) {
             let _ = s.set_enabled(id, true);
         }
-        ui::warn("systemd user session not detected; start the worker manually with: roxi run");
+        ui::warn("systemd user session not detected; start the worker manually with: roxicommander run");
     }
 
     println!();
@@ -729,9 +729,9 @@ async fn cmd_setup(dir: &Path, url_arg: Option<&str>) -> Result<()> {
         "All set! Next step",
         &[
             format!("1. Open {} and add a folder to a project.", ui::cyan(&origin)),
-            format!("2. Come back here and run:  {}", ui::bold_green("roxi allow")),
+            format!("2. Come back here and run:  {}", ui::bold_green("roxicommander allow")),
             String::new(),
-            ui::dim("Check status anytime with: roxi status"),
+            ui::dim("Check status anytime with: roxicommander status"),
         ],
     );
     println!();
@@ -761,7 +761,9 @@ async fn cmd_allow(dir: &Path) -> Result<()> {
             cmd_start(dir).await?;
             profiles = load_profiles(dir).await?;
         } else {
-            ui::info("Start the worker with `roxi start` (or `roxi run`), then run `roxi allow` again.");
+            ui::info(
+                "Start the worker with `roxicommander start` (or `roxicommander run`), then run `roxicommander allow` again.",
+            );
             return Ok(());
         }
     }
@@ -771,7 +773,7 @@ async fn cmd_allow(dir: &Path) -> Result<()> {
     if profile.state != Some(State::Online) {
         let sp = ui::Spinner::start("Waiting for computer to come online…");
         if !wait_until_online(dir, profile.id, 10).await {
-            sp.finish_err("Computer is offline. Check network or run `roxi logs`.")
+            sp.finish_err("Computer is offline. Check network or run `roxicommander logs`.")
                 .await;
             return Err(Error::Transport);
         }
@@ -830,7 +832,7 @@ async fn cmd_allow(dir: &Path) -> Result<()> {
                     ui::cyan(&profile.origin),
                     ui::bold("+ Add folder")
                 ),
-                format!("Then run {} again.", ui::bold_green("roxi allow")),
+                format!("Then run {} again.", ui::bold_green("roxicommander allow")),
             ],
         );
         println!();
@@ -974,7 +976,11 @@ async fn cmd_status(dir: &Path) -> Result<()> {
     } else if daemon_is_reachable(dir) {
         format!("{} {}", ui::bold_green("● Running"), ui::dim("(foreground)"))
     } else {
-        format!("{} {}", ui::bold_yellow("○ Stopped"), ui::dim("— run `roxi start`"))
+        format!(
+            "{} {}",
+            ui::bold_yellow("○ Stopped"),
+            ui::dim("— run `roxicommander start`")
+        )
     };
 
     let profiles = load_profiles(dir).await?;
@@ -991,7 +997,7 @@ async fn cmd_status(dir: &Path) -> Result<()> {
     if profiles.is_empty() {
         ui::info(&format!(
             "No computer connected yet. Run {} to get started.",
-            ui::bold_green("roxi setup")
+            ui::bold_green("roxicommander setup")
         ));
         println!();
         return Ok(());
@@ -1019,7 +1025,7 @@ async fn cmd_status(dir: &Path) -> Result<()> {
             lines.push(format!(
                 "Folders:      {}  {}",
                 ui::yellow("None allowed yet"),
-                ui::dim("(run `roxi allow`)")
+                ui::dim("(run `roxicommander allow`)")
             ));
         } else {
             lines.push(format!("Allowed folders ({}):", p.policy.workspaces.len()));
@@ -1053,7 +1059,7 @@ async fn cmd_start(dir: &Path) -> Result<()> {
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
-        sp.finish_err("Failed to start roxi-agent.service. Check `roxi logs`.")
+        sp.finish_err("Failed to start roxi-agent.service. Check `roxicommander logs`.")
             .await;
         return Err(Error::Transport);
     }
@@ -1098,7 +1104,7 @@ async fn cmd_stop() -> Result<()> {
 async fn cmd_restart(dir: &Path) -> Result<()> {
     ensure_state_dir(dir)?;
     if !systemd_available() {
-        ui::warn("systemd --user is not available. Run `roxi run` instead.");
+        ui::warn("systemd --user is not available. Run `roxicommander run` instead.");
         return Ok(());
     }
     ensure_personal_systemd_unit(dir)?;
@@ -1156,25 +1162,31 @@ fn cmd_help() {
     ui::card(
         "Quick Commands",
         &[
-            format!("{}          Open interactive menu", ui::bold_cyan("roxi")),
+            format!("{}          Open interactive menu", ui::bold_cyan("roxicommander")),
             format!(
                 "{}    Connect this computer in 3 easy steps",
-                ui::bold_cyan("roxi setup")
+                ui::bold_cyan("roxicommander setup")
             ),
             format!(
                 "{}    Approve folders from the web panel (no UUIDs)",
-                ui::bold_cyan("roxi allow")
+                ui::bold_cyan("roxicommander allow")
             ),
-            format!("{}   Show connection, worker & folders", ui::bold_cyan("roxi status")),
-            format!("{}    Start background worker", ui::bold_cyan("roxi start")),
-            format!("{}     Stop background worker", ui::bold_cyan("roxi stop")),
-            format!("{}  Restart background worker", ui::bold_cyan("roxi restart")),
-            format!("{}     Watch live worker logs", ui::bold_cyan("roxi logs")),
+            format!(
+                "{}   Show connection, worker & folders",
+                ui::bold_cyan("roxicommander status")
+            ),
+            format!("{}    Start background worker", ui::bold_cyan("roxicommander start")),
+            format!("{}     Stop background worker", ui::bold_cyan("roxicommander stop")),
+            format!("{}  Restart background worker", ui::bold_cyan("roxicommander restart")),
+            format!("{}     Watch live worker logs", ui::bold_cyan("roxicommander logs")),
             format!(
                 "{}      Run worker directly in this terminal",
-                ui::bold_cyan("roxi run")
+                ui::bold_cyan("roxicommander run")
             ),
-            format!("{} Remove an allowed folder locally", ui::bold_cyan("roxi disallow")),
+            format!(
+                "{} Remove an allowed folder locally",
+                ui::bold_cyan("roxicommander disallow")
+            ),
         ],
     );
     println!(

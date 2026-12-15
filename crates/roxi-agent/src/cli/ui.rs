@@ -1,4 +1,4 @@
-//! Terminal UI primitives for the interactive `roxi` CLI.
+//! Terminal UI primitives for the interactive `roxicommander` CLI.
 //! Zero external TUI crates: pure ANSI + rounded Unicode boxes + raw-mode arrow navigation.
 use std::{
     io::{self, BufRead, Read, Write},

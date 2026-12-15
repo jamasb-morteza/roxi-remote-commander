@@ -1328,11 +1328,13 @@ export default function Project({
                     {setupBinding && (
                         <div className="space-y-4">
                             <div className="flex items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/[0.04] px-4 py-3">
-                                <code className="font-mono text-base font-semibold tracking-tight">roxi allow</code>
+                                <code className="font-mono text-base font-semibold tracking-tight">
+                                    roxicommander allow
+                                </code>
                                 <CopyButton
-                                    value="roxi allow"
+                                    value="roxicommander allow"
                                     label="Copy"
-                                    toastMessage="Copied `roxi allow`"
+                                    toastMessage="Copied `roxicommander allow`"
                                 />
                             </div>
 
@@ -1342,6 +1344,16 @@ export default function Project({
                                 </div>
                                 <div className="break-all font-mono">{setupBinding.binding.requested_root}</div>
                             </div>
+
+                            <p className="text-xs text-muted-foreground leading-relaxed">
+                                Need to install or update <code className="rounded bg-muted px-1 font-mono">roxicommander</code>{' '}
+                                on that computer first? Run:{' '}
+                                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
+                                    curl -fsSL{' '}
+                                    {typeof window !== 'undefined' ? window.location.origin : 'https://commander.roxivia.ir'}
+                                    /commander/install | bash
+                                </code>
+                            </p>
 
                             <Collapsible>
                                 <CollapsibleTrigger className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors">

@@ -6,12 +6,27 @@ use laravel::http::middleware::PreventRequestForgery;
 use laravel::prelude::*;
 
 use crate::domains::{identity::http::handlers::sessions, organizations::http::handlers::organizations};
-use crate::http::handlers::welcome;
+use crate::http::handlers::{agent_download, welcome};
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::http::middleware::Throttle;
 
 pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
+    route
+        .get("/commander/install", agent_download::install_script)
+        .middleware(Throttle::per_minute(30).bucket("agent-download"));
+    route
+        .get("/install.sh", agent_download::install_script)
+        .middleware(Throttle::per_minute(30).bucket("agent-download"));
+    route
+        .get("/downloads/roxicommander-linux-x86_64", agent_download::agent_binary)
+        .middleware(Throttle::per_minute(15).bucket("agent-download"));
+    route
+        .get(
+            "/downloads/roxicommander-linux-x86_64.sha256",
+            agent_download::agent_checksum,
+        )
+        .middleware(Throttle::per_minute(30).bucket("agent-download"));
     route.middleware(RedirectIfAuthenticated).group(|route| {
         route.get("/login", sessions::show_login);
         route

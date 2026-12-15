@@ -118,6 +118,7 @@ export default function Organization({
     const base = '/organizations/' + organization.id;
 
     const origin = typeof window !== 'undefined' ? window.location.origin : '<SERVER_ORIGIN>';
+    const installCmd = `curl -fsSL ${origin}/commander/install | bash`;
     const cleanLabel = (deviceLabel.trim() || 'my-computer').replace(/"/g, '');
     const connectCmd = `roxi-agent connect ~/.local/state/roxi-agent ${origin} "${cleanLabel}"`;
 
@@ -957,15 +958,30 @@ export default function Organization({
                                 <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
                                     1
                                 </span>
-                                Run this interactive command on your computer
+                                Install &amp; start setup on a new Linux computer (1 command)
                             </div>
-                            <div className="flex items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/[0.04] px-4 py-3">
-                                <code className="font-mono text-base font-semibold tracking-tight">roxi setup</code>
-                                <CopyButton value="roxi setup" label="Copy" toastMessage="Copied `roxi setup`" />
+                            <div className="rounded-xl border border-primary/25 bg-primary/[0.04] p-3.5 space-y-2.5">
+                                <code className="block break-all font-mono text-xs sm:text-sm font-semibold leading-relaxed text-foreground">
+                                    {installCmd}
+                                </code>
+                                <CopyButton
+                                    value={installCmd}
+                                    label="Copy install command"
+                                    toastMessage="Install command copied"
+                                />
                             </div>
                             <p className="text-xs text-muted-foreground leading-relaxed pl-7">
-                                Press <strong>Enter</strong> to accept the automatic defaults (server URL, computer
-                                name, and personal access mode). It will open your browser automatically.
+                                Downloads the verified <code className="rounded bg-muted px-1 font-mono">roxicommander</code>{' '}
+                                CLI, checks SHA-256, installs it to <code className="rounded bg-muted px-1 font-mono">~/.local/bin</code>,
+                                and launches the interactive setup wizard automatically. Just press <strong>Enter</strong>{' '}
+                                to accept defaults.
+                            </p>
+                            <p className="text-xs text-muted-foreground leading-relaxed pl-7">
+                                Already installed? Just run{' '}
+                                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
+                                    roxicommander setup
+                                </code>
+                                .
                             </p>
                         </div>
 
@@ -992,7 +1008,7 @@ export default function Organization({
                             <p className="text-xs text-muted-foreground leading-relaxed pl-7">
                                 Add a folder inside any project here, then run{' '}
                                 <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
-                                    roxi allow
+                                    roxicommander allow
                                 </code>{' '}
                                 on your computer and press Enter.
                             </p>

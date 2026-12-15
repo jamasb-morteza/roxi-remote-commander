@@ -62,7 +62,7 @@ install -m 0755 "$source_bin" "$staged_bin"
 [[ "$(sha256sum "$staged_bin" | cut -d' ' -f1)" == "${expected,,}" ]] || fail "Staged binary checksum mismatch."
 install -m 0644 "$ROOT/deploy/systemd/roxi-agent.service" "$staged_unit"
 mv -T -- "$staged_bin" "$bin_dir/roxi-agent"
-ln -sfn roxi-agent "$bin_dir/roxi"
+ln -sfn roxi-agent "$bin_dir/roxicommander"
 mv -T -- "$staged_unit" "$unit_dir/roxi-agent.service"
 if "$start"; then
     systemctl --user daemon-reload || fail "Cannot reach user systemd manager."
@@ -70,8 +70,8 @@ if "$start"; then
     systemctl --user enable --now roxi-agent.service
     systemctl --user is-active --quiet roxi-agent.service || fail "Service did not start."
 else
-    echo "Installed without starting. Run: roxi start"
+    echo "Installed without starting. Run: roxicommander start"
 fi
-printf 'Agent installed: %s (shortcut: %s)\nState: %s\n' "$bin_dir/roxi-agent" "$bin_dir/roxi" "$state_dir"
-printf 'Quick setup: roxi setup\n'
-printf 'Allow folders: roxi allow\n'
+printf 'Agent installed: %s (command: %s)\nState: %s\n' "$bin_dir/roxi-agent" "$bin_dir/roxicommander" "$state_dir"
+printf 'Quick setup: roxicommander setup\n'
+printf 'Allow folders: roxicommander allow\n'
