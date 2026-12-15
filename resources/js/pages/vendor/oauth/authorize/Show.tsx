@@ -38,7 +38,13 @@ export default function Show({ consent }: { consent: Consent }) {
                         <span>{s.label}{!s.available && ' (unavailable)'}</span>
                     </label>)}
                     {Object.entries(form.errors).map(([field, error]) => <p role="alert" key={field} className="text-sm text-destructive">{error}</p>)}
-                    <Button className="w-full" disabled={!localMcpOrganization || !form.data.scopes.includes('projects.read') || form.processing}>Allow selected access</Button>
+                    <Button
+                        type="submit"
+                        className="w-full"
+                        disabled={!localMcpOrganization || !form.data.scopes.includes('projects.read') || form.processing}
+                    >
+                        {form.processing ? 'Authorizing…' : 'Allow selected access'}
+                    </Button>
                     <Button className="w-full" type="button" variant="outline" disabled={form.processing} onClick={() => router.delete(consent.deny, { data: { authorization: consent.authorization } })}>Deny</Button>
                 </form>
             </CardContent>
