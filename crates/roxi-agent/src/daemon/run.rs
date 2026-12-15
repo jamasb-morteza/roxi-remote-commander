@@ -271,10 +271,37 @@ async fn apply_control(
     use super::control::Request;
     match request {
         Request::Status => Ok(None),
+        Request::ProfileDetails => {
+            let details: Vec<super::control::ProfileDetail> = store
+                .profile_ids()?
+                .into_iter()
+                .filter_map(|id| {
+                    let p = store.load(id).ok()?;
+                    let enabled = store.enabled(id).ok()?;
+                    let cert_not_after = store.tls_expiry(id).ok().flatten().map(|e| e.not_after);
+                    let policy = store.owner_policy(id).unwrap_or_default();
+                    Some(super::control::ProfileDetail {
+                        id,
+                        label: p.label,
+                        origin: p.origin,
+                        enabled,
+                        state: sup.state(id),
+                        cert_not_after,
+                        policy,
+                    })
+                })
+                .collect();
+            Ok(Some(serde_json::to_value(details).map_err(|_| Error::Invalid)?))
+        }
         Request::ReadPilot { .. }
         | Request::MutationPilot { .. }
         | Request::ProcessPilot { .. }
-        | Request::SwitchPilot { .. } => Err(Error::Authentication),
+        | Request::SwitchPilot { .. }
+        | Request::OwnerPolicyShow { .. }
+        | Request::OwnerPolicySetFlags { .. }
+        | Request::OwnerPolicySetRoot { .. }
+        | Request::OwnerPolicyRemoveRoot { .. }
+        | Request::ListServerBindings { .. } => Err(Error::Authentication),
         Request::EnrollmentCreate { origin, label } => {
             let p = store.create(&origin, &label)?;
             Ok(Some(serde_json::json!({"profile_id":p.id})))

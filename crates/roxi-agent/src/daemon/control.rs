@@ -16,7 +16,7 @@ use tokio::{
     time::timeout,
 };
 use uuid::Uuid;
-const WAIT: Duration = Duration::from_secs(2);
+const WAIT: Duration = Duration::from_secs(8);
 // Only public DER (hex) and bounded local control metadata. Never private keys.
 const LIMIT: usize = 73728;
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -30,6 +30,7 @@ pub enum PilotLane {
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Request {
     Status,
+    ProfileDetails,
     ReadPilot {
         request: super::read_pilot::Request,
     },
@@ -64,6 +65,40 @@ pub enum Request {
     Certificate {
         request: super::certificates::CertificateRequest,
     },
+    OwnerPolicyShow {
+        profile_id: Uuid,
+    },
+    OwnerPolicySetFlags {
+        profile_id: Uuid,
+        read: bool,
+        write: bool,
+        process: bool,
+        shell: bool,
+    },
+    OwnerPolicySetRoot {
+        profile_id: Uuid,
+        project_id: Uuid,
+        workspace_id: Uuid,
+        binding_id: Uuid,
+        local_root: String,
+    },
+    OwnerPolicyRemoveRoot {
+        profile_id: Uuid,
+        binding_id: Uuid,
+    },
+    ListServerBindings {
+        profile_id: Uuid,
+    },
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProfileDetail {
+    pub id: Uuid,
+    pub label: String,
+    pub origin: String,
+    pub enabled: bool,
+    pub state: Option<State>,
+    pub cert_not_after: Option<i64>,
+    pub policy: crate::profiles::OwnerPolicy,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ProfileStatus {

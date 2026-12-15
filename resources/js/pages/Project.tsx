@@ -1313,51 +1313,66 @@ export default function Project({
 
             {/* DIALOG: Allow Folder on Computer */}
             <Dialog open={setupBinding !== null} onOpenChange={(open) => !open && setSetupBinding(null)}>
-                <DialogContent className="sm:max-w-xl">
+                <DialogContent className="sm:max-w-lg">
                     <DialogHeader>
                         <DialogTitle className="flex items-center gap-2">
                             <Terminal className="size-4 text-primary" />
                             Allow this folder on {setupBinding?.binding.device_name}
                         </DialogTitle>
                         <DialogDescription>
-                            For your safety, Roxi Agent only opens folders you explicitly approve locally on that
-                            computer.
+                            Run one short command on <strong>{setupBinding?.binding.device_name}</strong> and press
+                            Enter. No IDs or worker restart needed.
                         </DialogDescription>
                     </DialogHeader>
 
                     {setupBinding && (
                         <div className="space-y-4">
-                            <div className="space-y-1.5">
-                                <Label htmlFor="profile-id-helper" className="text-xs text-muted-foreground">
-                                    Optional: paste your computer&apos;s Profile ID to pre-fill the command
-                                </Label>
-                                <Input
-                                    id="profile-id-helper"
-                                    className="font-mono text-xs"
-                                    placeholder="Leave blank to keep <PROFILE_ID>"
-                                    value={profileIdHelper}
-                                    onChange={(e) => setProfileIdHelper(e.target.value)}
-                                />
-                            </div>
-
-                            <div className="rounded-lg border bg-muted/40 p-3.5 space-y-3">
-                                <code className="block break-all font-mono text-xs leading-relaxed">
-                                    {setupPolicyCmd}
-                                </code>
+                            <div className="flex items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/[0.04] px-4 py-3">
+                                <code className="font-mono text-base font-semibold tracking-tight">roxi allow</code>
                                 <CopyButton
-                                    value={setupPolicyCmd}
-                                    label="Copy command"
-                                    toastMessage="Folder approval command copied"
+                                    value="roxi allow"
+                                    label="Copy"
+                                    toastMessage="Copied `roxi allow`"
                                 />
                             </div>
 
-                            <p className="text-xs text-muted-foreground leading-relaxed">
-                                Tip: Stop the agent first if it&apos;s running (
-                                <code className="rounded bg-muted px-1">systemctl --user stop roxi-agent.service</code>
-                                ), run the command above, then start it again (
-                                <code className="rounded bg-muted px-1">systemctl --user start roxi-agent.service</code>
-                                ).
-                            </p>
+                            <div className="rounded-lg border bg-muted/30 px-3.5 py-2.5 text-xs text-muted-foreground space-y-1">
+                                <div>
+                                    Folder: <strong className="text-foreground">{setupBinding.workspace.name}</strong>
+                                </div>
+                                <div className="break-all font-mono">{setupBinding.binding.requested_root}</div>
+                            </div>
+
+                            <Collapsible>
+                                <CollapsibleTrigger className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors">
+                                    <span>Manual fallback command (older agent versions)</span>
+                                    <ChevronDown className="size-3.5" />
+                                </CollapsibleTrigger>
+                                <CollapsibleContent>
+                                    <div className="mt-3 space-y-3 rounded-lg border bg-muted/20 p-3">
+                                        <div className="space-y-1">
+                                            <Label htmlFor="profile-id-helper" className="text-xs text-muted-foreground">
+                                                Optional Profile ID
+                                            </Label>
+                                            <Input
+                                                id="profile-id-helper"
+                                                className="h-8 bg-background font-mono text-xs"
+                                                placeholder="Leave blank to keep <PROFILE_ID>"
+                                                value={profileIdHelper}
+                                                onChange={(e) => setProfileIdHelper(e.target.value)}
+                                            />
+                                        </div>
+                                        <code className="block break-all font-mono text-[11px] leading-relaxed text-muted-foreground">
+                                            {setupPolicyCmd}
+                                        </code>
+                                        <CopyButton
+                                            value={setupPolicyCmd}
+                                            label="Copy manual command"
+                                            toastMessage="Manual command copied"
+                                        />
+                                    </div>
+                                </CollapsibleContent>
+                            </Collapsible>
                         </div>
                     )}
 

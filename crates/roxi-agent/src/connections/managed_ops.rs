@@ -38,6 +38,17 @@ pub struct PendingJob {
     pub binding_id: Uuid,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceBinding {
+    pub project_id: Uuid,
+    pub project_name: String,
+    pub workspace_id: Uuid,
+    pub workspace_name: String,
+    pub binding_id: Uuid,
+    pub requested_root: String,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ReadCmd<'a> {
@@ -146,6 +157,7 @@ enum ProcessCmd<'a> {
 #[serde(tag = "lane", content = "command", rename_all = "snake_case")]
 enum OpsCommand<'a> {
     ListPending,
+    ListBindings,
     Read(ReadCmd<'a>),
     Mutation(MutationCmd<'a>),
     Process(ProcessCmd<'a>),
@@ -202,6 +214,7 @@ enum ProcessOutcome {
 #[serde(tag = "lane", content = "result", rename_all = "snake_case", deny_unknown_fields)]
 enum OpsOutcome {
     Pending(Vec<PendingJob>),
+    Bindings(Vec<DeviceBinding>),
     Read(ReadOutcome),
     Mutation(MutationOutcome),
     Process(ProcessOutcome),
@@ -392,6 +405,14 @@ impl ManagedOpsSession {
     pub async fn list_pending(&mut self) -> Result<Vec<PendingJob>> {
         match self.call(OpsCommand::ListPending).await? {
             OpsOutcome::Pending(jobs) => Ok(jobs),
+            OpsOutcome::Rejected => Err(Error::Authentication),
+            _ => Err(Error::Authentication),
+        }
+    }
+
+    pub async fn list_bindings(&mut self) -> Result<Vec<DeviceBinding>> {
+        match self.call(OpsCommand::ListBindings).await? {
+            OpsOutcome::Bindings(bindings) => Ok(bindings),
             OpsOutcome::Rejected => Err(Error::Authentication),
             _ => Err(Error::Authentication),
         }

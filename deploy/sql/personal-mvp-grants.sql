@@ -84,6 +84,8 @@ END
 $transport_locks$;
 
 GRANT SELECT ON TABLE
+    public.projects,
+    public.workspaces,
     public.workspace_device_bindings,
     public.workspace_grants,
     public.project_memberships,

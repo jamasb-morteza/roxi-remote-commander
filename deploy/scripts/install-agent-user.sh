@@ -62,6 +62,7 @@ install -m 0755 "$source_bin" "$staged_bin"
 [[ "$(sha256sum "$staged_bin" | cut -d' ' -f1)" == "${expected,,}" ]] || fail "Staged binary checksum mismatch."
 install -m 0644 "$ROOT/deploy/systemd/roxi-agent.service" "$staged_unit"
 mv -T -- "$staged_bin" "$bin_dir/roxi-agent"
+ln -sfn roxi-agent "$bin_dir/roxi"
 mv -T -- "$staged_unit" "$unit_dir/roxi-agent.service"
 if "$start"; then
     systemctl --user daemon-reload || fail "Cannot reach user systemd manager."
@@ -69,8 +70,8 @@ if "$start"; then
     systemctl --user enable --now roxi-agent.service
     systemctl --user is-active --quiet roxi-agent.service || fail "Service did not start."
 else
-    echo "Installed without starting. Run: systemctl --user daemon-reload && systemctl --user enable --now roxi-agent.service"
+    echo "Installed without starting. Run: roxi start"
 fi
-printf 'Agent installed: %s\nState: %s\n' "$bin_dir/roxi-agent" "$state_dir"
-printf 'Enroll: %q connect %q https://commander.roxivia.ir "My device"\n' "$bin_dir/roxi-agent" "$state_dir"
-printf 'Enable after enrollment: %q connect-profile %q PROFILE_ID\n' "$bin_dir/roxi-agent" "$state_dir"
+printf 'Agent installed: %s (shortcut: %s)\nState: %s\n' "$bin_dir/roxi-agent" "$bin_dir/roxi" "$state_dir"
+printf 'Quick setup: roxi setup\n'
+printf 'Allow folders: roxi allow\n'

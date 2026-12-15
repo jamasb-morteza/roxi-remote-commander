@@ -638,6 +638,13 @@ async fn run_session(
                                 Err(_)=>return "transport_error",
                             }
                         }
+                        OpsCommand::ListBindings=>{
+                            match timeout(IO_TIMEOUT,job_database(crate::domains::jobs::actions::list_device_bindings::execute(s,peer))).await {
+                                Ok(Ok(bindings))=>OpsOutcome::Bindings(bindings),
+                                Ok(Err(_))=>OpsOutcome::Rejected,
+                                Err(_)=>return "transport_error",
+                            }
+                        }
                         OpsCommand::Read(cmd)=>match timeout(IO_TIMEOUT,dispatch_read(s,peer,req.request_id,cmd)).await {
                             Ok(Ok(out))=>OpsOutcome::Read(out),
                             Ok(Err(_))|Err(_)=>return "transport_error",

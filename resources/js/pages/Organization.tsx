@@ -952,44 +952,33 @@ export default function Organization({
                     </SheetHeader>
 
                     <div className="mt-6 space-y-5">
-                        <div className="space-y-2">
+                        <div className="space-y-2.5">
                             <div className="flex items-center gap-2 text-sm font-semibold">
                                 <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
                                     1
                                 </span>
-                                Name this computer
+                                Run this interactive command on your computer
                             </div>
-                            <Input
-                                value={deviceLabel}
-                                onChange={(e) => setDeviceLabel(e.target.value)}
-                                placeholder="e.g. work-laptop or home-server"
-                            />
-                            <p className="text-xs text-muted-foreground">
-                                This name appears in your projects so you can tell your computers apart.
+                            <div className="flex items-center justify-between gap-3 rounded-xl border border-primary/25 bg-primary/[0.04] px-4 py-3">
+                                <code className="font-mono text-base font-semibold tracking-tight">roxi setup</code>
+                                <CopyButton value="roxi setup" label="Copy" toastMessage="Copied `roxi setup`" />
+                            </div>
+                            <p className="text-xs text-muted-foreground leading-relaxed pl-7">
+                                Press <strong>Enter</strong> to accept the automatic defaults (server URL, computer
+                                name, and personal access mode). It will open your browser automatically.
                             </p>
                         </div>
 
-                        <div className="space-y-2">
+                        <div className="space-y-1.5">
                             <div className="flex items-center gap-2 text-sm font-semibold">
                                 <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
                                     2
                                 </span>
-                                Run this command in its terminal
+                                Click Approve in your browser
                             </div>
-                            <div className="rounded-lg border bg-muted/40 p-3 space-y-2.5">
-                                <code className="block break-all font-mono text-xs leading-relaxed text-foreground">
-                                    {connectCmd}
-                                </code>
-                                <CopyButton
-                                    value={connectCmd}
-                                    label="Copy command"
-                                    toastMessage="Connect command copied"
-                                />
-                            </div>
-                            <p className="text-xs text-muted-foreground">
-                                If <code className="rounded bg-muted px-1">roxi-agent.service</code> is already running
-                                on that machine, stop it first with{' '}
-                                <code className="rounded bg-muted px-1">systemctl --user stop roxi-agent.service</code>.
+                            <p className="text-xs text-muted-foreground leading-relaxed pl-7">
+                                Confirm the short security code and click <strong>Approve &amp; connect</strong>. The
+                                background worker starts automatically — no extra commands needed.
                             </p>
                         </div>
 
@@ -998,25 +987,45 @@ export default function Organization({
                                 <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
                                     3
                                 </span>
-                                Click Approve in your browser
+                                Allow folders with one command
                             </div>
                             <p className="text-xs text-muted-foreground leading-relaxed pl-7">
-                                Open the link printed in your terminal, verify the short code, and click{' '}
-                                <strong>Approve</strong>. Then start the background service and add folders inside any
-                                project.
+                                Add a folder inside any project here, then run{' '}
+                                <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground">
+                                    roxi allow
+                                </code>{' '}
+                                on your computer and press Enter.
                             </p>
                         </div>
 
-                        <div className="rounded-lg border bg-muted/20 p-3.5 text-xs text-muted-foreground flex items-start gap-2.5">
-                            <Terminal className="mt-0.5 size-4 shrink-0 text-primary" />
-                            <span>
-                                Need to activate the new profile right after approval? Run{' '}
-                                <code className="rounded bg-muted px-1 text-foreground">
-                                    roxi-agent connect-profile ~/.local/state/roxi-agent &lt;PROFILE_ID&gt;
-                                </code>
-                                .
-                            </span>
-                        </div>
+                        <Collapsible>
+                            <CollapsibleTrigger className="inline-flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors">
+                                <Terminal className="size-3.5" />
+                                <span>Manual command (non-interactive / older agent)</span>
+                                <ChevronDown className="size-3.5" />
+                            </CollapsibleTrigger>
+                            <CollapsibleContent>
+                                <div className="mt-3 space-y-2.5 rounded-lg border bg-muted/20 p-3">
+                                    <div className="space-y-1">
+                                        <Label className="text-xs text-muted-foreground">Computer label</Label>
+                                        <Input
+                                            className="h-8 bg-background text-xs"
+                                            value={deviceLabel}
+                                            onChange={(e) => setDeviceLabel(e.target.value)}
+                                            placeholder="my-computer"
+                                        />
+                                    </div>
+                                    <code className="block break-all font-mono text-[11px] leading-relaxed text-muted-foreground">
+                                        {connectCmd}
+                                    </code>
+                                    <CopyButton
+                                        value={connectCmd}
+                                        label="Copy manual command"
+                                        toastMessage="Manual command copied"
+                                    />
+                                </div>
+                            </CollapsibleContent>
+                        </Collapsible>
                     </div>
 
                     <SheetFooter className="mt-6 p-0">

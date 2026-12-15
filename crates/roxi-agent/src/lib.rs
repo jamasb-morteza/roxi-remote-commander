@@ -1,4 +1,5 @@
 #![cfg(target_os = "linux")]
+pub mod cli;
 pub mod connections;
 pub mod journal;
 pub mod profiles;

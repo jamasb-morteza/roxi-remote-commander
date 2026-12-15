@@ -6,7 +6,7 @@ use crate::{
     Error, Result,
     connections::{
         credentials::CredentialClient,
-        managed_ops::{ManagedOpsSession, PendingJob},
+        managed_ops::{DeviceBinding, ManagedOpsSession, PendingJob},
         managed_process::ControlRequest,
         managed_tls::ensure_certificate,
         supervisor::{State, Supervisor},
@@ -23,18 +23,34 @@ use crate::{
     profiles::{OwnerPolicy, Store},
 };
 use std::{
+    collections::HashMap,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
-    sync::{mpsc, watch},
+    sync::{mpsc, oneshot, watch},
     time::{MissedTickBehavior, interval},
 };
 use uuid::Uuid;
 
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
+
+type BindingQuery = oneshot::Sender<Result<Vec<DeviceBinding>>>;
+type BindingFetchers = Arc<Mutex<HashMap<Uuid, mpsc::Sender<BindingQuery>>>>;
+
+struct FetcherGuard {
+    fetchers: BindingFetchers,
+    profile_id: Uuid,
+}
+impl Drop for FetcherGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.fetchers.lock() {
+            map.remove(&self.profile_id);
+        }
+    }
+}
 
 pub async fn run_personal(root: &Path) -> Result<()> {
     run_personal_until(root, std::future::pending()).await
@@ -46,9 +62,11 @@ pub async fn run_personal_until(root: &Path, shutdown: impl std::future::Future<
     let monitor = HostMonitor::open(store.root()).await?;
     let control = super::control::Control::bind(&store)?;
     let mut supervisor = Supervisor::default();
+    let mut enrollments = super::enrollment::Tasks::default();
+    let fetchers: BindingFetchers = Arc::new(Mutex::new(HashMap::new()));
 
     for id in store.profile_ids()? {
-        if start_personal_profile(&store, &mut supervisor, id).is_err() {
+        if start_personal_profile(&store, &mut supervisor, &fetchers, id).is_err() {
             eprintln!(
                 "{}",
                 serde_json::json!({"event":"profile_configuration_rejected","profile_id":id})
@@ -69,7 +87,7 @@ pub async fn run_personal_until(root: &Path, shutdown: impl std::future::Future<
             accepted = control.listener.accept() => {
                 let (mut stream, _) = accepted?;
                 let Ok(request) = super::control::receive(&mut stream).await else { continue };
-                let outcome = apply_personal_control(&store, &mut supervisor, request).await;
+                let outcome = apply_personal_control(&store, &mut supervisor, &mut enrollments, &fetchers, request).await;
                 let profiles = super::control::snapshot(&store, &supervisor).unwrap_or_default();
                 let reply = match outcome {
                     Ok(data) => super::control::Reply { ok: true, profiles, data, error: None },
@@ -97,6 +115,7 @@ pub async fn run_personal_until(root: &Path, shutdown: impl std::future::Future<
         }
     }
 
+    enrollments.stop().await;
     for id in store.profile_ids()? {
         if supervisor.state(id).is_some() {
             let _ = supervisor.stop(id).await;
@@ -106,7 +125,12 @@ pub async fn run_personal_until(root: &Path, shutdown: impl std::future::Future<
     Ok(())
 }
 
-fn start_personal_profile(store: &Arc<Store>, supervisor: &mut Supervisor, id: Uuid) -> Result<bool> {
+fn start_personal_profile(
+    store: &Arc<Store>,
+    supervisor: &mut Supervisor,
+    fetchers: &BindingFetchers,
+    id: Uuid,
+) -> Result<bool> {
     store.load(id)?;
     if !store.enabled(id)? {
         return Ok(false);
@@ -115,9 +139,11 @@ fn start_personal_profile(store: &Arc<Store>, supervisor: &mut Supervisor, id: U
         return Ok(false);
     };
     let local = store.clone();
+    let fetchers = fetchers.clone();
     supervisor.start_with_status(id, move |status| {
         let local = local.clone();
         let config = config.clone();
+        let fetchers = fetchers.clone();
         async move {
             let res: Result<()> = async {
                 let renewed = ensure_certificate(&local, id).await.map_err(|e| {
@@ -148,10 +174,18 @@ fn start_personal_profile(store: &Arc<Store>, supervisor: &mut Supervisor, id: U
                         );
                         e
                     })?;
+                let (binding_tx, mut binding_rx) = mpsc::channel::<BindingQuery>(4);
+                if let Ok(mut map) = fetchers.lock() {
+                    map.insert(id, binding_tx);
+                }
+                let _guard = FetcherGuard {
+                    fetchers: fetchers.clone(),
+                    profile_id: id,
+                };
                 status.send_replace(State::Online);
                 let renew_at =
                     Instant::now() + Duration::from_secs(u64::from(access.expires_in.saturating_sub(60).max(30)));
-                run_ops_loop(&local, id, &mut session, renew_at).await
+                run_ops_loop(&local, id, &mut session, &mut binding_rx, renew_at).await
             }
             .await;
             res
@@ -164,6 +198,7 @@ async fn run_ops_loop(
     store: &Arc<Store>,
     profile_id: Uuid,
     session: &mut ManagedOpsSession,
+    binding_rx: &mut mpsc::Receiver<BindingQuery>,
     renew_at: Instant,
 ) -> Result<()> {
     let mut read_journal = Journal::open(&store.profile_dir(profile_id), profile_id).await?;
@@ -175,6 +210,14 @@ async fn run_ops_loop(
     proc_journal.recover_after_process_restart().await?;
 
     while Instant::now() < renew_at {
+        while let Ok(reply_tx) = binding_rx.try_recv() {
+            let res = session.list_bindings().await;
+            let is_transport = matches!(res, Err(Error::Transport));
+            let _ = reply_tx.send(res);
+            if is_transport {
+                return Err(Error::Transport);
+            }
+        }
         session.maybe_beat().await?;
         let policy = store.owner_policy(profile_id)?;
         let mut did_work = false;
@@ -210,7 +253,17 @@ async fn run_ops_loop(
         }
         if !did_work {
             let remaining = renew_at.saturating_duration_since(Instant::now());
-            tokio::time::sleep(POLL_INTERVAL.min(remaining)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(POLL_INTERVAL.min(remaining)) => {}
+                Some(reply_tx) = binding_rx.recv() => {
+                    let res = session.list_bindings().await;
+                    let is_transport = matches!(res, Err(Error::Transport));
+                    let _ = reply_tx.send(res);
+                    if is_transport {
+                        return Err(Error::Transport);
+                    }
+                }
+            }
         }
     }
     Ok(())
@@ -537,17 +590,52 @@ async fn execute_process(
 async fn apply_personal_control(
     store: &Arc<Store>,
     sup: &mut Supervisor,
+    enrollments: &mut super::enrollment::Tasks,
+    fetchers: &BindingFetchers,
     request: super::control::Request,
 ) -> Result<Option<serde_json::Value>> {
     use super::control::Request;
     match request {
         Request::Status => Ok(None),
+        Request::ProfileDetails => {
+            let details: Vec<super::control::ProfileDetail> = store
+                .profile_ids()?
+                .into_iter()
+                .filter_map(|id| {
+                    let p = store.load(id).ok()?;
+                    let enabled = store.enabled(id).ok()?;
+                    let cert_not_after = store.tls_expiry(id).ok().flatten().map(|e| e.not_after);
+                    let policy = store.owner_policy(id).unwrap_or_default();
+                    Some(super::control::ProfileDetail {
+                        id,
+                        label: p.label,
+                        origin: p.origin,
+                        enabled,
+                        state: sup.state(id),
+                        cert_not_after,
+                        policy,
+                    })
+                })
+                .collect();
+            Ok(Some(serde_json::to_value(details).map_err(|_| Error::Invalid)?))
+        }
+        Request::EnrollmentCreate { origin, label } => {
+            let p = store.create(&origin, &label)?;
+            Ok(Some(serde_json::json!({"profile_id": p.id})))
+        }
+        Request::EnrollmentStep { profile_id, cancel } => {
+            if sup.state(profile_id).is_some() || store.enabled(profile_id)? {
+                return Err(Error::Conflict);
+            }
+            let step = enrollments.step(store, profile_id, cancel).await?;
+            Ok(Some(serde_json::to_value(step).map_err(|_| Error::Invalid)?))
+        }
         Request::Connect { profile_id: id } => {
-            if sup.state(id).is_some() {
+            if sup.state(id).is_some() || enrollments.busy(id) {
                 return Err(Error::Conflict);
             }
             store.set_enabled(id, true)?;
-            if let Err(e) = start_personal_profile(store, sup, id) {
+            if let Err(e) = start_personal_profile(store, sup, fetchers, id) {
                 let _ = store.set_enabled(id, false);
                 return Err(e);
             }
@@ -567,8 +655,71 @@ async fn apply_personal_control(
             if sup.state(id).is_some() {
                 sup.stop(id).await?;
             }
-            start_personal_profile(store, sup, id)?;
+            start_personal_profile(store, sup, fetchers, id)?;
             Ok(None)
+        }
+        Request::Certificate { request } => {
+            if enrollments.busy(request.profile_id()) {
+                return Err(Error::Conflict);
+            }
+            let data = request.execute(store)?;
+            if let Some(id) = request.activation_target() {
+                if sup.state(id).is_some() {
+                    sup.stop(id).await?;
+                }
+                if store.enabled(id)? {
+                    start_personal_profile(store, sup, fetchers, id)?;
+                }
+            }
+            Ok(Some(serde_json::json!({"certificate": data})))
+        }
+        Request::OwnerPolicyShow { profile_id } => {
+            let policy = store.owner_policy(profile_id)?;
+            Ok(Some(serde_json::to_value(policy).map_err(|_| Error::Invalid)?))
+        }
+        Request::OwnerPolicySetFlags {
+            profile_id,
+            read,
+            write,
+            process,
+            shell,
+        } => {
+            let policy = store.set_owner_policy_flags(profile_id, read, write, process, shell)?;
+            Ok(Some(serde_json::to_value(policy).map_err(|_| Error::Invalid)?))
+        }
+        Request::OwnerPolicySetRoot {
+            profile_id,
+            project_id,
+            workspace_id,
+            binding_id,
+            local_root,
+        } => {
+            let policy = store.set_owner_workspace_root(
+                profile_id,
+                project_id,
+                workspace_id,
+                binding_id,
+                Path::new(&local_root),
+            )?;
+            Ok(Some(serde_json::to_value(policy).map_err(|_| Error::Invalid)?))
+        }
+        Request::OwnerPolicyRemoveRoot { profile_id, binding_id } => {
+            let policy = store.remove_owner_workspace_root(profile_id, binding_id)?;
+            Ok(Some(serde_json::to_value(policy).map_err(|_| Error::Invalid)?))
+        }
+        Request::ListServerBindings { profile_id } => {
+            let tx = {
+                let map = fetchers.lock().map_err(|_| Error::Transport)?;
+                map.get(&profile_id).cloned()
+            }
+            .ok_or(Error::Transport)?;
+            let (reply_tx, reply_rx) = oneshot::channel();
+            tx.send(reply_tx).await.map_err(|_| Error::Transport)?;
+            let bindings = tokio::time::timeout(Duration::from_secs(6), reply_rx)
+                .await
+                .map_err(|_| Error::Transport)?
+                .map_err(|_| Error::Transport)??;
+            Ok(Some(serde_json::to_value(bindings).map_err(|_| Error::Invalid)?))
         }
         _ => Err(Error::Authentication),
     }

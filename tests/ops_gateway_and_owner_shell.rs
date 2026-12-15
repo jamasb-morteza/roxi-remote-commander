@@ -567,6 +567,7 @@ async fn ops_subprotocol_multiplexes_heartbeat_list_pending_and_owner_shell_life
             .unwrap()
             .into_text()
             .unwrap();
+        tokio::time::sleep(Duration::from_millis(120)).await;
         let reply: Value = serde_json::from_str(&reply_txt).unwrap();
         assert_eq!(reply["sequence"], *seq);
         assert_eq!(reply["request_id"], req_id.to_string());
@@ -712,6 +713,23 @@ async fn ops_subprotocol_multiplexes_heartbeat_list_pending_and_owner_shell_life
     let remaining = pending_after["result"].as_array().unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0]["job_id"], read_job_id);
+
+    // 5b. Verify `list_bindings` returns the active workspace binding for zero-UUID `roxi allow`.
+    let bindings_reply = send_ops(
+        &mut ws,
+        session_id,
+        generation,
+        &mut seq,
+        json!({"lane": "list_bindings"}),
+    )
+    .await;
+    assert_eq!(bindings_reply["lane"], "bindings");
+    let bindings = bindings_reply["result"].as_array().unwrap();
+    assert_eq!(bindings.len(), 1);
+    assert_eq!(bindings[0]["project_id"], project);
+    assert_eq!(bindings[0]["workspace_id"], workspace);
+    assert_eq!(bindings[0]["binding_id"], binding);
+    assert_eq!(bindings[0]["requested_root"], "/tmp/roxi-ops-ws");
 
     // 6. Verify MCP `read_process_output` returns exact stdout and stderr from the completed owner_shell_v1 job.
     let stdout_page = mcp_call(
