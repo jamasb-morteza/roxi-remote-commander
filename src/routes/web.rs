@@ -6,12 +6,13 @@ use laravel::http::middleware::PreventRequestForgery;
 use laravel::prelude::*;
 
 use crate::domains::{identity::http::handlers::sessions, organizations::http::handlers::organizations};
-use crate::http::handlers::{agent_download, welcome};
+use crate::http::handlers::{agent_download, docs, welcome};
 use laravel::auth::{Authenticate, RedirectIfAuthenticated};
 use laravel::http::middleware::Throttle;
 
 pub fn routes(route: &mut Router) {
     route.get("/", welcome::show);
+    route.get("/docs", docs::show);
     route
         .get("/commander/install", agent_download::install_script)
         .middleware(Throttle::per_minute(30).bucket("agent-download"));

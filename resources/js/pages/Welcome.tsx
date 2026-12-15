@@ -24,13 +24,18 @@ export default function Welcome({ laravelVersion, registrationOpen }: Props) {
                     <p className="mt-3 text-sm text-zinc-600">
                         A secure workspace for your devices and AI-assisted operations.
                     </p>
-                    <div className="mt-6 flex justify-center gap-3">
+                    <div className="mt-6 flex flex-wrap justify-center gap-3">
                         <Link className="rounded-md bg-zinc-900 px-4 py-2 text-sm text-white" href="/login">
                             Sign in
                         </Link>
-                        {registrationOpen && <Link className="rounded-md border px-4 py-2 text-sm text-zinc-900" href="/register">
-                            Create account
-                        </Link>}
+                        {registrationOpen && (
+                            <Link className="rounded-md border px-4 py-2 text-sm text-zinc-900" href="/register">
+                                Create account
+                            </Link>
+                        )}
+                        <Link className="rounded-md border bg-white px-4 py-2 text-sm text-zinc-900" href="/docs">
+                            Docs
+                        </Link>
                     </div>
                 </main>
 
@@ -41,12 +46,18 @@ export default function Welcome({ laravelVersion, registrationOpen }: Props) {
                         title={`Laravel for Rust v${laravelVersion}`}
                         className="h-6 w-auto opacity-65"
                     />
+                    <Link
+                        href="/docs"
+                        className="font-medium text-zinc-500 underline decoration-zinc-500/30 underline-offset-4 transition hover:decoration-zinc-500 text-[11px]"
+                    >
+                        Roxi Commander Docs
+                    </Link>
                     <a
                         href={docs}
                         target="_blank"
                         className="font-medium text-zinc-400 underline decoration-zinc-500/30 underline-offset-4 transition hover:decoration-zinc-500 text-[11px]"
                     >
-                        Documentation
+                        Laravel Rust
                     </a>
                 </footer>
             </div>

@@ -1,5 +1,5 @@
 import { Link, router } from '@inertiajs/react';
-import { ChevronRight, LogOut, Terminal } from 'lucide-react';
+import { BookOpen, ChevronRight, LogIn, LogOut, Terminal } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
 import { Toaster } from '@/components/ui/sonner';
@@ -27,6 +27,8 @@ export function AppShell({
     navItems,
     children,
     maxWidth = 'max-w-5xl',
+    authenticated = true,
+    activeHeaderLink,
 }: {
     breadcrumbs?: BreadcrumbItem[];
     title?: ReactNode;
@@ -36,6 +38,8 @@ export function AppShell({
     navItems?: TopNavItem[];
     children: ReactNode;
     maxWidth?: string;
+    authenticated?: boolean;
+    activeHeaderLink?: 'docs';
 }) {
     return (
         <div className="min-h-screen bg-muted/25 text-foreground flex flex-col">
@@ -43,7 +47,7 @@ export function AppShell({
                 <div className={cn('mx-auto flex h-14 items-center justify-between gap-4 px-4 sm:px-6', maxWidth)}>
                     <div className="flex min-w-0 items-center gap-2">
                         <Link
-                            href="/dashboard"
+                            href={authenticated ? '/dashboard' : '/'}
                             className="flex shrink-0 items-center gap-2 font-semibold tracking-tight hover:opacity-80 transition-opacity"
                         >
                             <span className="flex size-7 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-xs">
@@ -78,16 +82,40 @@ export function AppShell({
                         )}
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-2">
-                        <Button
-                            variant="ghost"
-                            size="sm"
-                            className="text-muted-foreground hover:text-foreground"
-                            onClick={() => router.post('/logout')}
-                        >
-                            <LogOut className="size-4" />
-                            <span className="hidden sm:inline">Sign out</span>
-                        </Button>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                        <Link href="/docs">
+                            <Button
+                                variant={activeHeaderLink === 'docs' ? 'secondary' : 'ghost'}
+                                size="sm"
+                                className={cn(
+                                    activeHeaderLink === 'docs'
+                                        ? 'text-foreground'
+                                        : 'text-muted-foreground hover:text-foreground',
+                                )}
+                            >
+                                <BookOpen className="size-4" />
+                                <span>Docs</span>
+                            </Button>
+                        </Link>
+
+                        {authenticated ? (
+                            <Button
+                                variant="ghost"
+                                size="sm"
+                                className="text-muted-foreground hover:text-foreground"
+                                onClick={() => router.post('/logout')}
+                            >
+                                <LogOut className="size-4" />
+                                <span className="hidden sm:inline">Sign out</span>
+                            </Button>
+                        ) : (
+                            <Link href="/login">
+                                <Button variant="default" size="sm">
+                                    <LogIn className="size-4" />
+                                    <span>Sign in</span>
+                                </Button>
+                            </Link>
+                        )}
                     </div>
                 </div>
             </header>
