@@ -1,14 +1,24 @@
 import { useState } from 'react';
 import { Head, Link, router, useForm } from '@inertiajs/react';
+import { toast } from '@ui-sdk/react/toast';
 import {
     AlertTriangle,
     CheckCircle2,
-    Circle,
+    ChevronDown,
     ClipboardList,
+    Copy,
+    Eye,
+    FileEdit,
     FolderCode,
     FolderGit2,
+    FolderPlus,
+    Laptop,
     Monitor,
+    MoreHorizontal,
+    Pencil,
     Plus,
+    Settings2,
+    Shield,
     ShieldCheck,
     Terminal,
     Trash2,
@@ -17,11 +27,36 @@ import {
 } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { CopyButton } from '@/components/CopyButton';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import {
+    Dialog,
+    DialogContent,
+    DialogDescription,
+    DialogFooter,
+    DialogHeader,
+    DialogTitle,
+} from '@/components/ui/dialog';
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuItem,
+    DropdownMenuSeparator,
+    DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import {
+    Sheet,
+    SheetContent,
+    SheetDescription,
+    SheetFooter,
+    SheetHeader,
+    SheetTitle,
+} from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
 
 type Member = { user_id: string; name: string; role: string };
@@ -52,143 +87,51 @@ type ProjectContext = {
     remote_execution_enabled: boolean;
 };
 
-type ProjectTab = 'workspaces' | 'machines' | 'members';
+type ProjectTab = 'folders' | 'computers' | 'team';
 
-const selectClass =
-    'h-9 rounded-md border border-input bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-ring/50 max-w-full';
+type ConfirmState = {
+    title: string;
+    description: string;
+    confirmLabel: string;
+    onConfirm: () => void;
+} | null;
 
-const capabilityLabel: Record<string, string> = {
-    read: 'Read only',
-    write: 'Read + Write files',
-    execute: 'Read + Shell execute',
+const capabilityInfo: Record<string, { label: string; short: string; description: string }> = {
+    read: {
+        label: 'Read only',
+        short: 'Read only',
+        description: 'View and search files safely without making changes.',
+    },
+    write: {
+        label: 'Read & Edit files',
+        short: 'Read & Edit',
+        description: 'View, create, and edit files inside this folder.',
+    },
+    execute: {
+        label: 'Read & Run commands',
+        short: 'Read & Shell',
+        description: 'View files and run terminal commands inside this folder.',
+    },
 };
 
-function BindingForm({ base, workspace, devices }: { base: string; workspace: Workspace; devices: Device[] }) {
-    const activeDevices = devices.filter((d) => !d.revoked);
-    const form = useForm({
-        device_id: activeDevices.length === 1 ? activeDevices[0].id : '',
-        requested_root: '',
-    });
-
-    return (
-        <form
-            className="space-y-2.5 rounded-lg border border-dashed bg-muted/20 p-3.5"
-            onSubmit={(e) => {
-                e.preventDefault();
-                form.post(base + '/workspaces/' + workspace.id + '/bindings', {
-                    preserveScroll: true,
-                    onSuccess: () => form.reset('requested_root'),
-                });
-            }}
-        >
-            <p className="text-xs font-medium text-muted-foreground">Bind a machine folder to this workspace</p>
-            <div className="flex flex-wrap items-center gap-2">
-                <select
-                    aria-label="Device"
-                    required
-                    className={selectClass}
-                    value={form.data.device_id}
-                    onChange={(e) => form.setData('device_id', e.target.value)}
-                >
-                    <option value="">Select machine…</option>
-                    {activeDevices.map((d) => (
-                        <option key={d.id} value={d.id}>
-                            {d.display_name}
-                        </option>
-                    ))}
-                </select>
-                <Input
-                    aria-label="Local folder path"
-                    className="flex-1 min-w-[220px] max-w-md bg-background font-mono text-xs"
-                    required
-                    placeholder="/home/user/Projects/my-app"
-                    value={form.data.requested_root}
-                    onChange={(e) => form.setData('requested_root', e.target.value)}
-                />
-                <Button type="submit" size="sm" disabled={form.processing || activeDevices.length === 0}>
-                    <Plus className="size-4" />
-                    Bind folder
-                </Button>
-            </div>
-            {(form.errors.device_id || form.errors.requested_root) && (
-                <p className="text-xs text-destructive">{form.errors.device_id || form.errors.requested_root}</p>
-            )}
-            {activeDevices.length === 0 && (
-                <p className="text-xs text-amber-700 dark:text-amber-400">
-                    No active machines enrolled in this organization yet. Enroll an agent first.
-                </p>
-            )}
-        </form>
-    );
+function sanitizeAlias(name: string): string {
+    const cleaned = name
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 56);
+    if (!cleaned || !/^[a-z]/.test(cleaned)) {
+        return ('m-' + cleaned).replace(/-+$/, '') || 'dev-machine';
+    }
+    return cleaned;
 }
 
-function GrantForm({
-    base,
-    binding,
-    members,
-    operationsEnabled,
-}: {
-    base: string;
-    binding: Binding;
-    members: Member[];
-    operationsEnabled: boolean;
-}) {
-    const defaultUser = members.length === 1 ? members[0].user_id : '';
-    const form = useForm({ user_id: defaultUser, capability: 'execute' });
-    const member = members.find((m) => m.user_id === form.data.user_id);
-
-    return (
-        <form
-            className="flex flex-wrap items-center gap-2 pt-2 border-t"
-            onSubmit={(e) => {
-                e.preventDefault();
-                form.post(base + '/bindings/' + binding.id + '/grants', {
-                    preserveScroll: true,
-                    onSuccess: () => form.reset(),
-                });
-            }}
-        >
-            <select
-                aria-label="Grant member"
-                required
-                className={selectClass}
-                value={form.data.user_id}
-                onChange={(e) => {
-                    const nextMember = members.find((m) => m.user_id === e.target.value);
-                    form.setData({
-                        user_id: e.target.value,
-                        capability: nextMember?.role === 'viewer' ? 'read' : form.data.capability,
-                    });
-                }}
-            >
-                <option value="">Grant access to member…</option>
-                {members.map((m) => (
-                    <option key={m.user_id} value={m.user_id}>
-                        {m.name} ({m.role})
-                    </option>
-                ))}
-            </select>
-            <select
-                aria-label="Capability"
-                className={selectClass}
-                value={member?.role === 'viewer' ? 'read' : form.data.capability}
-                onChange={(e) => form.setData('capability', e.target.value)}
-            >
-                <option value="read">Read only</option>
-                {member?.role !== 'viewer' && operationsEnabled && <option value="write">Read + Write files</option>}
-                {member?.role !== 'viewer' && <option value="execute">Read + Shell execute</option>}
-            </select>
-            <Button type="submit" size="sm" variant="secondary" disabled={form.processing}>
-                Save grant
-            </Button>
-            {(form.errors.user_id || form.errors.capability) && (
-                <p className="w-full text-xs text-destructive">{form.errors.user_id || form.errors.capability}</p>
-            )}
-        </form>
-    );
+function folderNameFromPath(path: string): string {
+    const parts = path.trim().replace(/\/+$/, '').split('/').filter(Boolean);
+    return parts[parts.length - 1] ?? '';
 }
 
-function MachineContextForm({
+function ComputerCard({
     base,
     machine,
     online,
@@ -197,181 +140,223 @@ function MachineContextForm({
     machine: MachineMetadata;
     online?: boolean;
 }) {
-    const suggestedAlias =
-        machine.alias ??
-        machine.display_name
-            .toLowerCase()
-            .replace(/[^a-z0-9-]+/g, '-')
-            .replace(/^[^a-z]+/, 'm-')
-            .replace(/-+$/, '')
-            .slice(0, 63);
+    const suggestedAlias = machine.alias || sanitizeAlias(machine.display_name);
+    const [advancedOpen, setAdvancedOpen] = useState(false);
 
     const form = useForm({
         device_id: machine.device_id,
-        alias: machine.alias ?? '',
-        machine_role: machine.machine_role ?? '',
-        environment: machine.environment ?? '',
+        alias: machine.alias ?? suggestedAlias,
+        machine_role: machine.machine_role ?? 'development',
+        environment: machine.environment ?? 'development',
         description: machine.description ?? '',
     });
 
-    const isConfigured = Boolean(machine.alias && machine.machine_role && machine.environment);
-    const allowsExecution = machine.environment === 'development' || machine.environment === 'testing';
+    const isSaved = Boolean(machine.alias && machine.machine_role && machine.environment);
+    const mode =
+        form.data.environment === 'development' || form.data.environment === 'testing' ? 'dev' : 'readonly';
+
+    const selectMode = (next: 'dev' | 'readonly') => {
+        form.setData({
+            ...form.data,
+            alias: form.data.alias || suggestedAlias,
+            machine_role: next === 'dev' ? form.data.machine_role || 'development' : 'server',
+            environment: next === 'dev' ? 'development' : 'production',
+        });
+    };
 
     return (
         <form
-            className="space-y-4 rounded-xl border bg-background p-4"
+            className="rounded-xl border bg-card p-5 space-y-4"
             onSubmit={(e) => {
                 e.preventDefault();
-                form.post(base + '/machines', { preserveScroll: true });
+                form.post(base + '/machines', {
+                    preserveScroll: true,
+                    onSuccess: () => toast.success(`Saved settings for ${machine.display_name}`),
+                });
             }}
         >
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
-                <div className="flex items-center gap-2.5">
-                    <span className="flex size-8 items-center justify-center rounded-md bg-muted">
-                        <Monitor className="size-4" />
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-3 min-w-0">
+                    <span className="flex size-10 shrink-0 items-center justify-center rounded-lg bg-muted">
+                        <Monitor className="size-5" />
                     </span>
-                    <div>
-                        <div className="font-medium leading-tight">{machine.display_name}</div>
-                        <div className="font-mono text-[11px] text-muted-foreground">{machine.device_id}</div>
+                    <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-semibold text-base truncate">{machine.display_name}</span>
+                            {online !== undefined && (
+                                <Badge
+                                    variant="outline"
+                                    className={cn(
+                                        online
+                                            ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
+                                            : 'text-muted-foreground',
+                                    )}
+                                >
+                                    <span
+                                        className={cn(
+                                            'size-1.5 rounded-full',
+                                            online ? 'bg-emerald-500' : 'bg-muted-foreground/50',
+                                        )}
+                                    />
+                                    {online ? 'Online' : 'Offline'}
+                                </Badge>
+                            )}
+                        </div>
+                        <p className="text-xs text-muted-foreground">
+                            {isSaved
+                                ? `Saved as ${machine.alias} (${machine.environment})`
+                                : 'Choose how your AI assistant is allowed to use this computer.'}
+                        </p>
                     </div>
                 </div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                    {online !== undefined && (
-                        <Badge
-                            variant="outline"
-                            className={cn(
-                                online
-                                    ? 'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
-                                    : 'text-muted-foreground',
-                            )}
-                        >
-                            <span
-                                className={cn(
-                                    'size-1.5 rounded-full',
-                                    online ? 'bg-emerald-500' : 'bg-muted-foreground/50',
-                                )}
-                            />
-                            {online ? 'Online' : 'Offline'}
-                        </Badge>
-                    )}
-                    {isConfigured ? (
-                        <Badge variant={allowsExecution ? 'secondary' : 'outline'}>
-                            {allowsExecution ? 'Ready for Write / Shell' : `Read-only (${machine.environment})`}
-                        </Badge>
-                    ) : (
-                        <Badge
-                            variant="outline"
-                            className="border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-300"
-                        >
-                            Needs setup
-                        </Badge>
-                    )}
-                </div>
-            </div>
 
-            <div className="grid gap-3 md:grid-cols-3">
-                <div className="space-y-1.5">
-                    <Label htmlFor={`alias-${machine.device_id}`} className="text-xs">
-                        Machine alias
-                    </Label>
-                    <Input
-                        id={`alias-${machine.device_id}`}
-                        required
-                        maxLength={63}
-                        pattern="[a-z][a-z0-9-]*"
-                        placeholder={suggestedAlias || 'laptop-1'}
-                        value={form.data.alias}
-                        onChange={(e) => form.setData('alias', e.target.value)}
-                    />
-                    <p className="text-[11px] text-muted-foreground">Lowercase letters, numbers, hyphens.</p>
-                </div>
-
-                <div className="space-y-1.5">
-                    <Label htmlFor={`role-${machine.device_id}`} className="text-xs">
-                        Machine role
-                    </Label>
-                    <Input
-                        id={`role-${machine.device_id}`}
-                        required
-                        maxLength={63}
-                        pattern="[a-z][a-z0-9-]*"
-                        placeholder="development"
-                        value={form.data.machine_role}
-                        onChange={(e) => form.setData('machine_role', e.target.value)}
-                    />
-                    <p className="text-[11px] text-muted-foreground">e.g. development, workstation, server.</p>
-                </div>
-
-                <div className="space-y-1.5">
-                    <Label htmlFor={`env-${machine.device_id}`} className="text-xs">
-                        Environment
-                    </Label>
-                    <select
-                        id={`env-${machine.device_id}`}
-                        className={selectClass + ' w-full'}
-                        required
-                        value={form.data.environment}
-                        onChange={(e) => form.setData('environment', e.target.value)}
+                {!isSaved && (
+                    <Badge
+                        variant="outline"
+                        className="border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-300"
                     >
-                        <option value="">Select environment…</option>
-                        <option value="development">development (allows write &amp; shell)</option>
-                        <option value="testing">testing (allows write &amp; shell)</option>
-                        <option value="staging">staging (read-only)</option>
-                        <option value="production">production (read-only)</option>
-                        <option value="other">other (read-only)</option>
-                    </select>
-                </div>
-            </div>
-
-            <div className="space-y-1.5">
-                <Label htmlFor={`desc-${machine.device_id}`} className="text-xs">
-                    Description (optional)
-                </Label>
-                <Input
-                    id={`desc-${machine.device_id}`}
-                    maxLength={500}
-                    placeholder="Short note on what this machine is used for (no secrets)"
-                    value={form.data.description}
-                    onChange={(e) => form.setData('description', e.target.value)}
-                />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-2">
-                    <Button type="submit" size="sm" disabled={form.processing}>
-                        {form.processing ? 'Saving…' : 'Save machine settings'}
-                    </Button>
-                    {!isConfigured && (
-                        <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            onClick={() =>
-                                form.setData({
-                                    ...form.data,
-                                    alias: form.data.alias || suggestedAlias || 'dev-box',
-                                    machine_role: form.data.machine_role || 'development',
-                                    environment: form.data.environment || 'development',
-                                })
-                            }
-                        >
-                            Fill dev defaults
-                        </Button>
-                    )}
-                </div>
-                {(form.errors.alias ||
-                    form.errors.machine_role ||
-                    form.errors.environment ||
-                    form.errors.description ||
-                    form.errors.device_id) && (
-                    <p className="text-xs text-destructive">
-                        {form.errors.alias ||
-                            form.errors.machine_role ||
-                            form.errors.environment ||
-                            form.errors.description ||
-                            form.errors.device_id}
-                    </p>
+                        Needs save
+                    </Badge>
                 )}
+            </div>
+
+            {/* Simple 2-card mode chooser */}
+            <div className="grid gap-3 sm:grid-cols-2">
+                <button
+                    type="button"
+                    onClick={() => selectMode('dev')}
+                    className={cn(
+                        'flex items-start gap-3 rounded-lg border p-3.5 text-left transition-all',
+                        mode === 'dev'
+                            ? 'border-primary bg-primary/[0.04] ring-1 ring-primary/20'
+                            : 'bg-background hover:border-primary/40',
+                    )}
+                >
+                    <Terminal
+                        className={cn('mt-0.5 size-4 shrink-0', mode === 'dev' ? 'text-primary' : 'text-muted-foreground')}
+                    />
+                    <div className="space-y-0.5">
+                        <div className="text-sm font-medium">Personal / Development</div>
+                        <p className="text-xs text-muted-foreground">
+                            Recommended. Allows reading files, editing code, and running commands.
+                        </p>
+                    </div>
+                </button>
+
+                <button
+                    type="button"
+                    onClick={() => selectMode('readonly')}
+                    className={cn(
+                        'flex items-start gap-3 rounded-lg border p-3.5 text-left transition-all',
+                        mode === 'readonly'
+                            ? 'border-primary bg-primary/[0.04] ring-1 ring-primary/20'
+                            : 'bg-background hover:border-primary/40',
+                    )}
+                >
+                    <Shield
+                        className={cn(
+                            'mt-0.5 size-4 shrink-0',
+                            mode === 'readonly' ? 'text-primary' : 'text-muted-foreground',
+                        )}
+                    />
+                    <div className="space-y-0.5">
+                        <div className="text-sm font-medium">Read-only / Protected server</div>
+                        <p className="text-xs text-muted-foreground">
+                            Safe mode. Blocks file edits and shell commands on this computer.
+                        </p>
+                    </div>
+                </button>
+            </div>
+
+            {/* Advanced settings hidden by default */}
+            <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+                <CollapsibleTrigger className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground hover:text-foreground transition-colors">
+                    <Settings2 className="size-3.5" />
+                    Advanced machine details (alias, role &amp; notes)
+                    <ChevronDown className={cn('size-3.5 transition-transform', advancedOpen && 'rotate-180')} />
+                </CollapsibleTrigger>
+                <CollapsibleContent>
+                    <div className="mt-3 grid gap-3 rounded-lg border bg-muted/20 p-3.5 sm:grid-cols-3">
+                        <div className="space-y-1.5">
+                            <Label htmlFor={`alias-${machine.device_id}`} className="text-xs">
+                                Short alias
+                            </Label>
+                            <Input
+                                id={`alias-${machine.device_id}`}
+                                required
+                                maxLength={63}
+                                pattern="[a-z][a-z0-9-]*"
+                                className="bg-background"
+                                value={form.data.alias}
+                                onChange={(e) => form.setData('alias', e.target.value)}
+                            />
+                        </div>
+                        <div className="space-y-1.5">
+                            <Label htmlFor={`role-${machine.device_id}`} className="text-xs">
+                                Role tag
+                            </Label>
+                            <Input
+                                id={`role-${machine.device_id}`}
+                                required
+                                maxLength={63}
+                                pattern="[a-z][a-z0-9-]*"
+                                className="bg-background"
+                                value={form.data.machine_role}
+                                onChange={(e) => form.setData('machine_role', e.target.value)}
+                            />
+                        </div>
+                        <div className="space-y-1.5">
+                            <Label htmlFor={`env-${machine.device_id}`} className="text-xs">
+                                Environment
+                            </Label>
+                            <select
+                                id={`env-${machine.device_id}`}
+                                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                value={form.data.environment}
+                                onChange={(e) => form.setData('environment', e.target.value)}
+                            >
+                                <option value="development">development</option>
+                                <option value="testing">testing</option>
+                                <option value="staging">staging (read-only)</option>
+                                <option value="production">production (read-only)</option>
+                                <option value="other">other (read-only)</option>
+                            </select>
+                        </div>
+                        <div className="space-y-1.5 sm:col-span-3">
+                            <Label htmlFor={`desc-${machine.device_id}`} className="text-xs">
+                                Note (optional)
+                            </Label>
+                            <Input
+                                id={`desc-${machine.device_id}`}
+                                maxLength={500}
+                                className="bg-background"
+                                placeholder="e.g. Main office laptop"
+                                value={form.data.description}
+                                onChange={(e) => form.setData('description', e.target.value)}
+                            />
+                        </div>
+                    </div>
+                </CollapsibleContent>
+            </Collapsible>
+
+            {(form.errors.alias ||
+                form.errors.machine_role ||
+                form.errors.environment ||
+                form.errors.description ||
+                form.errors.device_id) && (
+                <p className="text-xs text-destructive">
+                    {form.errors.alias ||
+                        form.errors.machine_role ||
+                        form.errors.environment ||
+                        form.errors.description ||
+                        form.errors.device_id}
+                </p>
+            )}
+
+            <div className="flex justify-end border-t pt-3">
+                <Button type="submit" size="sm" disabled={form.processing}>
+                    {form.processing ? 'Saving…' : 'Save computer settings'}
+                </Button>
             </div>
         </form>
     );
@@ -404,55 +389,85 @@ export default function Project({
 }) {
     const { project, workspaces, members, bindings, grants } = detail;
     const base = '/organizations/' + organizationId + '/projects/' + project.id;
-    const workspaceForm = useForm({ name: '' });
+    const activeDevices = devices.filter((d) => !d.revoked);
+
+    const [activeTab, setActiveTab] = useState<ProjectTab>('folders');
+    const [renameOpen, setRenameOpen] = useState(false);
+    const [addFolderOpen, setAddFolderOpen] = useState(false);
+    const [addMemberOpen, setAddMemberOpen] = useState(false);
+    const [bindWorkspace, setBindWorkspace] = useState<Workspace | null>(null);
+    const [accessBinding, setAccessBinding] = useState<{ binding: Binding; workspace: Workspace } | null>(null);
+    const [setupBinding, setSetupBinding] = useState<{ binding: Binding; workspace: Workspace } | null>(null);
+    const [profileIdHelper, setProfileIdHelper] = useState('');
+    const [confirmAction, setConfirmAction] = useState<ConfirmState>(null);
+
+    const renameForm = useForm({ name: project.name });
+    const folderForm = useForm({
+        name: '',
+        device_id: activeDevices.length === 1 ? activeDevices[0].id : '',
+        requested_root: '',
+        capability: 'execute',
+    });
+    const [folderNameTouched, setFolderNameTouched] = useState(false);
+
+    const bindForm = useForm({
+        device_id: activeDevices.length === 1 ? activeDevices[0].id : '',
+        requested_root: '',
+    });
+
+    const grantForm = useForm({
+        user_id: members.length === 1 ? members[0].user_id : '',
+        capability: 'execute',
+    });
+
     const memberForm = useForm({ user_id: '', role: 'developer' });
-    const [activeTab, setActiveTab] = useState<ProjectTab>('workspaces');
 
     const activeBindings = bindings.filter((b) => b.state === 'pending');
-    const hasWorkspace = workspaces.length > 0;
-    const hasBinding = activeBindings.length > 0;
-    const hasGrant = grants.length > 0;
-    const machinesConfigured =
-        machines.length > 0 && machines.every((m) => Boolean(m.alias && m.machine_role && m.environment));
-    const setupComplete = hasWorkspace && hasBinding && hasGrant && machinesConfigured;
-
+    const onlineByDeviceName = new Map((projectContext?.machines ?? []).map((m) => [m.display_name, m.online]));
     const onlineByDeviceId = new Map((projectContext?.machines ?? []).map((m) => [m.device_id, m.online]));
     const unconfiguredMachinesCount = machines.filter((m) => !(m.alias && m.machine_role && m.environment)).length;
+    const setupReady = activeBindings.length > 0 && grants.length > 0 && unconfiguredMachinesCount === 0;
 
-    const setupSteps = [
-        {
-            num: 1,
-            title: 'Create workspace',
-            done: hasWorkspace,
-            tab: 'workspaces' as ProjectTab,
-            detail: hasWorkspace ? `${workspaces.length} created` : 'Name a workspace below',
-        },
-        {
-            num: 2,
-            title: 'Bind machine folder',
-            done: hasBinding,
-            tab: 'workspaces' as ProjectTab,
-            detail: hasBinding ? `${activeBindings.length} bound` : 'Link a local path to a device',
-        },
-        {
-            num: 3,
-            title: 'Grant member access',
-            done: hasGrant,
-            tab: 'workspaces' as ProjectTab,
-            detail: hasGrant ? `${grants.length} grant${grants.length === 1 ? '' : 's'}` : 'Choose Read / Write / Shell',
-        },
-        {
-            num: 4,
-            title: 'Set machine environment',
-            done: machinesConfigured,
-            tab: 'machines' as ProjectTab,
-            detail: machinesConfigured
-                ? 'Configured'
-                : hasBinding
-                  ? 'Pick alias & development env'
-                  : 'Available after step 2',
-        },
-    ];
+    const copyText = async (value: string, label: string) => {
+        try {
+            await navigator.clipboard.writeText(value);
+        } catch {
+            const area = document.createElement('textarea');
+            area.value = value;
+            area.style.position = 'fixed';
+            area.style.opacity = '0';
+            document.body.appendChild(area);
+            area.select();
+            document.execCommand('copy');
+            document.body.removeChild(area);
+        }
+        toast.success(`${label} copied`);
+    };
+
+    const openAddFolder = () => {
+        setFolderNameTouched(false);
+        folderForm.setData({
+            name: '',
+            device_id: activeDevices.length === 1 ? activeDevices[0].id : '',
+            requested_root: '',
+            capability: 'execute',
+        });
+        folderForm.clearErrors();
+        setAddFolderOpen(true);
+    };
+
+    const openRename = () => {
+        renameForm.setData('name', project.name);
+        renameForm.clearErrors();
+        setRenameOpen(true);
+    };
+
+    const currentAccessGrants = accessBinding ? grants.filter((g) => g.binding_id === accessBinding.binding.id) : [];
+    const selectedGrantMember = members.find((m) => m.user_id === grantForm.data.user_id);
+
+    const setupPolicyCmd = setupBinding
+        ? `roxi-agent owner-policy-set-root ~/.local/state/roxi-agent ${profileIdHelper.trim() || '<PROFILE_ID>'} ${project.id} ${setupBinding.workspace.id} ${setupBinding.binding.id} "${setupBinding.binding.requested_root}"`
+        : '';
 
     return (
         <AppShell
@@ -462,112 +477,93 @@ export default function Project({
                 { label: project.name },
             ]}
             title={project.name}
-            subtitle="Configure local workspace roots, machine environments, and member permissions for MCP access."
+            subtitle="Choose which folders on your computers this project can access."
             badges={
                 <>
                     <Badge variant="secondary" className="capitalize">
                         {project.role}
                     </Badge>
-                    {operationsEnabled && (
-                        <Badge className="bg-emerald-600 text-white hover:bg-emerald-600">Operations enabled</Badge>
+                    {operationsEnabled && setupReady && (
+                        <Badge className="bg-emerald-600 text-white hover:bg-emerald-600">Ready</Badge>
                     )}
                 </>
             }
             actions={
                 <>
-                    <CopyButton value={project.id} label="Copy Project UUID" copiedLabel="UUID Copied" />
-                    <Link href={base + '/jobs'}>
-                        <Button size="sm" variant="outline" className="gap-1.5">
-                            <ClipboardList className="size-4" />
-                            Job requests
+                    {canManage && (
+                        <Button size="sm" onClick={openAddFolder}>
+                            <FolderPlus className="size-4" />
+                            Add folder
                         </Button>
-                    </Link>
+                    )}
+                    <DropdownMenu>
+                        <DropdownMenuTrigger
+                            aria-label="Project options"
+                            className={cn(buttonVariants({ variant: 'outline', size: 'icon' }), 'size-8')}
+                        >
+                            <MoreHorizontal className="size-4" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                            {canManage && (
+                                <DropdownMenuItem onSelect={openRename}>
+                                    <Pencil className="size-4" />
+                                    Rename project
+                                </DropdownMenuItem>
+                            )}
+                            <DropdownMenuItem onSelect={() => void copyText(project.id, 'Project ID')}>
+                                <Copy className="size-4" />
+                                Copy project ID
+                            </DropdownMenuItem>
+                            <DropdownMenuSeparator />
+                            <DropdownMenuItem onSelect={() => router.visit(base + '/jobs')}>
+                                <ClipboardList className="size-4" />
+                                View activity log
+                            </DropdownMenuItem>
+                        </DropdownMenuContent>
+                    </DropdownMenu>
                 </>
             }
             navItems={[
-                { label: 'Configuration', href: base, active: true, icon: <FolderCode className="size-4" /> },
-                { label: 'Job requests', href: base + '/jobs', icon: <ClipboardList className="size-4" /> },
+                { label: 'Overview', href: base, active: true, icon: <FolderCode className="size-4" /> },
+                { label: 'Activity', href: base + '/jobs', icon: <ClipboardList className="size-4" /> },
             ]}
         >
             <Head title={project.name} />
 
-            {/* Guided Setup Checklist (shown prominently until complete, compact when done) */}
-            {canManage && !setupComplete && (
-                <Card className="border-primary/25 bg-primary/[0.03]">
-                    <CardHeader className="pb-3">
-                        <CardTitle className="flex items-center gap-2 text-base">
-                            <ShieldCheck className="size-4 text-primary" />
-                            Project setup checklist
-                        </CardTitle>
-                        <CardDescription>
-                            Complete these 4 steps so your MCP client can read, edit, or run commands on your machine.
-                        </CardDescription>
-                    </CardHeader>
-                    <CardContent>
-                        <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
-                            {setupSteps.map((step) => (
-                                <button
-                                    key={step.num}
-                                    type="button"
-                                    onClick={() => setActiveTab(step.tab)}
-                                    className={cn(
-                                        'flex items-start gap-2.5 rounded-lg border bg-background p-3 text-left transition-colors hover:border-primary/40',
-                                        step.done && 'border-emerald-200 bg-emerald-50/40 dark:border-emerald-900 dark:bg-emerald-950/20',
-                                    )}
-                                >
-                                    {step.done ? (
-                                        <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-emerald-600" />
-                                    ) : (
-                                        <Circle className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                                    )}
-                                    <div className="min-w-0">
-                                        <div className="text-xs font-semibold">
-                                            {step.num}. {step.title}
-                                        </div>
-                                        <div className="mt-0.5 text-[11px] text-muted-foreground">{step.detail}</div>
-                                    </div>
-                                </button>
-                            ))}
-                        </div>
-                    </CardContent>
-                </Card>
-            )}
-
-            {/* Warning if machines still need environment configured */}
-            {canManage && unconfiguredMachinesCount > 0 && activeTab !== 'machines' && (
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
-                    <div className="flex items-center gap-2.5">
-                        <AlertTriangle className="size-4 shrink-0 text-amber-600" />
+            {/* Warning only when a bound computer needs its mode saved */}
+            {canManage && unconfiguredMachinesCount > 0 && activeTab !== 'computers' && (
+                <Alert className="border-amber-200 bg-amber-50/70 text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                    <AlertTriangle className="size-4 text-amber-600" />
+                    <AlertTitle>One quick setting left</AlertTitle>
+                    <AlertDescription className="flex flex-wrap items-center justify-between gap-3 w-full">
                         <span>
-                            <strong>{unconfiguredMachinesCount} bound machine</strong> still needs an alias and{' '}
-                            <code className="rounded bg-amber-100 px-1 py-0.5 text-xs dark:bg-amber-900/60">
-                                development
-                            </code>{' '}
-                            environment before Write or Shell commands are allowed.
+                            {unconfiguredMachinesCount} computer needs its mode saved before file editing or commands
+                            can run.
                         </span>
-                    </div>
-                    <Button size="sm" variant="outline" onClick={() => setActiveTab('machines')}>
-                        Configure machine
-                    </Button>
-                </div>
+                        <Button size="sm" variant="outline" onClick={() => setActiveTab('computers')}>
+                            Review computer
+                        </Button>
+                    </AlertDescription>
+                </Alert>
             )}
 
-            {/* Tabs */}
+            {/* Single clean tab switcher */}
             <div className="inline-flex flex-wrap rounded-lg border bg-background p-1 shadow-2xs">
                 {(
                     [
-                        { key: 'workspaces', label: 'Workspaces & Access', count: workspaces.length, icon: FolderGit2 },
+                        { key: 'folders', label: 'Folders', count: activeBindings.length || workspaces.length, icon: FolderGit2 },
                         {
-                            key: 'machines',
-                            label: 'Machines',
+                            key: 'computers',
+                            label: 'Computers',
                             count: Math.max(machines.length, projectContext?.machines.length ?? 0),
                             icon: Monitor,
                             alert: unconfiguredMachinesCount > 0,
                         },
-                        { key: 'members', label: 'Members', count: members.length, icon: Users },
+                        { key: 'team', label: 'Team', count: members.length, icon: Users },
                     ] as const
                 ).map((tab) => {
                     const Icon = tab.icon;
+                    const active = activeTab === tab.key;
                     return (
                         <button
                             key={tab.key}
@@ -575,7 +571,7 @@ export default function Project({
                             onClick={() => setActiveTab(tab.key)}
                             className={cn(
                                 'inline-flex items-center gap-2 rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors',
-                                activeTab === tab.key
+                                active
                                     ? 'bg-primary text-primary-foreground shadow-2xs'
                                     : 'text-muted-foreground hover:text-foreground',
                             )}
@@ -585,471 +581,1000 @@ export default function Project({
                             <span
                                 className={cn(
                                     'rounded-full px-1.5 text-[11px]',
-                                    activeTab === tab.key
-                                        ? 'bg-primary-foreground/20'
-                                        : 'bg-muted text-muted-foreground',
+                                    active ? 'bg-primary-foreground/20' : 'bg-muted text-muted-foreground',
                                 )}
                             >
                                 {tab.count}
                             </span>
                             {'alert' in tab && tab.alert && (
-                                <span className="size-2 rounded-full bg-amber-500" title="Needs configuration" />
+                                <span className="size-2 rounded-full bg-amber-500" title="Needs setup" />
                             )}
                         </button>
                     );
                 })}
             </div>
 
-            {/* TAB 1: WORKSPACES & ACCESS */}
-            {activeTab === 'workspaces' && (
+            {/* TAB 1: FOLDERS */}
+            {activeTab === 'folders' && (
                 <div className="space-y-4">
-                    <Card>
-                        <CardHeader className="pb-4">
-                            <div className="flex flex-wrap items-start justify-between gap-4">
-                                <div>
-                                    <CardTitle>Workspaces</CardTitle>
-                                    <CardDescription>
-                                        Group local directories on your enrolled machines and control who can read,
-                                        write, or run shell commands.
-                                    </CardDescription>
-                                </div>
+                    {workspaces.length === 0 ? (
+                        <Card className="border-dashed">
+                            <CardContent className="flex flex-col items-center justify-center py-14 text-center">
+                                <span className="mb-3 flex size-12 items-center justify-center rounded-full bg-primary/10 text-primary">
+                                    <FolderPlus className="size-6" />
+                                </span>
+                                <h2 className="text-base font-semibold">No folders connected yet</h2>
+                                <p className="mt-1 max-w-md text-sm text-muted-foreground">
+                                    Pick a connected computer and choose a folder path. We will set up access and
+                                    computer defaults automatically in one step.
+                                </p>
                                 {canManage && (
-                                    <form
-                                        className="flex flex-wrap items-start gap-2"
-                                        onSubmit={(e) => {
-                                            e.preventDefault();
-                                            workspaceForm.post(base + '/workspaces', {
-                                                preserveScroll: true,
-                                                onSuccess: () => workspaceForm.reset(),
-                                            });
-                                        }}
-                                    >
-                                        <div className="space-y-1">
-                                            <Input
-                                                aria-label="Workspace name"
-                                                className="w-52"
-                                                required
-                                                maxLength={120}
-                                                placeholder="Workspace name (e.g. Main)"
-                                                value={workspaceForm.data.name}
-                                                onChange={(e) => workspaceForm.setData('name', e.target.value)}
-                                            />
-                                            {workspaceForm.errors.name && (
-                                                <p className="text-xs text-destructive">{workspaceForm.errors.name}</p>
-                                            )}
-                                        </div>
-                                        <Button type="submit" disabled={workspaceForm.processing} className="gap-1.5">
-                                            <Plus className="size-4" />
-                                            Create workspace
-                                        </Button>
-                                    </form>
-                                )}
-                            </div>
-                        </CardHeader>
-
-                        <CardContent className="space-y-4">
-                            {workspaces.length === 0 && (
-                                <div className="rounded-lg border border-dashed py-10 text-center">
-                                    <FolderGit2 className="mx-auto mb-2.5 size-8 text-muted-foreground/60" />
-                                    <p className="font-medium">No workspaces yet</p>
-                                    <p className="mt-1 text-sm text-muted-foreground">
-                                        Create a workspace above (for example{' '}
-                                        <code className="rounded bg-muted px-1 py-0.5 text-xs">Main</code>), then bind a
-                                        folder path on your machine.
-                                    </p>
-                                </div>
-                            )}
-
-                            {workspaces.map((w) => {
-                                const wsBindings = bindings.filter((b) => b.workspace_id === w.id);
-                                return (
-                                    <div key={w.id} className="rounded-xl border bg-background p-4 space-y-4">
-                                        <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
-                                            <div className="flex items-center gap-2">
-                                                <FolderGit2 className="size-4 text-primary" />
-                                                <h2 className="font-semibold">{w.name}</h2>
-                                                <Badge variant="outline" className="font-mono text-[11px]">
-                                                    {w.id.slice(0, 8)}
-                                                </Badge>
-                                            </div>
-                                            <CopyButton value={w.id} label="Copy Workspace ID" variant="ghost" />
-                                        </div>
-
-                                        {wsBindings.length === 0 && (
-                                            <p className="text-xs text-muted-foreground">
-                                                No machine folders bound to this workspace yet.
-                                            </p>
-                                        )}
-
-                                        {wsBindings.map((b) => {
-                                            const bindingGrants = grants.filter((g) => g.binding_id === b.id);
-                                            const policyCmd = `roxi-agent owner-policy-set-root ~/.local/state/roxi-agent <PROFILE_ID> ${project.id} ${w.id} ${b.id} "${b.requested_root}"`;
-                                            const isRevoked = b.state === 'revoked';
-
-                                            return (
-                                                <div
-                                                    key={b.id}
-                                                    className="rounded-lg border bg-muted/25 p-3.5 space-y-3"
-                                                >
-                                                    <div className="flex flex-wrap items-start justify-between gap-3">
-                                                        <div className="flex items-start gap-2.5 min-w-0">
-                                                            <Monitor className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                                                            <div className="min-w-0 space-y-0.5">
-                                                                <div className="flex flex-wrap items-center gap-2">
-                                                                    <span className="font-medium text-sm">
-                                                                        {b.device_name}
-                                                                    </span>
-                                                                    <Badge
-                                                                        variant={isRevoked ? 'destructive' : 'secondary'}
-                                                                        className={cn(
-                                                                            !isRevoked &&
-                                                                                operationsEnabled &&
-                                                                                'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
-                                                                        )}
-                                                                    >
-                                                                        {isRevoked
-                                                                            ? 'Revoked'
-                                                                            : operationsEnabled
-                                                                              ? 'Active binding'
-                                                                              : b.state}
-                                                                    </Badge>
-                                                                </div>
-                                                                <p className="break-all font-mono text-xs text-muted-foreground">
-                                                                    {b.requested_root}
-                                                                </p>
-                                                            </div>
-                                                        </div>
-
-                                                        {canManage && !isRevoked && (
-                                                            <Button
-                                                                size="sm"
-                                                                variant="ghost"
-                                                                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                                                onClick={() => {
-                                                                    if (window.confirm('Revoke this folder binding?'))
-                                                                        router.post(
-                                                                            base + '/bindings/' + b.id + '/revoke',
-                                                                        );
-                                                                }}
-                                                            >
-                                                                <Trash2 className="size-3.5" />
-                                                                Revoke
-                                                            </Button>
-                                                        )}
-                                                    </div>
-
-                                                    {/* Local Agent Policy Command helper */}
-                                                    {!isRevoked && operationsEnabled && (
-                                                        <div className="rounded-md border bg-background p-2.5 space-y-1.5">
-                                                            <div className="flex items-center justify-between gap-2">
-                                                                <span className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                                                                    <Terminal className="size-3.5" />
-                                                                    Register this folder on your agent (owner-policy)
-                                                                </span>
-                                                                <CopyButton
-                                                                    value={policyCmd}
-                                                                    label="Copy CLI command"
-                                                                    size="sm"
-                                                                    variant="outline"
-                                                                />
-                                                            </div>
-                                                            <code className="block overflow-x-auto whitespace-nowrap font-mono text-[11px] text-muted-foreground">
-                                                                {policyCmd}
-                                                            </code>
-                                                        </div>
-                                                    )}
-
-                                                    {/* Member Grants */}
-                                                    <div className="space-y-2">
-                                                        <p className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
-                                                            Access grants
-                                                        </p>
-                                                        {bindingGrants.length === 0 && (
-                                                            <p className="text-xs text-amber-700 dark:text-amber-400">
-                                                                No member has access yet — add a grant below.
-                                                            </p>
-                                                        )}
-                                                        {bindingGrants.map((g) => (
-                                                            <div
-                                                                key={g.user_id}
-                                                                className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-background px-3 py-2 text-sm"
-                                                            >
-                                                                <div className="flex items-center gap-2">
-                                                                    <span className="font-medium">
-                                                                        {members.find((m) => m.user_id === g.user_id)
-                                                                            ?.name ?? g.user_id}
-                                                                    </span>
-                                                                    <Badge variant="secondary">
-                                                                        {capabilityLabel[g.capability] ?? g.capability}
-                                                                    </Badge>
-                                                                </div>
-                                                                {canManage && (
-                                                                    <Button
-                                                                        size="sm"
-                                                                        variant="ghost"
-                                                                        className="h-7 text-xs text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                                                        onClick={() =>
-                                                                            router.post(
-                                                                                base +
-                                                                                    '/bindings/' +
-                                                                                    b.id +
-                                                                                    '/grants/' +
-                                                                                    g.user_id +
-                                                                                    '/remove',
-                                                                            )
-                                                                        }
-                                                                    >
-                                                                        Remove
-                                                                    </Button>
-                                                                )}
-                                                            </div>
-                                                        ))}
-
-                                                        {canManage && !isRevoked && (
-                                                            <GrantForm
-                                                                base={base}
-                                                                binding={b}
-                                                                members={members}
-                                                                operationsEnabled={operationsEnabled}
-                                                            />
-                                                        )}
-                                                    </div>
-                                                </div>
-                                            );
-                                        })}
-
-                                        {canManage && (
-                                            <BindingForm base={base} workspace={w} devices={devices} />
-                                        )}
-                                    </div>
-                                );
-                            })}
-                        </CardContent>
-                    </Card>
-                </div>
-            )}
-
-            {/* TAB 2: MACHINES */}
-            {activeTab === 'machines' && (
-                <div className="space-y-4">
-                    {canManage && (
-                        <Card>
-                            <CardHeader>
-                                <CardTitle>Machine context &amp; environments</CardTitle>
-                                <CardDescription>
-                                    Give each bound machine a short alias and environment. Set environment to{' '}
-                                    <code className="rounded bg-muted px-1 py-0.5 text-xs">development</code> or{' '}
-                                    <code className="rounded bg-muted px-1 py-0.5 text-xs">testing</code> to enable
-                                    file writes and shell execution.
-                                </CardDescription>
-                            </CardHeader>
-                            <CardContent className="space-y-4">
-                                {machines.length === 0 ? (
-                                    <div className="rounded-lg border border-dashed py-8 text-center">
-                                        <Monitor className="mx-auto mb-2 size-8 text-muted-foreground/60" />
-                                        <p className="text-sm font-medium">No bound machines yet</p>
-                                        <p className="mt-1 text-xs text-muted-foreground">
-                                            Bind a machine to a workspace in the{' '}
-                                            <button
-                                                type="button"
-                                                onClick={() => setActiveTab('workspaces')}
-                                                className="underline underline-offset-4"
-                                            >
-                                                Workspaces &amp; Access
-                                            </button>{' '}
-                                            tab first.
-                                        </p>
-                                    </div>
-                                ) : (
-                                    machines.map((machine) => (
-                                        <MachineContextForm
-                                            key={machine.device_id}
-                                            base={base}
-                                            machine={machine}
-                                            online={onlineByDeviceId.get(machine.device_id)}
-                                        />
-                                    ))
+                                    <Button className="mt-5" onClick={openAddFolder}>
+                                        <Plus className="size-4" />
+                                        Add your first folder
+                                    </Button>
                                 )}
                             </CardContent>
                         </Card>
-                    )}
+                    ) : (
+                        <div className="space-y-3">
+                            {workspaces.map((w) => {
+                                const wsBindings = bindings.filter((b) => b.workspace_id === w.id);
 
-                    {/* Live MCP routing summary */}
-                    <Card>
-                        <CardHeader>
-                            <CardTitle className="text-base">Effective MCP routing view</CardTitle>
-                            <CardDescription>
-                                Exact machines and workspaces visible to your account over MCP right now.
-                            </CardDescription>
-                        </CardHeader>
-                        <CardContent className="space-y-3">
-                            {!projectContext?.machines.length && (
-                                <p className="text-sm text-muted-foreground">
-                                    No machines with granted workspaces are visible to your account yet.
-                                </p>
-                            )}
-                            {projectContext?.machines.map((machine) => (
-                                <div key={machine.device_id} className="rounded-lg border bg-background p-3.5 space-y-2">
-                                    <div className="flex flex-wrap items-center gap-2">
-                                        <Monitor className="size-4 text-muted-foreground" />
-                                        <span className="font-medium text-sm">
-                                            {machine.alias ?? machine.display_name}
-                                        </span>
-                                        <Badge variant="secondary">{machine.machine_role ?? 'Unclassified'}</Badge>
-                                        <Badge variant="secondary">{machine.environment ?? 'Unconfigured'}</Badge>
-                                        <Badge
-                                            variant="outline"
-                                            className={cn(
-                                                machine.online &&
-                                                    'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
-                                            )}
-                                        >
-                                            {machine.online ? 'Online' : 'Offline'}
-                                        </Badge>
-                                    </div>
-                                    {machine.description && (
-                                        <p className="text-xs text-muted-foreground">{machine.description}</p>
-                                    )}
-                                    <div className="space-y-1 pt-1">
-                                        {machine.workspaces.map((w) => (
-                                            <div
-                                                key={w.binding_id}
-                                                className="flex flex-wrap items-center gap-2 rounded bg-muted/40 px-2.5 py-1.5 text-xs"
-                                            >
-                                                <span className="font-medium">{w.workspace_name}</span>
-                                                <code className="text-muted-foreground break-all">
-                                                    {w.requested_root}
-                                                </code>
-                                                <Badge variant="secondary" className="ml-auto text-[11px]">
-                                                    {capabilityLabel[w.requested_capability] ?? w.requested_capability}
-                                                </Badge>
-                                            </div>
-                                        ))}
-                                    </div>
-                                </div>
-                            ))}
-                        </CardContent>
-                    </Card>
+                                if (wsBindings.length === 0) {
+                                    return (
+                                        <Card key={w.id}>
+                                            <CardContent className="flex flex-wrap items-center justify-between gap-3 py-4">
+                                                <div className="flex items-center gap-3">
+                                                    <span className="flex size-9 items-center justify-center rounded-lg bg-muted">
+                                                        <FolderGit2 className="size-4 text-muted-foreground" />
+                                                    </span>
+                                                    <div>
+                                                        <div className="font-semibold text-sm">{w.name}</div>
+                                                        <p className="text-xs text-muted-foreground">
+                                                            Not linked to any computer folder yet.
+                                                        </p>
+                                                    </div>
+                                                </div>
+                                                {canManage && (
+                                                    <Button
+                                                        size="sm"
+                                                        variant="outline"
+                                                        onClick={() => {
+                                                            bindForm.setData({
+                                                                device_id:
+                                                                    activeDevices.length === 1
+                                                                        ? activeDevices[0].id
+                                                                        : '',
+                                                                requested_root: '',
+                                                            });
+                                                            setBindWorkspace(w);
+                                                        }}
+                                                    >
+                                                        <Plus className="size-4" />
+                                                        Link computer folder
+                                                    </Button>
+                                                )}
+                                            </CardContent>
+                                        </Card>
+                                    );
+                                }
+
+                                return wsBindings.map((b) => {
+                                    const bindingGrants = grants.filter((g) => g.binding_id === b.id);
+                                    const isRevoked = b.state === 'revoked';
+                                    const isOnline = onlineByDeviceName.get(b.device_name);
+
+                                    return (
+                                        <Card key={b.id} className={cn(isRevoked && 'opacity-70')}>
+                                            <CardContent className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center sm:justify-between">
+                                                <div className="flex items-start gap-3.5 min-w-0">
+                                                    <span className="mt-0.5 flex size-10 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                                                        <FolderGit2 className="size-5" />
+                                                    </span>
+                                                    <div className="min-w-0 space-y-1">
+                                                        <div className="flex flex-wrap items-center gap-2">
+                                                            <span className="font-semibold text-sm">{w.name}</span>
+                                                            <span className="inline-flex items-center gap-1.5 rounded-full border bg-muted/40 px-2 py-0.5 text-xs">
+                                                                <span
+                                                                    className={cn(
+                                                                        'size-1.5 rounded-full',
+                                                                        isOnline
+                                                                            ? 'bg-emerald-500'
+                                                                            : 'bg-muted-foreground/50',
+                                                                    )}
+                                                                />
+                                                                {b.device_name}
+                                                            </span>
+                                                            {isRevoked ? (
+                                                                <Badge variant="destructive">Revoked</Badge>
+                                                            ) : bindingGrants.length === 0 ? (
+                                                                <Badge
+                                                                    variant="outline"
+                                                                    className="border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-300"
+                                                                >
+                                                                    No access granted
+                                                                </Badge>
+                                                            ) : (
+                                                                bindingGrants.map((g) => (
+                                                                    <Badge key={g.user_id} variant="secondary">
+                                                                        {capabilityInfo[g.capability]?.short ??
+                                                                            g.capability}
+                                                                    </Badge>
+                                                                ))
+                                                            )}
+                                                        </div>
+                                                        <p className="break-all font-mono text-xs text-muted-foreground">
+                                                            {b.requested_root}
+                                                        </p>
+                                                    </div>
+                                                </div>
+
+                                                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                                                    {!isRevoked && operationsEnabled && (
+                                                        <Button
+                                                            size="sm"
+                                                            variant="outline"
+                                                            onClick={() => setSetupBinding({ binding: b, workspace: w })}
+                                                        >
+                                                            <Terminal className="size-3.5" />
+                                                            Allow on computer
+                                                        </Button>
+                                                    )}
+
+                                                    {canManage && !isRevoked && (
+                                                        <DropdownMenu>
+                                                            <DropdownMenuTrigger
+                                                                aria-label={`Folder options for ${w.name}`}
+                                                                className={cn(
+                                                                    buttonVariants({ variant: 'ghost', size: 'icon' }),
+                                                                    'size-8',
+                                                                )}
+                                                            >
+                                                                <MoreHorizontal className="size-4" />
+                                                            </DropdownMenuTrigger>
+                                                            <DropdownMenuContent align="end">
+                                                                <DropdownMenuItem
+                                                                    onSelect={() => {
+                                                                        grantForm.setData({
+                                                                            user_id:
+                                                                                members.length === 1
+                                                                                    ? members[0].user_id
+                                                                                    : '',
+                                                                            capability: 'execute',
+                                                                        });
+                                                                        setAccessBinding({ binding: b, workspace: w });
+                                                                    }}
+                                                                >
+                                                                    <ShieldCheck className="size-4" />
+                                                                    Manage access ({bindingGrants.length})
+                                                                </DropdownMenuItem>
+                                                                <DropdownMenuItem
+                                                                    onSelect={() => {
+                                                                        bindForm.setData({
+                                                                            device_id:
+                                                                                activeDevices.length === 1
+                                                                                    ? activeDevices[0].id
+                                                                                    : '',
+                                                                            requested_root: '',
+                                                                        });
+                                                                        setBindWorkspace(w);
+                                                                    }}
+                                                                >
+                                                                    <Laptop className="size-4" />
+                                                                    Add another computer
+                                                                </DropdownMenuItem>
+                                                                <DropdownMenuItem
+                                                                    onSelect={() =>
+                                                                        void copyText(
+                                                                            `project=${project.id} workspace=${w.id} binding=${b.id}`,
+                                                                            'Folder IDs',
+                                                                        )
+                                                                    }
+                                                                >
+                                                                    <Copy className="size-4" />
+                                                                    Copy technical IDs
+                                                                </DropdownMenuItem>
+                                                                <DropdownMenuSeparator />
+                                                                <DropdownMenuItem
+                                                                    variant="destructive"
+                                                                    onSelect={() =>
+                                                                        setConfirmAction({
+                                                                            title: `Remove ${w.name} on ${b.device_name}?`,
+                                                                            description:
+                                                                                'Your AI client will immediately stop accessing this folder. Files on your computer are untouched.',
+                                                                            confirmLabel: 'Revoke folder access',
+                                                                            onConfirm: () =>
+                                                                                router.post(
+                                                                                    base +
+                                                                                        '/bindings/' +
+                                                                                        b.id +
+                                                                                        '/revoke',
+                                                                                    {},
+                                                                                    {
+                                                                                        preserveScroll: true,
+                                                                                        onSuccess: () =>
+                                                                                            toast.success(
+                                                                                                'Folder access revoked',
+                                                                                            ),
+                                                                                    },
+                                                                                ),
+                                                                        })
+                                                                    }
+                                                                >
+                                                                    <Trash2 className="size-4" />
+                                                                    Revoke folder
+                                                                </DropdownMenuItem>
+                                                            </DropdownMenuContent>
+                                                        </DropdownMenu>
+                                                    )}
+                                                </div>
+                                            </CardContent>
+                                        </Card>
+                                    );
+                                });
+                            })}
+                        </div>
+                    )}
                 </div>
             )}
 
-            {/* TAB 3: MEMBERS */}
-            {activeTab === 'members' && (
+            {/* TAB 2: COMPUTERS */}
+            {activeTab === 'computers' && (
+                <div className="space-y-4">
+                    {machines.length === 0 ? (
+                        <Card className="border-dashed">
+                            <CardContent className="py-12 text-center">
+                                <Monitor className="mx-auto mb-2.5 size-8 text-muted-foreground/60" />
+                                <p className="text-sm font-medium">No computers linked to this project yet</p>
+                                <p className="mt-1 text-xs text-muted-foreground">
+                                    Add a folder first and your computer will show up here automatically.
+                                </p>
+                                {canManage && (
+                                    <Button size="sm" className="mt-4" onClick={openAddFolder}>
+                                        <FolderPlus className="size-4" />
+                                        Add folder
+                                    </Button>
+                                )}
+                            </CardContent>
+                        </Card>
+                    ) : (
+                        canManage &&
+                        machines.map((machine) => (
+                            <ComputerCard
+                                key={machine.device_id}
+                                base={base}
+                                machine={machine}
+                                online={onlineByDeviceId.get(machine.device_id)}
+                            />
+                        ))
+                    )}
+
+                    {/* Clean live summary for non-owners or verification */}
+                    {projectContext && projectContext.machines.length > 0 && (
+                        <Card>
+                            <CardHeader className="pb-3">
+                                <CardTitle className="text-base flex items-center gap-2">
+                                    <CheckCircle2 className="size-4 text-emerald-600" />
+                                    Active MCP connections
+                                </CardTitle>
+                                <CardDescription>
+                                    Exact folders visible to your AI client right now.
+                                </CardDescription>
+                            </CardHeader>
+                            <CardContent className="space-y-2.5">
+                                {projectContext.machines.map((machine) => (
+                                    <div key={machine.device_id} className="rounded-lg border bg-background p-3 space-y-2">
+                                        <div className="flex flex-wrap items-center gap-2 text-sm">
+                                            <span className="font-medium">{machine.alias ?? machine.display_name}</span>
+                                            <Badge variant="outline" className="text-xs">
+                                                {machine.environment ?? 'not set'}
+                                            </Badge>
+                                            <Badge
+                                                variant="outline"
+                                                className={cn(
+                                                    'text-xs',
+                                                    machine.online &&
+                                                        'border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
+                                                )}
+                                            >
+                                                {machine.online ? 'Online' : 'Offline'}
+                                            </Badge>
+                                        </div>
+                                        <div className="space-y-1">
+                                            {machine.workspaces.map((w) => (
+                                                <div
+                                                    key={w.binding_id}
+                                                    className="flex flex-wrap items-center justify-between gap-2 rounded bg-muted/40 px-2.5 py-1.5 text-xs"
+                                                >
+                                                    <div className="min-w-0">
+                                                        <span className="font-medium">{w.workspace_name}: </span>
+                                                        <code className="break-all text-muted-foreground">
+                                                            {w.requested_root}
+                                                        </code>
+                                                    </div>
+                                                    <Badge variant="secondary" className="text-[11px]">
+                                                        {capabilityInfo[w.requested_capability]?.short ??
+                                                            w.requested_capability}
+                                                    </Badge>
+                                                </div>
+                                            ))}
+                                        </div>
+                                    </div>
+                                ))}
+                            </CardContent>
+                        </Card>
+                    )}
+                </div>
+            )}
+
+            {/* TAB 3: TEAM */}
+            {activeTab === 'team' && (
                 <Card>
-                    <CardHeader>
-                        <CardTitle>Project members</CardTitle>
-                        <CardDescription>
-                            Organization members must be explicitly added here before they can be granted workspace
-                            access.
-                        </CardDescription>
+                    <CardHeader className="pb-4">
+                        <div className="flex flex-wrap items-start justify-between gap-4">
+                            <div>
+                                <CardTitle>Project team</CardTitle>
+                                <CardDescription>
+                                    People who can see this project and be given access to its folders.
+                                </CardDescription>
+                            </div>
+                            {canManage && eligibleMembers.some((m) => !members.some((p) => p.user_id === m.user_id)) && (
+                                <Button size="sm" onClick={() => setAddMemberOpen(true)}>
+                                    <UserPlus className="size-4" />
+                                    Add teammate
+                                </Button>
+                            )}
+                        </div>
                     </CardHeader>
-                    <CardContent className="space-y-4">
+                    <CardContent>
                         <div className="divide-y rounded-lg border">
                             {members.map((m) => (
                                 <div
                                     key={m.user_id}
                                     className="flex flex-wrap items-center justify-between gap-3 p-3.5"
                                 >
-                                    <div className="flex items-center gap-2.5">
-                                        <span className="flex size-8 items-center justify-center rounded-full bg-muted text-xs font-semibold uppercase">
+                                    <div className="flex items-center gap-3">
+                                        <span className="flex size-9 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold uppercase text-primary">
                                             {m.name.slice(0, 2)}
                                         </span>
-                                        <span className="text-sm font-medium">{m.name}</span>
-                                        <Badge variant="secondary" className="capitalize">
-                                            {m.role}
-                                        </Badge>
+                                        <div>
+                                            <div className="text-sm font-medium">{m.name}</div>
+                                            <div className="text-xs text-muted-foreground capitalize">{m.role}</div>
+                                        </div>
                                     </div>
                                     {canManage && m.role !== 'owner' && (
-                                        <div className="flex items-center gap-2">
-                                            <Button
-                                                size="sm"
-                                                variant="outline"
-                                                onClick={() => {
-                                                    if (
-                                                        window.confirm(
-                                                            'Change role and clear existing workspace grants?',
-                                                        )
-                                                    )
-                                                        router.post(base + '/members', {
-                                                            user_id: m.user_id,
-                                                            role: m.role === 'developer' ? 'viewer' : 'developer',
-                                                        });
-                                                }}
+                                        <DropdownMenu>
+                                            <DropdownMenuTrigger
+                                                aria-label={`Options for ${m.name}`}
+                                                className={cn(
+                                                    buttonVariants({ variant: 'ghost', size: 'icon' }),
+                                                    'size-8',
+                                                )}
                                             >
-                                                Make {m.role === 'developer' ? 'viewer' : 'developer'}
-                                            </Button>
-                                            <Button
-                                                size="sm"
-                                                variant="ghost"
-                                                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                                onClick={() => {
-                                                    if (window.confirm('Remove project member and grants?'))
-                                                        router.post(base + '/members/' + m.user_id + '/remove');
-                                                }}
-                                            >
-                                                Remove
-                                            </Button>
-                                        </div>
+                                                <MoreHorizontal className="size-4" />
+                                            </DropdownMenuTrigger>
+                                            <DropdownMenuContent align="end">
+                                                <DropdownMenuItem
+                                                    onSelect={() =>
+                                                        setConfirmAction({
+                                                            title: `Change ${m.name} to ${m.role === 'developer' ? 'viewer' : 'developer'}?`,
+                                                            description:
+                                                                'Existing folder grants for this teammate will be cleared so you can assign fresh access.',
+                                                            confirmLabel: 'Change role',
+                                                            onConfirm: () =>
+                                                                router.post(
+                                                                    base + '/members',
+                                                                    {
+                                                                        user_id: m.user_id,
+                                                                        role:
+                                                                            m.role === 'developer'
+                                                                                ? 'viewer'
+                                                                                : 'developer',
+                                                                    },
+                                                                    {
+                                                                        preserveScroll: true,
+                                                                        onSuccess: () => toast.success('Role updated'),
+                                                                    },
+                                                                ),
+                                                        })
+                                                    }
+                                                >
+                                                    Switch to {m.role === 'developer' ? 'Viewer' : 'Developer'}
+                                                </DropdownMenuItem>
+                                                <DropdownMenuSeparator />
+                                                <DropdownMenuItem
+                                                    variant="destructive"
+                                                    onSelect={() =>
+                                                        setConfirmAction({
+                                                            title: `Remove ${m.name} from ${project.name}?`,
+                                                            description:
+                                                                'They will lose access to all folders in this project.',
+                                                            confirmLabel: 'Remove teammate',
+                                                            onConfirm: () =>
+                                                                router.post(
+                                                                    base + '/members/' + m.user_id + '/remove',
+                                                                    {},
+                                                                    {
+                                                                        preserveScroll: true,
+                                                                        onSuccess: () =>
+                                                                            toast.success('Teammate removed'),
+                                                                    },
+                                                                ),
+                                                        })
+                                                    }
+                                                >
+                                                    <Trash2 className="size-4" />
+                                                    Remove from project
+                                                </DropdownMenuItem>
+                                            </DropdownMenuContent>
+                                        </DropdownMenu>
                                     )}
                                 </div>
                             ))}
                         </div>
-
-                        {canManage && (
-                            <form
-                                className="space-y-2.5 rounded-lg border bg-muted/30 p-4"
-                                onSubmit={(e) => {
-                                    e.preventDefault();
-                                    memberForm.post(base + '/members', {
-                                        preserveScroll: true,
-                                        onSuccess: () => memberForm.reset(),
-                                    });
-                                }}
-                            >
-                                <Label className="flex items-center gap-1.5 text-sm font-medium">
-                                    <UserPlus className="size-4 text-muted-foreground" />
-                                    Add organization member to project
-                                </Label>
-                                <div className="flex flex-wrap gap-2">
-                                    <select
-                                        aria-label="Organization member"
-                                        required
-                                        className={selectClass}
-                                        value={memberForm.data.user_id}
-                                        onChange={(e) => memberForm.setData('user_id', e.target.value)}
-                                    >
-                                        <option value="">Select member…</option>
-                                        {eligibleMembers
-                                            .filter((m) => !members.some((p) => p.user_id === m.user_id))
-                                            .map((m) => (
-                                                <option key={m.user_id} value={m.user_id}>
-                                                    {m.name}
-                                                </option>
-                                            ))}
-                                    </select>
-                                    <select
-                                        aria-label="Project role"
-                                        className={selectClass}
-                                        value={memberForm.data.role}
-                                        onChange={(e) => memberForm.setData('role', e.target.value)}
-                                    >
-                                        <option value="developer">Developer</option>
-                                        <option value="viewer">Viewer</option>
-                                    </select>
-                                    <Button type="submit" size="sm" disabled={memberForm.processing}>
-                                        Add member
-                                    </Button>
-                                </div>
-                                {(memberForm.errors.user_id || memberForm.errors.role) && (
-                                    <p className="text-xs text-destructive">
-                                        {memberForm.errors.user_id || memberForm.errors.role}
-                                    </p>
-                                )}
-                            </form>
-                        )}
                     </CardContent>
                 </Card>
             )}
+
+            {/* SHEET: 1-Step Add Folder */}
+            <Sheet open={addFolderOpen} onOpenChange={setAddFolderOpen} side="right">
+                <SheetContent className="w-full sm:max-w-lg overflow-y-auto p-6">
+                    <SheetHeader className="p-0">
+                        <SheetTitle className="flex items-center gap-2 text-lg">
+                            <FolderPlus className="size-5 text-primary" />
+                            Add a folder
+                        </SheetTitle>
+                        <SheetDescription>
+                            Connect a folder on one of your computers in one step. Access and computer defaults are
+                            configured automatically.
+                        </SheetDescription>
+                    </SheetHeader>
+
+                    <form
+                        className="mt-6 space-y-5"
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            folderForm.post(base + '/folders', {
+                                preserveScroll: true,
+                                onSuccess: () => {
+                                    setAddFolderOpen(false);
+                                    toast.success('Folder connected! Click "Allow on computer" to finish setup.');
+                                },
+                            });
+                        }}
+                    >
+                        <div className="space-y-1.5">
+                            <Label htmlFor="quick-device">1. Which computer?</Label>
+                            {activeDevices.length === 0 ? (
+                                <Alert className="border-amber-200 bg-amber-50/70 text-amber-950">
+                                    <AlertTriangle className="size-4 text-amber-600" />
+                                    <AlertTitle>No computers connected</AlertTitle>
+                                    <AlertDescription>
+                                        Go to your{' '}
+                                        <Link
+                                            href={'/organizations/' + organizationId}
+                                            className="font-medium underline underline-offset-4"
+                                        >
+                                            Organization page
+                                        </Link>{' '}
+                                        and connect a computer first.
+                                    </AlertDescription>
+                                </Alert>
+                            ) : (
+                                <select
+                                    id="quick-device"
+                                    required
+                                    className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                    value={folderForm.data.device_id}
+                                    onChange={(e) => folderForm.setData('device_id', e.target.value)}
+                                >
+                                    <option value="">Choose a connected computer…</option>
+                                    {activeDevices.map((d) => (
+                                        <option key={d.id} value={d.id}>
+                                            {d.display_name}
+                                        </option>
+                                    ))}
+                                </select>
+                            )}
+                            {folderForm.errors.device_id && (
+                                <p className="text-xs text-destructive">{folderForm.errors.device_id}</p>
+                            )}
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <Label htmlFor="quick-path">2. Folder path on that computer</Label>
+                            <Input
+                                id="quick-path"
+                                required
+                                className="font-mono text-xs"
+                                placeholder="/home/user/Projects/my-app"
+                                value={folderForm.data.requested_root}
+                                onChange={(e) => {
+                                    const nextPath = e.target.value;
+                                    const guessed = folderNameFromPath(nextPath);
+                                    folderForm.setData({
+                                        ...folderForm.data,
+                                        requested_root: nextPath,
+                                        name: folderNameTouched ? folderForm.data.name : guessed || folderForm.data.name,
+                                    });
+                                }}
+                            />
+                            <p className="text-xs text-muted-foreground">
+                                Full path starting with <code className="rounded bg-muted px-1">/</code>.
+                            </p>
+                            {folderForm.errors.requested_root && (
+                                <p className="text-xs text-destructive">{folderForm.errors.requested_root}</p>
+                            )}
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <Label htmlFor="quick-name">3. Friendly label</Label>
+                            <Input
+                                id="quick-name"
+                                required
+                                maxLength={120}
+                                placeholder="e.g. Main App"
+                                value={folderForm.data.name}
+                                onChange={(e) => {
+                                    setFolderNameTouched(true);
+                                    folderForm.setData('name', e.target.value);
+                                }}
+                            />
+                            {folderForm.errors.name && (
+                                <p className="text-xs text-destructive">{folderForm.errors.name}</p>
+                            )}
+                        </div>
+
+                        <div className="space-y-2">
+                            <Label>4. What can your AI assistant do here?</Label>
+                            <div className="space-y-2">
+                                {(
+                                    [
+                                        { key: 'read', icon: Eye, visible: true },
+                                        { key: 'write', icon: FileEdit, visible: operationsEnabled },
+                                        { key: 'execute', icon: Terminal, visible: true },
+                                    ] as const
+                                )
+                                    .filter((opt) => opt.visible)
+                                    .map((opt) => {
+                                        const Icon = opt.icon;
+                                        const info = capabilityInfo[opt.key];
+                                        const selected = folderForm.data.capability === opt.key;
+                                        return (
+                                            <button
+                                                key={opt.key}
+                                                type="button"
+                                                onClick={() => folderForm.setData('capability', opt.key)}
+                                                className={cn(
+                                                    'flex w-full items-start gap-3 rounded-lg border p-3 text-left transition-all',
+                                                    selected
+                                                        ? 'border-primary bg-primary/[0.04] ring-1 ring-primary/20'
+                                                        : 'bg-background hover:border-primary/40',
+                                                )}
+                                            >
+                                                <Icon
+                                                    className={cn(
+                                                        'mt-0.5 size-4 shrink-0',
+                                                        selected ? 'text-primary' : 'text-muted-foreground',
+                                                    )}
+                                                />
+                                                <div>
+                                                    <div className="text-sm font-medium">{info.label}</div>
+                                                    <div className="text-xs text-muted-foreground">
+                                                        {info.description}
+                                                    </div>
+                                                </div>
+                                            </button>
+                                        );
+                                    })}
+                            </div>
+                            {folderForm.errors.capability && (
+                                <p className="text-xs text-destructive">{folderForm.errors.capability}</p>
+                            )}
+                        </div>
+
+                        <SheetFooter className="p-0 pt-2 flex-row justify-end gap-2">
+                            <Button type="button" variant="outline" onClick={() => setAddFolderOpen(false)}>
+                                Cancel
+                            </Button>
+                            <Button type="submit" disabled={folderForm.processing || activeDevices.length === 0}>
+                                {folderForm.processing ? 'Adding…' : 'Add folder'}
+                            </Button>
+                        </SheetFooter>
+                    </form>
+                </SheetContent>
+            </Sheet>
+
+            {/* SHEET: Manage Access on a Folder */}
+            <Sheet open={accessBinding !== null} onOpenChange={(open) => !open && setAccessBinding(null)} side="right">
+                <SheetContent className="w-full sm:max-w-md overflow-y-auto p-6">
+                    <SheetHeader className="p-0">
+                        <SheetTitle>Folder access</SheetTitle>
+                        <SheetDescription>
+                            {accessBinding
+                                ? `${accessBinding.workspace.name} on ${accessBinding.binding.device_name}`
+                                : ''}
+                        </SheetDescription>
+                    </SheetHeader>
+
+                    {accessBinding && (
+                        <div className="mt-5 space-y-5">
+                            <div className="rounded-lg border bg-muted/30 px-3 py-2 font-mono text-xs break-all text-muted-foreground">
+                                {accessBinding.binding.requested_root}
+                            </div>
+
+                            <div className="space-y-2">
+                                <Label className="text-xs text-muted-foreground uppercase tracking-wide">
+                                    Current access
+                                </Label>
+                                {currentAccessGrants.length === 0 ? (
+                                    <p className="text-xs text-muted-foreground">No one has access yet.</p>
+                                ) : (
+                                    currentAccessGrants.map((g) => (
+                                        <div
+                                            key={g.user_id}
+                                            className="flex items-center justify-between gap-2 rounded-lg border bg-background px-3 py-2.5"
+                                        >
+                                            <div>
+                                                <div className="text-sm font-medium">
+                                                    {members.find((m) => m.user_id === g.user_id)?.name ?? g.user_id}
+                                                </div>
+                                                <div className="text-xs text-muted-foreground">
+                                                    {capabilityInfo[g.capability]?.label ?? g.capability}
+                                                </div>
+                                            </div>
+                                            <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
+                                                onClick={() =>
+                                                    router.post(
+                                                        base +
+                                                            '/bindings/' +
+                                                            accessBinding.binding.id +
+                                                            '/grants/' +
+                                                            g.user_id +
+                                                            '/remove',
+                                                        {},
+                                                        {
+                                                            preserveScroll: true,
+                                                            onSuccess: () => toast.success('Access removed'),
+                                                        },
+                                                    )
+                                                }
+                                            >
+                                                Remove
+                                            </Button>
+                                        </div>
+                                    ))
+                                )}
+                            </div>
+
+                            <form
+                                className="space-y-3 border-t pt-4"
+                                onSubmit={(e) => {
+                                    e.preventDefault();
+                                    grantForm.post(base + '/bindings/' + accessBinding.binding.id + '/grants', {
+                                        preserveScroll: true,
+                                        onSuccess: () => toast.success('Access updated'),
+                                    });
+                                }}
+                            >
+                                <Label className="text-sm font-semibold">Add or change access</Label>
+                                <select
+                                    aria-label="Member"
+                                    required
+                                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                    value={grantForm.data.user_id}
+                                    onChange={(e) => {
+                                        const nextMember = members.find((m) => m.user_id === e.target.value);
+                                        grantForm.setData({
+                                            user_id: e.target.value,
+                                            capability:
+                                                nextMember?.role === 'viewer' ? 'read' : grantForm.data.capability,
+                                        });
+                                    }}
+                                >
+                                    <option value="">Select person…</option>
+                                    {members.map((m) => (
+                                        <option key={m.user_id} value={m.user_id}>
+                                            {m.name} ({m.role})
+                                        </option>
+                                    ))}
+                                </select>
+                                <select
+                                    aria-label="Access level"
+                                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                    value={selectedGrantMember?.role === 'viewer' ? 'read' : grantForm.data.capability}
+                                    onChange={(e) => grantForm.setData('capability', e.target.value)}
+                                >
+                                    <option value="read">Read only</option>
+                                    {selectedGrantMember?.role !== 'viewer' && operationsEnabled && (
+                                        <option value="write">Read &amp; Edit files</option>
+                                    )}
+                                    {selectedGrantMember?.role !== 'viewer' && (
+                                        <option value="execute">Read &amp; Run commands</option>
+                                    )}
+                                </select>
+                                {(grantForm.errors.user_id || grantForm.errors.capability) && (
+                                    <p className="text-xs text-destructive">
+                                        {grantForm.errors.user_id || grantForm.errors.capability}
+                                    </p>
+                                )}
+                                <Button type="submit" size="sm" className="w-full" disabled={grantForm.processing}>
+                                    Save access
+                                </Button>
+                            </form>
+                        </div>
+                    )}
+                </SheetContent>
+            </Sheet>
+
+            {/* DIALOG: Allow Folder on Computer */}
+            <Dialog open={setupBinding !== null} onOpenChange={(open) => !open && setSetupBinding(null)}>
+                <DialogContent className="sm:max-w-xl">
+                    <DialogHeader>
+                        <DialogTitle className="flex items-center gap-2">
+                            <Terminal className="size-4 text-primary" />
+                            Allow this folder on {setupBinding?.binding.device_name}
+                        </DialogTitle>
+                        <DialogDescription>
+                            For your safety, Roxi Agent only opens folders you explicitly approve locally on that
+                            computer.
+                        </DialogDescription>
+                    </DialogHeader>
+
+                    {setupBinding && (
+                        <div className="space-y-4">
+                            <div className="space-y-1.5">
+                                <Label htmlFor="profile-id-helper" className="text-xs text-muted-foreground">
+                                    Optional: paste your computer&apos;s Profile ID to pre-fill the command
+                                </Label>
+                                <Input
+                                    id="profile-id-helper"
+                                    className="font-mono text-xs"
+                                    placeholder="Leave blank to keep <PROFILE_ID>"
+                                    value={profileIdHelper}
+                                    onChange={(e) => setProfileIdHelper(e.target.value)}
+                                />
+                            </div>
+
+                            <div className="rounded-lg border bg-muted/40 p-3.5 space-y-3">
+                                <code className="block break-all font-mono text-xs leading-relaxed">
+                                    {setupPolicyCmd}
+                                </code>
+                                <CopyButton
+                                    value={setupPolicyCmd}
+                                    label="Copy command"
+                                    toastMessage="Folder approval command copied"
+                                />
+                            </div>
+
+                            <p className="text-xs text-muted-foreground leading-relaxed">
+                                Tip: Stop the agent first if it&apos;s running (
+                                <code className="rounded bg-muted px-1">systemctl --user stop roxi-agent.service</code>
+                                ), run the command above, then start it again (
+                                <code className="rounded bg-muted px-1">systemctl --user start roxi-agent.service</code>
+                                ).
+                            </p>
+                        </div>
+                    )}
+
+                    <DialogFooter>
+                        <Button variant="outline" onClick={() => setSetupBinding(null)}>
+                            Done
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
+
+            {/* DIALOG: Rename Project */}
+            <Dialog open={renameOpen} onOpenChange={setRenameOpen}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>Rename project</DialogTitle>
+                        <DialogDescription>
+                            All connected computers, folders, and MCP links stay intact.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <form
+                        className="space-y-4"
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            renameForm.post(base + '/rename', {
+                                preserveScroll: true,
+                                onSuccess: () => {
+                                    setRenameOpen(false);
+                                    toast.success('Project renamed');
+                                },
+                            });
+                        }}
+                    >
+                        <div className="space-y-1.5">
+                            <Label htmlFor="project-rename-input">Project name</Label>
+                            <Input
+                                id="project-rename-input"
+                                required
+                                maxLength={120}
+                                autoFocus
+                                value={renameForm.data.name}
+                                onChange={(e) => renameForm.setData('name', e.target.value)}
+                            />
+                            {renameForm.errors.name && (
+                                <p className="text-xs text-destructive">{renameForm.errors.name}</p>
+                            )}
+                        </div>
+                        <DialogFooter>
+                            <Button type="button" variant="outline" onClick={() => setRenameOpen(false)}>
+                                Cancel
+                            </Button>
+                            <Button type="submit" disabled={renameForm.processing}>
+                                {renameForm.processing ? 'Saving…' : 'Save name'}
+                            </Button>
+                        </DialogFooter>
+                    </form>
+                </DialogContent>
+            </Dialog>
+
+            {/* DIALOG: Bind Another Computer to Existing Workspace */}
+            <Dialog open={bindWorkspace !== null} onOpenChange={(open) => !open && setBindWorkspace(null)}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>Add computer to {bindWorkspace?.name}</DialogTitle>
+                        <DialogDescription>
+                            Link a folder path on another connected computer to this workspace.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <form
+                        className="space-y-4"
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!bindWorkspace) return;
+                            bindForm.post(base + '/workspaces/' + bindWorkspace.id + '/bindings', {
+                                preserveScroll: true,
+                                onSuccess: () => {
+                                    bindForm.reset('requested_root');
+                                    setBindWorkspace(null);
+                                    toast.success('Computer folder linked');
+                                },
+                            });
+                        }}
+                    >
+                        <div className="space-y-1.5">
+                            <Label htmlFor="bind-device">Computer</Label>
+                            <select
+                                id="bind-device"
+                                required
+                                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                value={bindForm.data.device_id}
+                                onChange={(e) => bindForm.setData('device_id', e.target.value)}
+                            >
+                                <option value="">Select computer…</option>
+                                {activeDevices.map((d) => (
+                                    <option key={d.id} value={d.id}>
+                                        {d.display_name}
+                                    </option>
+                                ))}
+                            </select>
+                        </div>
+                        <div className="space-y-1.5">
+                            <Label htmlFor="bind-root">Folder path</Label>
+                            <Input
+                                id="bind-root"
+                                required
+                                className="font-mono text-xs"
+                                placeholder="/home/user/Projects/my-app"
+                                value={bindForm.data.requested_root}
+                                onChange={(e) => bindForm.setData('requested_root', e.target.value)}
+                            />
+                            {(bindForm.errors.device_id || bindForm.errors.requested_root) && (
+                                <p className="text-xs text-destructive">
+                                    {bindForm.errors.device_id || bindForm.errors.requested_root}
+                                </p>
+                            )}
+                        </div>
+                        <DialogFooter>
+                            <Button type="button" variant="outline" onClick={() => setBindWorkspace(null)}>
+                                Cancel
+                            </Button>
+                            <Button type="submit" disabled={bindForm.processing || activeDevices.length === 0}>
+                                Link folder
+                            </Button>
+                        </DialogFooter>
+                    </form>
+                </DialogContent>
+            </Dialog>
+
+            {/* DIALOG: Add Project Member */}
+            <Dialog open={addMemberOpen} onOpenChange={setAddMemberOpen}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>Add teammate to {project.name}</DialogTitle>
+                        <DialogDescription>
+                            Choose an organization member and their role in this project.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <form
+                        className="space-y-4"
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            memberForm.post(base + '/members', {
+                                preserveScroll: true,
+                                onSuccess: () => {
+                                    memberForm.reset();
+                                    setAddMemberOpen(false);
+                                    toast.success('Teammate added');
+                                },
+                            });
+                        }}
+                    >
+                        <div className="space-y-1.5">
+                            <Label htmlFor="add-member-user">Organization member</Label>
+                            <select
+                                id="add-member-user"
+                                required
+                                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                value={memberForm.data.user_id}
+                                onChange={(e) => memberForm.setData('user_id', e.target.value)}
+                            >
+                                <option value="">Select member…</option>
+                                {eligibleMembers
+                                    .filter((m) => !members.some((p) => p.user_id === m.user_id))
+                                    .map((m) => (
+                                        <option key={m.user_id} value={m.user_id}>
+                                            {m.name}
+                                        </option>
+                                    ))}
+                            </select>
+                        </div>
+                        <div className="space-y-1.5">
+                            <Label htmlFor="add-member-role">Project role</Label>
+                            <select
+                                id="add-member-role"
+                                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                value={memberForm.data.role}
+                                onChange={(e) => memberForm.setData('role', e.target.value)}
+                            >
+                                <option value="developer">Developer — can be granted read, edit &amp; shell</option>
+                                <option value="viewer">Viewer — read-only access</option>
+                            </select>
+                        </div>
+                        <DialogFooter>
+                            <Button type="button" variant="outline" onClick={() => setAddMemberOpen(false)}>
+                                Cancel
+                            </Button>
+                            <Button type="submit" disabled={memberForm.processing}>
+                                Add teammate
+                            </Button>
+                        </DialogFooter>
+                    </form>
+                </DialogContent>
+            </Dialog>
+
+            {/* DIALOG: Confirmation */}
+            <Dialog open={confirmAction !== null} onOpenChange={(open) => !open && setConfirmAction(null)}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>{confirmAction?.title}</DialogTitle>
+                        <DialogDescription>{confirmAction?.description}</DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button variant="outline" onClick={() => setConfirmAction(null)}>
+                            Cancel
+                        </Button>
+                        <Button
+                            variant="destructive"
+                            onClick={() => {
+                                confirmAction?.onConfirm();
+                                setConfirmAction(null);
+                            }}
+                        >
+                            {confirmAction?.confirmLabel ?? 'Confirm'}
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
         </AppShell>
     );
 }

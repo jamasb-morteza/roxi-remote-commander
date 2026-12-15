@@ -1044,3 +1044,101 @@ async fn filesystem_mutation_admission_is_explicit_scoped_and_never_read_dispatc
     );
     Ok(())
 }
+
+#[laravel::test]
+async fn project_owner_can_rename_project_and_non_owners_are_denied(_app: Application) -> laravel::Result<()> {
+    use app::domains::projects::actions::rename_project;
+    let owner = User::factory().create().await?;
+    let developer = User::factory().create().await?;
+    let outsider = User::factory().create().await?;
+    let o = org(&owner, "Rename Org").await?;
+    let project = create_project::execute(owner.id, &o, "Initial Name").await?;
+    member(&o, &developer).await?;
+    manage_member::set(owner.id, &o, &project, &developer.id.to_string(), "developer").await?;
+
+    // Verified owner can rename and whitespace is trimmed.
+    rename_project::execute(owner.id, &o, &project, "  Renamed Project  ").await?;
+    assert_eq!(
+        show_project::execute(owner.id, &o, &project).await?.project.name,
+        "Renamed Project"
+    );
+
+    // Empty or overlong names are rejected.
+    assert!(rename_project::execute(owner.id, &o, &project, "   ").await.is_err());
+    assert!(
+        rename_project::execute(owner.id, &o, &project, &"x".repeat(121))
+            .await
+            .is_err()
+    );
+
+    // Developer and outsider cannot rename the project.
+    assert!(
+        rename_project::execute(developer.id, &o, &project, "Hacked")
+            .await
+            .is_err()
+    );
+    assert!(
+        rename_project::execute(outsider.id, &o, &project, "Hacked")
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        show_project::execute(owner.id, &o, &project).await?.project.name,
+        "Renamed Project"
+    );
+    Ok(())
+}
+
+#[laravel::test]
+async fn quick_folder_creates_workspace_binding_grant_and_default_machine_context(
+    _app: Application,
+) -> laravel::Result<()> {
+    use app::domains::projects::actions::{manage_machine, quick_folder};
+    let owner = User::factory().create().await?;
+    let o = org(&owner, "Quick Org").await?;
+    let project = create_project::execute(owner.id, &o, "Quick Project").await?;
+    let device_id = device(&o, &"cd".repeat(32)).await?;
+
+    let binding_id = quick_folder::execute(
+        owner.id,
+        &o,
+        &project,
+        "Main Repo",
+        &device_id,
+        "/home/user/projects/demo",
+        "execute",
+    )
+    .await?;
+
+    let detail = show_project::execute(owner.id, &o, &project).await?;
+    assert_eq!(detail.workspaces.len(), 1);
+    assert_eq!(detail.workspaces[0].name, "Main Repo");
+    assert_eq!(detail.bindings.len(), 1);
+    assert_eq!(detail.bindings[0].id, binding_id);
+    assert_eq!(detail.bindings[0].requested_root, "/home/user/projects/demo");
+    assert_eq!(detail.grants.len(), 1);
+    assert_eq!(detail.grants[0].capability, "execute");
+
+    let machines = manage_machine::list(owner.id, &o, &project).await?;
+    assert_eq!(machines.len(), 1);
+    assert_eq!(machines[0].alias.as_deref(), Some("fixture-host"));
+    assert_eq!(machines[0].environment.as_deref(), Some("development"));
+    assert_eq!(machines[0].machine_role.as_deref(), Some("development"));
+
+    // Invalid relative path is rejected atomically without creating a workspace.
+    assert!(
+        quick_folder::execute(
+            owner.id,
+            &o,
+            &project,
+            "Bad Folder",
+            &device_id,
+            "relative/path",
+            "read",
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(show_project::execute(owner.id, &o, &project).await?.workspaces.len(), 1);
+    Ok(())
+}

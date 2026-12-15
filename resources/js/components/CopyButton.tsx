@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { toast } from '@ui-sdk/react/toast';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
@@ -7,6 +8,7 @@ export function CopyButton({
     value,
     label = 'Copy',
     copiedLabel = 'Copied',
+    toastMessage,
     size = 'sm',
     variant = 'outline',
     className,
@@ -14,6 +16,7 @@ export function CopyButton({
     value: string;
     label?: string;
     copiedLabel?: string;
+    toastMessage?: string;
     size?: 'sm' | 'default' | 'icon';
     variant?: 'outline' | 'secondary' | 'ghost';
     className?: string;
@@ -23,10 +26,7 @@ export function CopyButton({
     const handleCopy = async () => {
         try {
             await navigator.clipboard.writeText(value);
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1800);
         } catch {
-            // Fallback for non-secure contexts
             const area = document.createElement('textarea');
             area.value = value;
             area.style.position = 'fixed';
@@ -35,9 +35,10 @@ export function CopyButton({
             area.select();
             document.execCommand('copy');
             document.body.removeChild(area);
-            setCopied(true);
-            window.setTimeout(() => setCopied(false), 1800);
         }
+        setCopied(true);
+        toast.success(toastMessage ?? `${copiedLabel} to clipboard`);
+        window.setTimeout(() => setCopied(false), 1800);
     };
 
     return (

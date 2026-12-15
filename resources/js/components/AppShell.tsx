@@ -2,6 +2,7 @@ import { Link, router } from '@inertiajs/react';
 import { ChevronRight, LogOut, Terminal } from 'lucide-react';
 import type { ReactNode } from 'react';
 import { Button } from '@/components/ui/button';
+import { Toaster } from '@/components/ui/sonner';
 import { cn } from '@/lib/utils';
 
 export type BreadcrumbItem = {
@@ -25,7 +26,7 @@ export function AppShell({
     actions,
     navItems,
     children,
-    maxWidth = 'max-w-6xl',
+    maxWidth = 'max-w-5xl',
 }: {
     breadcrumbs?: BreadcrumbItem[];
     title?: ReactNode;
@@ -37,7 +38,7 @@ export function AppShell({
     maxWidth?: string;
 }) {
     return (
-        <div className="min-h-screen bg-muted/30 text-foreground flex flex-col">
+        <div className="min-h-screen bg-muted/25 text-foreground flex flex-col">
             <header className="sticky top-0 z-30 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
                 <div className={cn('mx-auto flex h-14 items-center justify-between gap-4 px-4 sm:px-6', maxWidth)}>
                     <div className="flex min-w-0 items-center gap-2">
@@ -66,7 +67,9 @@ export function AppShell({
                                                     {item.label}
                                                 </Link>
                                             ) : (
-                                                <span className="truncate font-medium text-foreground">{item.label}</span>
+                                                <span className="truncate font-medium text-foreground">
+                                                    {item.label}
+                                                </span>
                                             )}
                                         </span>
                                     );
@@ -99,7 +102,11 @@ export function AppShell({
                                         <h1 className="text-2xl font-semibold tracking-tight">{title}</h1>
                                         {badges}
                                     </div>
-                                    {subtitle && <p className="text-sm text-muted-foreground max-w-2xl">{subtitle}</p>}
+                                    {subtitle && (
+                                        <p className="text-sm text-muted-foreground max-w-2xl leading-relaxed">
+                                            {subtitle}
+                                        </p>
+                                    )}
                                 </div>
                                 {actions && <div className="flex flex-wrap items-center gap-2">{actions}</div>}
                             </div>
@@ -136,6 +143,7 @@ export function AppShell({
             <main className={cn('mx-auto w-full flex-1 px-4 sm:px-6 py-6 sm:py-8 space-y-6', maxWidth)}>
                 {children}
             </main>
+            <Toaster />
         </div>
     );
 }

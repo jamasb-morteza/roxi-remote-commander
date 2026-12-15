@@ -1,9 +1,14 @@
 import { Head, Link, useForm } from '@inertiajs/react';
 import { useEffect, useState } from 'react';
-import { ShieldCheck } from 'lucide-react';
+import { AlertTriangle, ChevronDown, Laptop, ShieldCheck } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Label } from '@/components/ui/label';
+import { cn } from '@/lib/utils';
 
 type Organization = { id: string; name: string; role: string };
 
@@ -32,6 +37,7 @@ export default function Connect({
     });
 
     const [confirmed, setConfirmed] = useState(false);
+    const [detailsOpen, setDetailsOpen] = useState(false);
     const managed = link.csr_digest !== '';
     const valid =
         (!link.reapprove || managed) &&
@@ -39,46 +45,56 @@ export default function Connect({
         /^[a-f0-9]{64}$/.test(link.fingerprint) &&
         (!managed || /^[a-f0-9]{64}$/.test(link.csr_digest));
 
+    const shortCode = link.fingerprint ? `${link.fingerprint.slice(0, 6)} … ${link.fingerprint.slice(-6)}` : '';
+
     useEffect(() => {
         if (window.location.hash) window.history.replaceState(window.history.state, '', window.location.pathname);
     }, []);
 
     return (
         <AppShell
-            breadcrumbs={[{ label: 'Organizations', href: '/dashboard' }, { label: 'Connect device' }]}
-            maxWidth="max-w-2xl"
+            breadcrumbs={[{ label: 'Organizations', href: '/dashboard' }, { label: 'Connect computer' }]}
+            maxWidth="max-w-xl"
         >
-            <Head title="Connect device" />
+            <Head title="Connect computer" />
             <Card>
                 <CardHeader>
-                    <CardTitle className="flex items-center gap-2">
-                        <ShieldCheck className="size-5 text-primary" />
-                        {link.reapprove ? 'Reapprove initial device certificate' : 'Connect a Roxi agent'}
+                    <div className="mb-2 flex size-10 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                        <Laptop className="size-5" />
+                    </div>
+                    <CardTitle>
+                        {link.reapprove ? 'Re-approve computer certificate' : 'Connect this computer?'}
                     </CardTitle>
                     <CardDescription>
-                        Signed in as <strong>{accountEmail}</strong>. Verify the fingerprint matches your terminal
-                        before approving.
+                        Signed in as <strong>{accountEmail}</strong>. Approving lets this computer securely connect to
+                        your organization.
                     </CardDescription>
                 </CardHeader>
-                <CardContent className="space-y-4">
+
+                <CardContent className="space-y-5">
                     {link.reapprove && (
-                        <p className="rounded-lg border bg-muted/40 p-3 text-xs text-muted-foreground">
-                            Only the original approving account can reapprove the exact expired, never-issued CSR. This
-                            does not create a new device or authorize another certificate.
-                        </p>
+                        <Alert>
+                            <ShieldCheck className="size-4" />
+                            <AlertTitle>Certificate re-approval</AlertTitle>
+                            <AlertDescription>
+                                Only the original account can re-approve this expired certificate request. No new
+                                device will be created.
+                            </AlertDescription>
+                        </Alert>
                     )}
 
                     {!valid ? (
-                        <div
-                            role="alert"
-                            className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200"
-                        >
-                            Open the full authorization URL printed by your agent. If you just signed in, reopen the
-                            link from your terminal.
-                        </div>
+                        <Alert className="border-amber-200 bg-amber-50/70 text-amber-950 dark:border-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+                            <AlertTriangle className="size-4 text-amber-600" />
+                            <AlertTitle>Link incomplete</AlertTitle>
+                            <AlertDescription>
+                                Open the full link printed in your computer&apos;s terminal. If you just signed in,
+                                click that link again.
+                            </AlertDescription>
+                        </Alert>
                     ) : (
                         <form
-                            className="space-y-4"
+                            className="space-y-5"
                             onSubmit={(e) => {
                                 e.preventDefault();
                                 if (confirmed && form.data.organization_id && !form.processing)
@@ -91,64 +107,90 @@ export default function Connect({
                                     );
                             }}
                         >
-                            <div className="space-y-3 rounded-lg border bg-muted/30 p-3.5">
-                                <div>
-                                    <p className="text-xs font-medium text-muted-foreground">Pairing code</p>
-                                    <code className="break-all font-mono text-xs">{link.code}</code>
+                            {/* Easy-to-scan verification summary */}
+                            <div className="rounded-xl border bg-muted/30 p-4 space-y-3">
+                                <div className="flex items-center justify-between gap-2">
+                                    <span className="text-xs font-medium text-muted-foreground">
+                                        Security code (check terminal)
+                                    </span>
+                                    <code className="rounded-md border bg-background px-2.5 py-1 font-mono text-sm font-semibold tracking-wider">
+                                        {shortCode}
+                                    </code>
                                 </div>
-                                <div>
-                                    <p className="text-xs font-medium text-muted-foreground">
-                                        Device fingerprint (compare with terminal)
-                                    </p>
-                                    <code className="break-all font-mono text-xs">{link.fingerprint}</code>
-                                </div>
-                                {managed && (
-                                    <div>
-                                        <p className="text-xs font-medium text-muted-foreground">
-                                            Initial certificate request SHA-256
-                                        </p>
-                                        <code className="break-all font-mono text-xs">{link.csr_digest}</code>
-                                    </div>
-                                )}
+
+                                <Collapsible open={detailsOpen} onOpenChange={setDetailsOpen}>
+                                    <CollapsibleTrigger className="inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground transition-colors">
+                                        <span>Show full cryptographic details</span>
+                                        <ChevronDown
+                                            className={cn(
+                                                'size-3.5 transition-transform',
+                                                detailsOpen && 'rotate-180',
+                                            )}
+                                        />
+                                    </CollapsibleTrigger>
+                                    <CollapsibleContent>
+                                        <div className="mt-3 space-y-2.5 border-t pt-3">
+                                            <div>
+                                                <p className="text-[11px] font-medium text-muted-foreground">
+                                                    Pairing code
+                                                </p>
+                                                <code className="break-all font-mono text-xs">{link.code}</code>
+                                            </div>
+                                            <div>
+                                                <p className="text-[11px] font-medium text-muted-foreground">
+                                                    Device fingerprint (SHA-256)
+                                                </p>
+                                                <code className="break-all font-mono text-xs">{link.fingerprint}</code>
+                                            </div>
+                                            {managed && (
+                                                <div>
+                                                    <p className="text-[11px] font-medium text-muted-foreground">
+                                                        Certificate request (SHA-256)
+                                                    </p>
+                                                    <code className="break-all font-mono text-xs">
+                                                        {link.csr_digest}
+                                                    </code>
+                                                </div>
+                                            )}
+                                        </div>
+                                    </CollapsibleContent>
+                                </Collapsible>
                             </div>
 
-                            <label className="block space-y-1.5">
-                                <span className="text-sm font-medium">Organization</span>
+                            <div className="space-y-1.5">
+                                <Label htmlFor="connect-org">Organization</Label>
                                 <select
+                                    id="connect-org"
                                     required
                                     value={form.data.organization_id}
                                     onChange={(e) => {
                                         form.setData('organization_id', e.target.value);
                                         setConfirmed(false);
                                     }}
-                                    className="h-9 w-full rounded-md border bg-background px-3 text-sm"
+                                    className="h-10 w-full rounded-md border border-input bg-background px-3 text-sm"
                                 >
-                                    <option value="">Select organization…</option>
+                                    <option value="">Choose an organization…</option>
                                     {organizations.map((org) => (
                                         <option key={org.id} value={org.id}>
                                             {org.name} ({org.role})
                                         </option>
                                     ))}
                                 </select>
-                            </label>
+                                {!organizations.length && (
+                                    <p className="text-xs text-muted-foreground">
+                                        Create an organization on your dashboard first.
+                                    </p>
+                                )}
+                            </div>
 
-                            {!organizations.length && (
-                                <p className="text-sm text-muted-foreground">
-                                    Create an organization in your dashboard first.
-                                </p>
-                            )}
-
-                            <label className="flex items-start gap-2.5 rounded-lg border p-3 text-sm cursor-pointer hover:bg-muted/30">
-                                <input
-                                    type="checkbox"
-                                    className="mt-1"
+                            <label className="flex items-start gap-3 rounded-lg border p-3.5 text-sm cursor-pointer hover:bg-muted/30 transition-colors">
+                                <Checkbox
+                                    className="mt-0.5"
                                     checked={confirmed}
-                                    onChange={(e) => setConfirmed(e.target.checked)}
+                                    onCheckedChange={(checked) => setConfirmed(checked === true)}
                                 />
-                                <span>
-                                    I compared the displayed fingerprint{managed ? ' and CSR digest' : ''} with my
-                                    terminal and authorize this device{managed ? ' and its initial certificate' : ''}{' '}
-                                    for the selected organization.
+                                <span className="leading-snug">
+                                    I started this connection on my computer and confirm the security code matches.
                                 </span>
                             </label>
 
@@ -160,21 +202,26 @@ export default function Connect({
 
                             <Button
                                 type="submit"
+                                size="lg"
                                 disabled={!confirmed || !form.data.organization_id || form.processing}
                                 className="w-full"
                             >
+                                <ShieldCheck className="size-4" />
                                 {form.processing
                                     ? 'Approving…'
                                     : link.reapprove
-                                      ? 'Reapprove certificate'
-                                      : 'Approve device'}
+                                      ? 'Re-approve certificate'
+                                      : 'Approve & connect computer'}
                             </Button>
                         </form>
                     )}
 
-                    <div className="pt-2">
-                        <Link href="/dashboard" className="text-sm text-muted-foreground underline underline-offset-4">
-                            Return to organizations
+                    <div className="pt-1 text-center">
+                        <Link
+                            href="/dashboard"
+                            className="text-xs text-muted-foreground hover:text-foreground underline underline-offset-4"
+                        >
+                            Cancel and return to organizations
                         </Link>
                     </div>
                 </CardContent>

@@ -3,10 +3,13 @@ use crate::{
         devices::actions::list_devices,
         organizations::actions::list_members,
         projects::{
-            actions::{create_project, create_workspace, manage_binding, manage_grant, manage_member, show_project},
+            actions::{
+                create_project, create_workspace, manage_binding, manage_grant, manage_member, quick_folder,
+                rename_project, show_project,
+            },
             dto::{
                 context::MachineContextInput,
-                project::{BindingInput, CreateNamedResource, GrantInput, ProjectMemberInput},
+                project::{BindingInput, CreateNamedResource, GrantInput, ProjectMemberInput, QuickFolderInput},
             },
         },
     },
@@ -26,6 +29,14 @@ pub async fn store(
     Valid(input): Valid<CreateNamedResource>,
 ) -> laravel::Result<Redirect> {
     let id = create_project::execute(user.id, &org, &input.name).await?;
+    Ok(back(&org, &id))
+}
+pub async fn rename(
+    user: Authenticated<User>,
+    Params((org, id)): Params<(String, String)>,
+    Valid(input): Valid<CreateNamedResource>,
+) -> laravel::Result<Redirect> {
+    rename_project::execute(user.id, &org, &id, &input.name).await?;
     Ok(back(&org, &id))
 }
 pub async fn show(user: Authenticated<User>, Params((org, id)): Params<(String, String)>) -> laravel::Result<Page> {
@@ -75,6 +86,23 @@ pub async fn workspace(
     Valid(input): Valid<CreateNamedResource>,
 ) -> laravel::Result<Redirect> {
     create_workspace::execute(user.id, &org, &id, &input.name).await?;
+    Ok(back(&org, &id))
+}
+pub async fn add_folder(
+    user: Authenticated<User>,
+    Params((org, id)): Params<(String, String)>,
+    Valid(input): Valid<QuickFolderInput>,
+) -> laravel::Result<Redirect> {
+    quick_folder::execute(
+        user.id,
+        &org,
+        &id,
+        &input.name,
+        &input.device_id,
+        &input.requested_root,
+        &input.capability,
+    )
+    .await?;
     Ok(back(&org, &id))
 }
 pub async fn bind(

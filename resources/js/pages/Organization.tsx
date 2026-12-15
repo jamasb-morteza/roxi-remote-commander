@@ -1,27 +1,57 @@
 import { useState } from 'react';
 import { Head, Link, router, useForm } from '@inertiajs/react';
+import { toast } from '@ui-sdk/react/toast';
 import {
     Activity,
     ArrowRight,
     ChevronDown,
-    ChevronRight,
+    Copy,
     FolderCode,
     KeyRound,
+    Laptop,
     Monitor,
+    MoreHorizontal,
+    Pencil,
     Plus,
     ShieldCheck,
     Terminal,
+    Trash2,
     UserPlus,
     UserRound,
     Users,
 } from 'lucide-react';
 import { AppShell } from '@/components/AppShell';
 import { CopyButton } from '@/components/CopyButton';
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert';
 import { Badge } from '@/components/ui/badge';
-import { Button } from '@/components/ui/button';
+import { Button, buttonVariants } from '@/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import {
+    Dialog,
+    DialogContent,
+    DialogDescription,
+    DialogFooter,
+    DialogHeader,
+    DialogTitle,
+} from '@/components/ui/dialog';
+import {
+    DropdownMenu,
+    DropdownMenuContent,
+    DropdownMenuItem,
+    DropdownMenuSeparator,
+    DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import {
+    Sheet,
+    SheetContent,
+    SheetDescription,
+    SheetFooter,
+    SheetHeader,
+    SheetTitle,
+} from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
 
 type Device = { id: string; display_name: string; fingerprint: string; revoked: boolean };
@@ -34,8 +64,17 @@ type Profile = {
     device_id: string;
     revoked: boolean;
 };
+type ProjectSummary = { id: string; name: string; role: string };
+type MemberSummary = { user_id: string; name: string; role: string };
 
-type TabKey = 'projects' | 'devices' | 'members';
+type TabKey = 'projects' | 'computers' | 'team';
+
+type ConfirmState = {
+    title: string;
+    description: string;
+    confirmLabel: string;
+    onConfirm: () => void;
+} | null;
 
 export default function Organization({
     organization,
@@ -52,19 +91,26 @@ export default function Organization({
     devices: Device[];
     canManage: boolean;
     canManageMembers: boolean;
-    members: { user_id: string; name: string; role: string }[];
-    projects: { id: string; name: string; role: string }[];
+    members: MemberSummary[];
+    projects: ProjectSummary[];
     profiles: Profile[];
     verified: boolean;
     status?: string;
 }) {
     const [activeTab, setActiveTab] = useState<TabKey>('projects');
-    const [showAdvancedPairing, setShowAdvancedPairing] = useState(false);
+    const [createProjectOpen, setCreateProjectOpen] = useState(false);
+    const [connectSheetOpen, setConnectSheetOpen] = useState(false);
+    const [inviteOpen, setInviteOpen] = useState(false);
+    const [renamingProject, setRenamingProject] = useState<ProjectSummary | null>(null);
+    const [confirmAction, setConfirmAction] = useState<ConfirmState>(null);
+    const [deviceLabel, setDeviceLabel] = useState('my-computer');
+    const [advancedOpen, setAdvancedOpen] = useState(false);
 
-    const form = useForm({ code: '', fingerprint: '' });
+    const legacyForm = useForm({ code: '', fingerprint: '' });
     const profileForm = useForm({ code: '', fingerprint: '' });
-    const invite = useForm({ email: '', role: 'member' });
+    const inviteForm = useForm({ email: '', role: 'member' });
     const projectForm = useForm({ name: '' });
+    const renameForm = useForm({ name: '' });
 
     const legacyDevices = devices.filter((device) => !profiles.some((profile) => profile.device_id === device.id));
     const installations = [...new Set(profiles.map((profile) => profile.installation_id))];
@@ -72,13 +118,36 @@ export default function Organization({
     const base = '/organizations/' + organization.id;
 
     const origin = typeof window !== 'undefined' ? window.location.origin : '<SERVER_ORIGIN>';
-    const connectCmd = `roxi-agent connect ~/.local/state/roxi-agent ${origin} "my-device"`;
+    const cleanLabel = (deviceLabel.trim() || 'my-computer').replace(/"/g, '');
+    const connectCmd = `roxi-agent connect ~/.local/state/roxi-agent ${origin} "${cleanLabel}"`;
+
+    const copyText = async (value: string, label: string) => {
+        try {
+            await navigator.clipboard.writeText(value);
+        } catch {
+            const area = document.createElement('textarea');
+            area.value = value;
+            area.style.position = 'fixed';
+            area.style.opacity = '0';
+            document.body.appendChild(area);
+            area.select();
+            document.execCommand('copy');
+            document.body.removeChild(area);
+        }
+        toast.success(`${label} copied`);
+    };
+
+    const openRenameDialog = (project: ProjectSummary) => {
+        setRenamingProject(project);
+        renameForm.setData('name', project.name);
+        renameForm.clearErrors();
+    };
 
     return (
         <AppShell
             breadcrumbs={[{ label: 'Organizations', href: '/dashboard' }, { label: organization.name }]}
             title={organization.name}
-            subtitle="Manage projects, enrolled machines, and team access for this organization."
+            subtitle="Organize your projects, connected computers, and people with access."
             badges={
                 <Badge variant="secondary" className="capitalize">
                     {organization.role}
@@ -86,625 +155,901 @@ export default function Organization({
             }
             actions={
                 <>
-                    <CopyButton value={organization.id} label="Copy Org UUID" copiedLabel="UUID Copied" />
-                    <Link href={base + '/monitoring'}>
-                        <Button size="sm" variant="outline" className="gap-1.5">
-                            <Activity className="size-4" />
-                            Monitoring
+                    <Button size="sm" variant="outline" onClick={() => setConnectSheetOpen(true)}>
+                        <Laptop className="size-4" />
+                        Connect computer
+                    </Button>
+                    {canManageMembers && (
+                        <Button size="sm" onClick={() => setCreateProjectOpen(true)}>
+                            <Plus className="size-4" />
+                            New project
                         </Button>
-                    </Link>
+                    )}
+                    <DropdownMenu>
+                        <DropdownMenuTrigger
+                            aria-label="Organization options"
+                            className={cn(buttonVariants({ variant: 'ghost', size: 'icon' }), 'size-8')}
+                        >
+                            <MoreHorizontal className="size-4" />
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent align="end">
+                            <DropdownMenuItem onSelect={() => void copyText(organization.id, 'Organization ID')}>
+                                <Copy className="size-4" />
+                                Copy organization ID
+                            </DropdownMenuItem>
+                        </DropdownMenuContent>
+                    </DropdownMenu>
                 </>
             }
             navItems={[
                 { label: 'Overview', href: base, active: true, icon: <FolderCode className="size-4" /> },
-                {
-                    label: 'Resource monitoring',
-                    href: base + '/monitoring',
-                    icon: <Activity className="size-4" />,
-                },
+                { label: 'Monitoring', href: base + '/monitoring', icon: <Activity className="size-4" /> },
             ]}
         >
             <Head title={organization.name} />
 
             {status && (
-                <div
-                    role="status"
-                    className="rounded-lg border border-emerald-200 bg-emerald-50/70 px-4 py-3 text-sm text-emerald-900 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200"
-                >
-                    {status}
-                </div>
+                <Alert className="border-emerald-200 bg-emerald-50/70 text-emerald-950 dark:border-emerald-900 dark:bg-emerald-950/40 dark:text-emerald-200">
+                    <ShieldCheck className="size-4 text-emerald-600" />
+                    <AlertTitle>Updated</AlertTitle>
+                    <AlertDescription className="text-emerald-900/80 dark:text-emerald-200/80">
+                        {status}
+                    </AlertDescription>
+                </Alert>
             )}
 
-            {/* Quick overview stats that also act as tab shortcuts */}
-            <div className="grid gap-3 sm:grid-cols-3">
-                {[
-                    {
-                        key: 'projects' as const,
-                        label: 'Projects',
-                        value: projects.length,
-                        hint: 'Workspaces & folder bindings',
-                        icon: FolderCode,
-                    },
-                    {
-                        key: 'devices' as const,
-                        label: 'Enrolled agents',
-                        value: activeProfilesCount,
-                        hint: `${installations.length} machine${installations.length === 1 ? '' : 's'} reported`,
-                        icon: Monitor,
-                    },
-                    {
-                        key: 'members' as const,
-                        label: 'Members',
-                        value: members.length,
-                        hint: 'Organization accounts',
-                        icon: Users,
-                    },
-                ].map((stat) => {
-                    const Icon = stat.icon;
-                    const isActive = activeTab === stat.key;
-                    return (
-                        <button
-                            key={stat.key}
-                            type="button"
-                            onClick={() => setActiveTab(stat.key)}
-                            className={cn(
-                                'flex items-center gap-3.5 rounded-xl border bg-card p-4 text-left transition-all hover:border-primary/40',
-                                isActive && 'border-primary ring-1 ring-primary/20 shadow-xs',
-                            )}
-                        >
-                            <span
+            {/* Single clean tab switcher */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="inline-flex rounded-lg border bg-background p-1 shadow-2xs">
+                    {(
+                        [
+                            { key: 'projects', label: 'Projects', count: projects.length, icon: FolderCode },
+                            { key: 'computers', label: 'Computers', count: activeProfilesCount, icon: Monitor },
+                            { key: 'team', label: 'Team', count: members.length, icon: Users },
+                        ] as const
+                    ).map((tab) => {
+                        const Icon = tab.icon;
+                        const active = activeTab === tab.key;
+                        return (
+                            <button
+                                key={tab.key}
+                                type="button"
+                                onClick={() => setActiveTab(tab.key)}
                                 className={cn(
-                                    'flex size-10 shrink-0 items-center justify-center rounded-lg',
-                                    isActive
-                                        ? 'bg-primary text-primary-foreground'
-                                        : 'bg-muted text-muted-foreground',
+                                    'inline-flex items-center gap-2 rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors',
+                                    active
+                                        ? 'bg-primary text-primary-foreground shadow-2xs'
+                                        : 'text-muted-foreground hover:text-foreground',
                                 )}
                             >
-                                <Icon className="size-5" />
-                            </span>
-                            <div className="min-w-0">
-                                <p className="text-xs font-medium text-muted-foreground">{stat.label}</p>
-                                <p className="text-2xl font-semibold leading-tight">{stat.value}</p>
-                                <p className="truncate text-xs text-muted-foreground">{stat.hint}</p>
-                            </div>
-                        </button>
-                    );
-                })}
-            </div>
+                                <Icon className="size-4" />
+                                <span>{tab.label}</span>
+                                <span
+                                    className={cn(
+                                        'rounded-full px-1.5 py-0.2 text-[11px]',
+                                        active ? 'bg-primary-foreground/20' : 'bg-muted text-muted-foreground',
+                                    )}
+                                >
+                                    {tab.count}
+                                </span>
+                            </button>
+                        );
+                    })}
+                </div>
 
-            {/* Section Tabs */}
-            <div className="inline-flex rounded-lg border bg-background p-1 shadow-2xs">
-                {(
-                    [
-                        { key: 'projects', label: 'Projects', count: projects.length },
-                        { key: 'devices', label: 'Devices & Agents', count: activeProfilesCount },
-                        { key: 'members', label: 'Members', count: members.length },
-                    ] as const
-                ).map((tab) => (
+                {activeProfilesCount === 0 && activeTab === 'projects' && (
                     <button
-                        key={tab.key}
                         type="button"
-                        onClick={() => setActiveTab(tab.key)}
-                        className={cn(
-                            'inline-flex items-center gap-2 rounded-md px-3.5 py-1.5 text-sm font-medium transition-colors',
-                            activeTab === tab.key
-                                ? 'bg-primary text-primary-foreground shadow-2xs'
-                                : 'text-muted-foreground hover:text-foreground',
-                        )}
+                        onClick={() => setConnectSheetOpen(true)}
+                        className="text-xs font-medium text-primary hover:underline underline-offset-4"
                     >
-                        <span>{tab.label}</span>
-                        <span
-                            className={cn(
-                                'rounded-full px-1.5 py-0.2 text-[11px]',
-                                activeTab === tab.key ? 'bg-primary-foreground/20' : 'bg-muted text-muted-foreground',
-                            )}
-                        >
-                            {tab.count}
-                        </span>
+                        No computers connected yet — connect one now →
                     </button>
-                ))}
+                )}
             </div>
 
             {/* TAB 1: PROJECTS */}
             {activeTab === 'projects' && (
                 <div className="space-y-4">
+                    {projects.length > 0 ? (
+                        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+                            {projects.map((project) => (
+                                <div
+                                    key={project.id}
+                                    className="group relative flex flex-col justify-between rounded-xl border bg-card transition-all hover:border-primary/40 hover:shadow-sm"
+                                >
+                                    <div className="flex items-start justify-between gap-2 px-5 pt-5">
+                                        <span className="flex size-10 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                                            <FolderCode className="size-5" />
+                                        </span>
+                                        <div className="flex items-center gap-1.5">
+                                            <Badge variant="secondary" className="capitalize">
+                                                {project.role}
+                                            </Badge>
+                                            <DropdownMenu>
+                                                <DropdownMenuTrigger
+                                                    aria-label={`Options for ${project.name}`}
+                                                    className={cn(
+                                                        buttonVariants({ variant: 'ghost', size: 'icon' }),
+                                                        'size-7 text-muted-foreground hover:text-foreground',
+                                                    )}
+                                                >
+                                                    <MoreHorizontal className="size-4" />
+                                                </DropdownMenuTrigger>
+                                                <DropdownMenuContent align="end">
+                                                    {project.role === 'owner' && (
+                                                        <DropdownMenuItem onSelect={() => openRenameDialog(project)}>
+                                                            <Pencil className="size-4" />
+                                                            Rename project
+                                                        </DropdownMenuItem>
+                                                    )}
+                                                    <DropdownMenuItem
+                                                        onSelect={() => void copyText(project.id, 'Project ID')}
+                                                    >
+                                                        <Copy className="size-4" />
+                                                        Copy project ID
+                                                    </DropdownMenuItem>
+                                                </DropdownMenuContent>
+                                            </DropdownMenu>
+                                        </div>
+                                    </div>
+
+                                    <Link href={base + '/projects/' + project.id} className="block px-5 pt-4 pb-5">
+                                        <div className="flex items-center justify-between gap-2 font-semibold text-base">
+                                            <span className="truncate">{project.name}</span>
+                                            <ArrowRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+                                        </div>
+                                        <p className="mt-1 text-xs text-muted-foreground">
+                                            Manage folders, computers &amp; permissions
+                                        </p>
+                                    </Link>
+                                </div>
+                            ))}
+                        </div>
+                    ) : (
+                        <Card className="border-dashed">
+                            <CardContent className="flex flex-col items-center justify-center py-14 text-center">
+                                <span className="mb-3 flex size-12 items-center justify-center rounded-full bg-muted">
+                                    <FolderCode className="size-6 text-muted-foreground" />
+                                </span>
+                                <h2 className="text-base font-semibold">Create your first project</h2>
+                                <p className="mt-1 max-w-sm text-sm text-muted-foreground">
+                                    A project groups one or more folders on your computers so your AI assistant can
+                                    safely work inside them.
+                                </p>
+                                <div className="mt-5 flex flex-wrap justify-center gap-2">
+                                    {canManageMembers && (
+                                        <Button onClick={() => setCreateProjectOpen(true)}>
+                                            <Plus className="size-4" />
+                                            New project
+                                        </Button>
+                                    )}
+                                    <Button variant="outline" onClick={() => setConnectSheetOpen(true)}>
+                                        <Laptop className="size-4" />
+                                        Connect a computer
+                                    </Button>
+                                </div>
+                            </CardContent>
+                        </Card>
+                    )}
+                </div>
+            )}
+
+            {/* TAB 2: COMPUTERS */}
+            {activeTab === 'computers' && (
+                <div className="space-y-4">
                     <Card>
                         <CardHeader className="pb-4">
                             <div className="flex flex-wrap items-start justify-between gap-4">
                                 <div>
-                                    <CardTitle>Projects</CardTitle>
+                                    <CardTitle>Connected computers</CardTitle>
                                     <CardDescription>
-                                        Each project connects one or more local folders on your machines to MCP clients.
+                                        Computers running Roxi Agent for this organization. View live CPU &amp; memory
+                                        in{' '}
+                                        <Link href={base + '/monitoring'} className="underline underline-offset-4">
+                                            Monitoring
+                                        </Link>
+                                        .
                                     </CardDescription>
                                 </div>
-                                {canManageMembers && (
-                                    <form
-                                        className="flex flex-wrap items-start gap-2"
-                                        onSubmit={(e) => {
-                                            e.preventDefault();
-                                            projectForm.post(base + '/projects', {
-                                                onSuccess: () => projectForm.reset(),
-                                            });
-                                        }}
-                                    >
-                                        <div className="space-y-1">
-                                            <Input
-                                                aria-label="Project name"
-                                                className="w-56"
-                                                required
-                                                maxLength={120}
-                                                placeholder="New project name…"
-                                                value={projectForm.data.name}
-                                                onChange={(e) => projectForm.setData('name', e.target.value)}
-                                            />
-                                            {projectForm.errors.name && (
-                                                <p className="text-xs text-destructive">{projectForm.errors.name}</p>
-                                            )}
-                                        </div>
-                                        <Button type="submit" disabled={projectForm.processing} className="gap-1.5">
-                                            <Plus className="size-4" />
-                                            Create project
-                                        </Button>
-                                    </form>
-                                )}
+                                <Button size="sm" onClick={() => setConnectSheetOpen(true)}>
+                                    <Plus className="size-4" />
+                                    Connect computer
+                                </Button>
                             </div>
                         </CardHeader>
-                        <CardContent>
-                            {projects.length > 0 ? (
-                                <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                                    {projects.map((project) => (
-                                        <Link
-                                            key={project.id}
-                                            href={base + '/projects/' + project.id}
-                                            className="group flex flex-col justify-between gap-4 rounded-xl border bg-background p-4 transition-all hover:border-primary/50 hover:shadow-sm"
-                                        >
-                                            <div className="flex items-start justify-between gap-2">
-                                                <span className="flex size-9 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                                                    <FolderCode className="size-4" />
-                                                </span>
-                                                <Badge variant="secondary" className="capitalize">
-                                                    {project.role}
-                                                </Badge>
-                                            </div>
-                                            <div>
-                                                <div className="flex items-center justify-between gap-2 font-semibold">
-                                                    <span className="truncate">{project.name}</span>
-                                                    <ArrowRight className="size-4 shrink-0 text-muted-foreground transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
-                                                </div>
-                                                <p className="mt-1 text-xs text-muted-foreground">
-                                                    Configure workspaces, machines &amp; permissions
-                                                </p>
-                                            </div>
-                                        </Link>
-                                    ))}
+                        <CardContent className="space-y-3">
+                            {installations.length === 0 ? (
+                                <div className="rounded-lg border border-dashed py-12 text-center">
+                                    <Monitor className="mx-auto mb-2.5 size-8 text-muted-foreground/60" />
+                                    <p className="font-medium text-sm">No computers connected yet</p>
+                                    <p className="mt-1 text-xs text-muted-foreground max-w-sm mx-auto">
+                                        Install Roxi Agent on your laptop or Linux server and approve it in your
+                                        browser to get started.
+                                    </p>
+                                    <Button size="sm" className="mt-4" onClick={() => setConnectSheetOpen(true)}>
+                                        <Laptop className="size-4" />
+                                        Connect your first computer
+                                    </Button>
                                 </div>
                             ) : (
-                                <div className="rounded-lg border border-dashed py-10 text-center">
-                                    <FolderCode className="mx-auto mb-2.5 size-8 text-muted-foreground/60" />
-                                    <p className="font-medium">No projects yet</p>
-                                    <p className="mt-1 text-sm text-muted-foreground">
-                                        Create your first project above, then bind a workspace folder from an enrolled
-                                        machine.
-                                    </p>
-                                </div>
-                            )}
-                        </CardContent>
-                    </Card>
-                </div>
-            )}
-
-            {/* TAB 2: DEVICES & AGENTS */}
-            {activeTab === 'devices' && (
-                <div className="space-y-4">
-                    <Card className="bg-muted/30">
-                        <CardHeader className="pb-3">
-                            <CardTitle className="flex items-center gap-2 text-base">
-                                <Terminal className="size-4 text-primary" />
-                                Connect a new machine
-                            </CardTitle>
-                            <CardDescription>
-                                Run this command on the target Linux machine, then open the authorization URL it prints
-                                to enroll it in one click.
-                            </CardDescription>
-                        </CardHeader>
-                        <CardContent>
-                            <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-background px-3 py-2">
-                                <code className="flex-1 overflow-x-auto font-mono text-xs text-foreground">
-                                    {connectCmd}
-                                </code>
-                                <CopyButton value={connectCmd} label="Copy command" />
-                            </div>
-                        </CardContent>
-                    </Card>
-
-                    <Card>
-                        <CardHeader>
-                            <div>
-                                <CardTitle>Enrolled agents</CardTitle>
-                                <CardDescription>
-                                    Machines paired with this organization. View live connectivity in{' '}
-                                    <Link href={base + '/monitoring'} className="underline underline-offset-4">
-                                        Resource monitoring
-                                    </Link>
-                                    .
-                                </CardDescription>
-                            </div>
-                        </CardHeader>
-                        <CardContent className="space-y-4">
-                            {installations.length === 0 && (
-                                <div className="rounded-lg border border-dashed py-8 text-center">
-                                    <Monitor className="mx-auto mb-2 size-8 text-muted-foreground/60" />
-                                    <p className="text-sm font-medium">No agents enrolled yet</p>
-                                    <p className="mt-1 text-xs text-muted-foreground">
-                                        Use the connect command above on your laptop or server to pair it.
-                                    </p>
-                                </div>
-                            )}
-
-                            {installations.map((installation) => (
-                                <section key={installation} className="rounded-xl border bg-background p-4 space-y-3">
-                                    <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3">
-                                        <div className="flex items-center gap-2.5 min-w-0">
-                                            <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-muted text-foreground">
-                                                <Monitor className="size-4" />
-                                            </span>
-                                            <div className="min-w-0">
-                                                <div className="text-xs font-medium text-muted-foreground">
-                                                    Agent Installation
-                                                </div>
-                                                <div className="truncate font-mono text-xs">{installation}</div>
-                                            </div>
-                                        </div>
-                                        <CopyButton value={installation} label="Copy ID" size="sm" variant="ghost" />
-                                    </div>
-
-                                    <div className="grid gap-3 sm:grid-cols-2">
-                                        {profiles
-                                            .filter((profile) => profile.installation_id === installation)
-                                            .map((profile) => (
-                                                <div
-                                                    key={profile.id}
-                                                    className="flex items-start justify-between gap-3 rounded-lg border bg-muted/20 p-3.5"
-                                                >
-                                                    <div className="flex items-start gap-2.5 min-w-0">
-                                                        <UserRound className="mt-0.5 size-4 shrink-0 text-muted-foreground" />
-                                                        <div className="min-w-0 space-y-1">
-                                                            <div className="font-medium break-words leading-snug">
-                                                                {profile.display_name}
-                                                            </div>
-                                                            <div className="text-xs text-muted-foreground">
-                                                                {profile.account_name}
-                                                                {profile.own_profile ? ' (you)' : ''}
-                                                            </div>
-                                                            <div className="pt-1 flex items-center gap-2">
-                                                                <Badge
-                                                                    variant={
-                                                                        profile.revoked ? 'destructive' : 'secondary'
-                                                                    }
-                                                                    className={cn(
-                                                                        !profile.revoked &&
-                                                                            'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
-                                                                    )}
-                                                                >
-                                                                    {profile.revoked ? 'Revoked' : 'Enrolled'}
-                                                                </Badge>
-                                                            </div>
-                                                        </div>
+                                <div className="grid gap-3 sm:grid-cols-2">
+                                    {profiles.map((profile) => (
+                                        <div
+                                            key={profile.id}
+                                            className="flex items-start justify-between gap-3 rounded-xl border bg-background p-4"
+                                        >
+                                            <div className="flex items-start gap-3 min-w-0">
+                                                <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground">
+                                                    <Monitor className="size-4" />
+                                                </span>
+                                                <div className="min-w-0 space-y-1">
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        <span className="font-semibold text-sm truncate">
+                                                            {profile.display_name}
+                                                        </span>
+                                                        <Badge
+                                                            variant={profile.revoked ? 'destructive' : 'secondary'}
+                                                            className={cn(
+                                                                !profile.revoked &&
+                                                                    'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300',
+                                                            )}
+                                                        >
+                                                            {profile.revoked ? 'Revoked' : 'Connected'}
+                                                        </Badge>
                                                     </div>
+                                                    <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                                                        <UserRound className="size-3.5" />
+                                                        <span>
+                                                            {profile.account_name}
+                                                            {profile.own_profile ? ' (you)' : ''}
+                                                        </span>
+                                                    </div>
+                                                </div>
+                                            </div>
 
-                                                    {verified && (profile.own_profile || canManage) && !profile.revoked && (
+                                            <DropdownMenu>
+                                                <DropdownMenuTrigger
+                                                    aria-label={`Options for ${profile.display_name}`}
+                                                    className={cn(
+                                                        buttonVariants({ variant: 'ghost', size: 'icon' }),
+                                                        'size-8 shrink-0',
+                                                    )}
+                                                >
+                                                    <MoreHorizontal className="size-4" />
+                                                </DropdownMenuTrigger>
+                                                <DropdownMenuContent align="end">
+                                                    <DropdownMenuItem
+                                                        onSelect={() =>
+                                                            void copyText(profile.installation_id, 'Installation ID')
+                                                        }
+                                                    >
+                                                        <Copy className="size-4" />
+                                                        Copy installation ID
+                                                    </DropdownMenuItem>
+                                                    {verified &&
+                                                        (profile.own_profile || canManage) &&
+                                                        !profile.revoked && (
+                                                            <>
+                                                                <DropdownMenuSeparator />
+                                                                <DropdownMenuItem
+                                                                    variant="destructive"
+                                                                    onSelect={() =>
+                                                                        setConfirmAction({
+                                                                            title: `Disconnect ${profile.display_name}?`,
+                                                                            description:
+                                                                                'This revokes only this account profile. You can reconnect the computer later if needed.',
+                                                                            confirmLabel: 'Disconnect computer',
+                                                                            onConfirm: () =>
+                                                                                router.post(
+                                                                                    base +
+                                                                                        '/profiles/' +
+                                                                                        profile.id +
+                                                                                        '/revoke',
+                                                                                    {},
+                                                                                    {
+                                                                                        onSuccess: () =>
+                                                                                            toast.success(
+                                                                                                'Computer access revoked',
+                                                                                            ),
+                                                                                    },
+                                                                                ),
+                                                                        })
+                                                                    }
+                                                                >
+                                                                    <Trash2 className="size-4" />
+                                                                    Revoke access
+                                                                </DropdownMenuItem>
+                                                            </>
+                                                        )}
+                                                </DropdownMenuContent>
+                                            </DropdownMenu>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
+                        </CardContent>
+                    </Card>
+
+                    {/* Advanced pairing tucked neatly in a Collapsible */}
+                    <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
+                        <div className="rounded-xl border bg-card">
+                            <CollapsibleTrigger className="flex w-full items-center justify-between gap-2 px-5 py-3.5 text-left text-sm font-medium text-muted-foreground hover:text-foreground transition-colors">
+                                <span className="flex items-center gap-2">
+                                    <KeyRound className="size-4" />
+                                    Advanced: Manual pairing codes &amp; legacy devices
+                                    {legacyDevices.length > 0 && (
+                                        <Badge variant="secondary">{legacyDevices.length}</Badge>
+                                    )}
+                                </span>
+                                <ChevronDown
+                                    className={cn(
+                                        'size-4 transition-transform duration-200',
+                                        advancedOpen && 'rotate-180',
+                                    )}
+                                />
+                            </CollapsibleTrigger>
+
+                            <CollapsibleContent>
+                                <div className="space-y-6 border-t px-5 py-5">
+                                    {verified ? (
+                                        <form
+                                            className="space-y-3"
+                                            onSubmit={(e) => {
+                                                e.preventDefault();
+                                                profileForm.post(base + '/profiles/approve', {
+                                                    onSuccess: () => {
+                                                        profileForm.reset();
+                                                        toast.success('Profile approved');
+                                                    },
+                                                });
+                                            }}
+                                        >
+                                            <div className="flex items-center gap-2 font-medium text-sm">
+                                                <ShieldCheck className="size-4 text-primary" />
+                                                Approve agent profile manually
+                                            </div>
+                                            <p className="text-xs text-muted-foreground">
+                                                Only needed if you cannot open the browser link printed by your agent.
+                                            </p>
+                                            <div className="grid gap-3 sm:grid-cols-2">
+                                                <div className="space-y-1.5">
+                                                    <Label htmlFor="profile-code">Pairing code (24 chars)</Label>
+                                                    <Input
+                                                        id="profile-code"
+                                                        required
+                                                        minLength={24}
+                                                        maxLength={24}
+                                                        autoComplete="off"
+                                                        className="font-mono text-xs"
+                                                        value={profileForm.data.code}
+                                                        onChange={(e) => profileForm.setData('code', e.target.value)}
+                                                    />
+                                                    {profileForm.errors.code && (
+                                                        <p className="text-xs text-destructive">
+                                                            {profileForm.errors.code}
+                                                        </p>
+                                                    )}
+                                                </div>
+                                                <div className="space-y-1.5">
+                                                    <Label htmlFor="profile-fingerprint">
+                                                        Public key fingerprint (64 chars)
+                                                    </Label>
+                                                    <Input
+                                                        id="profile-fingerprint"
+                                                        required
+                                                        minLength={64}
+                                                        maxLength={64}
+                                                        autoComplete="off"
+                                                        className="font-mono text-xs"
+                                                        value={profileForm.data.fingerprint}
+                                                        onChange={(e) =>
+                                                            profileForm.setData('fingerprint', e.target.value)
+                                                        }
+                                                    />
+                                                    {profileForm.errors.fingerprint && (
+                                                        <p className="text-xs text-destructive">
+                                                            {profileForm.errors.fingerprint}
+                                                        </p>
+                                                    )}
+                                                </div>
+                                            </div>
+                                            <Button type="submit" size="sm" disabled={profileForm.processing}>
+                                                Approve profile
+                                            </Button>
+                                        </form>
+                                    ) : (
+                                        <Link href="/verify-email" className="text-sm underline underline-offset-4">
+                                            Verify your email to connect a computer
+                                        </Link>
+                                    )}
+
+                                    {legacyDevices.length > 0 && (
+                                        <div className="space-y-3 border-t pt-5">
+                                            <h3 className="text-sm font-medium">Legacy devices</h3>
+                                            {legacyDevices.map((device) => (
+                                                <div
+                                                    key={device.id}
+                                                    className="flex flex-wrap items-center gap-3 rounded-lg border p-3"
+                                                >
+                                                    <Monitor className="size-4 text-muted-foreground" />
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="text-sm font-medium">
+                                                            {device.display_name}
+                                                        </div>
+                                                        <p className="break-all font-mono text-xs text-muted-foreground">
+                                                            {device.fingerprint}
+                                                        </p>
+                                                    </div>
+                                                    <Badge variant={device.revoked ? 'destructive' : 'secondary'}>
+                                                        {device.revoked ? 'Revoked' : 'Enrolled'}
+                                                    </Badge>
+                                                    {canManage && !device.revoked && (
                                                         <Button
                                                             size="sm"
-                                                            variant="ghost"
-                                                            className="shrink-0 text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                                            onClick={() => {
-                                                                if (
-                                                                    window.confirm(
-                                                                        'Revoke only this account profile? Other profiles on the installation will remain enrolled.',
-                                                                    )
-                                                                )
-                                                                    router.post(
-                                                                        base + '/profiles/' + profile.id + '/revoke',
-                                                                    );
-                                                            }}
+                                                            variant="destructive"
+                                                            onClick={() =>
+                                                                setConfirmAction({
+                                                                    title: `Revoke ${device.display_name}?`,
+                                                                    description:
+                                                                        'This permanently disconnects this legacy device identity.',
+                                                                    confirmLabel: 'Revoke device',
+                                                                    onConfirm: () =>
+                                                                        router.post(
+                                                                            base + '/devices/' + device.id + '/revoke',
+                                                                        ),
+                                                                })
+                                                            }
                                                         >
                                                             Revoke
                                                         </Button>
                                                     )}
                                                 </div>
                                             ))}
-                                    </div>
-                                </section>
-                            ))}
-                        </CardContent>
-                    </Card>
-
-                    {/* Collapsible Advanced / Manual Pairing & Legacy Devices */}
-                    <div className="rounded-xl border bg-card">
-                        <button
-                            type="button"
-                            onClick={() => setShowAdvancedPairing((prev) => !prev)}
-                            className="flex w-full items-center justify-between gap-2 px-6 py-4 text-left text-sm font-medium hover:bg-muted/40 transition-colors rounded-xl"
-                        >
-                            <span className="flex items-center gap-2">
-                                <KeyRound className="size-4 text-muted-foreground" />
-                                Advanced: Manual pairing codes &amp; legacy devices
-                                {legacyDevices.length > 0 && (
-                                    <Badge variant="secondary">{legacyDevices.length} legacy</Badge>
-                                )}
-                            </span>
-                            {showAdvancedPairing ? (
-                                <ChevronDown className="size-4 text-muted-foreground" />
-                            ) : (
-                                <ChevronRight className="size-4 text-muted-foreground" />
-                            )}
-                        </button>
-
-                        {showAdvancedPairing && (
-                            <div className="space-y-6 border-t px-6 py-5">
-                                {verified ? (
-                                    <form
-                                        className="space-y-3"
-                                        onSubmit={(e) => {
-                                            e.preventDefault();
-                                            profileForm.post(base + '/profiles/approve', {
-                                                onSuccess: () => profileForm.reset(),
-                                            });
-                                        }}
-                                    >
-                                        <div className="flex items-center gap-2 font-medium text-sm">
-                                            <ShieldCheck className="size-4 text-primary" />
-                                            Approve account profile manually
                                         </div>
-                                        <p className="text-xs text-muted-foreground">
-                                            Only needed if you cannot open the browser link printed by your agent.
-                                        </p>
-                                        <div className="grid gap-3 sm:grid-cols-2">
-                                            <div className="space-y-1.5">
-                                                <Label htmlFor="profile-code">Pairing code (24 chars)</Label>
-                                                <Input
-                                                    id="profile-code"
-                                                    required
-                                                    minLength={24}
-                                                    maxLength={24}
-                                                    autoComplete="off"
-                                                    className="font-mono text-xs"
-                                                    value={profileForm.data.code}
-                                                    onChange={(e) => profileForm.setData('code', e.target.value)}
-                                                />
-                                                {profileForm.errors.code && (
-                                                    <p className="text-xs text-destructive">
-                                                        {profileForm.errors.code}
-                                                    </p>
-                                                )}
-                                            </div>
-                                            <div className="space-y-1.5">
-                                                <Label htmlFor="profile-fingerprint">
-                                                    Public key fingerprint (64 chars)
-                                                </Label>
-                                                <Input
-                                                    id="profile-fingerprint"
-                                                    required
-                                                    minLength={64}
-                                                    maxLength={64}
-                                                    autoComplete="off"
-                                                    className="font-mono text-xs"
-                                                    value={profileForm.data.fingerprint}
-                                                    onChange={(e) =>
-                                                        profileForm.setData('fingerprint', e.target.value)
-                                                    }
-                                                />
-                                                {profileForm.errors.fingerprint && (
-                                                    <p className="text-xs text-destructive">
-                                                        {profileForm.errors.fingerprint}
-                                                    </p>
-                                                )}
-                                            </div>
-                                        </div>
-                                        <Button type="submit" size="sm" disabled={profileForm.processing}>
-                                            Approve my profile
-                                        </Button>
-                                    </form>
-                                ) : (
-                                    <Link href="/verify-email" className="text-sm underline">
-                                        Verify your email to enroll a profile
-                                    </Link>
-                                )}
+                                    )}
 
-                                {legacyDevices.length > 0 && (
-                                    <div className="space-y-3 border-t pt-5">
-                                        <h3 className="text-sm font-medium">Legacy devices</h3>
-                                        {legacyDevices.map((device) => (
-                                            <div
-                                                key={device.id}
-                                                className="flex flex-wrap items-center gap-3 rounded-lg border p-3"
-                                            >
-                                                <Monitor className="size-4 text-muted-foreground" />
-                                                <div className="min-w-0 flex-1">
-                                                    <div className="text-sm font-medium">{device.display_name}</div>
-                                                    <p className="break-all font-mono text-xs text-muted-foreground">
-                                                        {device.fingerprint}
-                                                    </p>
+                                    {canManage && (
+                                        <form
+                                            className="space-y-3 border-t pt-5"
+                                            onSubmit={(e) => {
+                                                e.preventDefault();
+                                                legacyForm.post(base + '/pairing/approve', {
+                                                    onSuccess: () => {
+                                                        legacyForm.reset();
+                                                        toast.success('Legacy device approved');
+                                                    },
+                                                });
+                                            }}
+                                        >
+                                            <h3 className="text-sm font-medium">Approve legacy device pairing</h3>
+                                            <div className="grid gap-3 sm:grid-cols-2">
+                                                <div className="space-y-1.5">
+                                                    <Label htmlFor="legacy-code">Pairing code</Label>
+                                                    <Input
+                                                        id="legacy-code"
+                                                        required
+                                                        maxLength={24}
+                                                        minLength={24}
+                                                        autoComplete="off"
+                                                        className="font-mono text-xs"
+                                                        value={legacyForm.data.code}
+                                                        onChange={(e) => legacyForm.setData('code', e.target.value)}
+                                                    />
+                                                    {legacyForm.errors.code && (
+                                                        <p className="text-xs text-destructive">
+                                                            {legacyForm.errors.code}
+                                                        </p>
+                                                    )}
                                                 </div>
-                                                <Badge variant={device.revoked ? 'destructive' : 'secondary'}>
-                                                    {device.revoked ? 'Revoked' : 'Enrolled'}
-                                                </Badge>
-                                                {canManage && !device.revoked && (
-                                                    <Button
-                                                        size="sm"
-                                                        variant="destructive"
-                                                        onClick={() => {
-                                                            if (window.confirm('Revoke this device identity?'))
-                                                                router.post(base + '/devices/' + device.id + '/revoke');
-                                                        }}
-                                                    >
-                                                        Revoke
-                                                    </Button>
-                                                )}
+                                                <div className="space-y-1.5">
+                                                    <Label htmlFor="legacy-fingerprint">Public key fingerprint</Label>
+                                                    <Input
+                                                        id="legacy-fingerprint"
+                                                        required
+                                                        maxLength={64}
+                                                        minLength={64}
+                                                        autoComplete="off"
+                                                        className="font-mono text-xs"
+                                                        value={legacyForm.data.fingerprint}
+                                                        onChange={(e) =>
+                                                            legacyForm.setData('fingerprint', e.target.value)
+                                                        }
+                                                    />
+                                                    {legacyForm.errors.fingerprint && (
+                                                        <p className="text-xs text-destructive">
+                                                            {legacyForm.errors.fingerprint}
+                                                        </p>
+                                                    )}
+                                                </div>
                                             </div>
-                                        ))}
-                                    </div>
-                                )}
-
-                                {canManage && (
-                                    <form
-                                        className="space-y-3 border-t pt-5"
-                                        onSubmit={(e) => {
-                                            e.preventDefault();
-                                            form.post(base + '/pairing/approve', {
-                                                onSuccess: () => form.reset(),
-                                            });
-                                        }}
-                                    >
-                                        <h3 className="text-sm font-medium">Approve legacy device pairing</h3>
-                                        <div className="grid gap-3 sm:grid-cols-2">
-                                            <div className="space-y-1.5">
-                                                <Label htmlFor="code">Pairing code</Label>
-                                                <Input
-                                                    id="code"
-                                                    required
-                                                    maxLength={24}
-                                                    minLength={24}
-                                                    autoComplete="off"
-                                                    className="font-mono text-xs"
-                                                    value={form.data.code}
-                                                    onChange={(e) => form.setData('code', e.target.value)}
-                                                />
-                                                {form.errors.code && (
-                                                    <p className="text-xs text-destructive">{form.errors.code}</p>
-                                                )}
-                                            </div>
-                                            <div className="space-y-1.5">
-                                                <Label htmlFor="fingerprint">Public key fingerprint</Label>
-                                                <Input
-                                                    id="fingerprint"
-                                                    required
-                                                    maxLength={64}
-                                                    minLength={64}
-                                                    autoComplete="off"
-                                                    className="font-mono text-xs"
-                                                    value={form.data.fingerprint}
-                                                    onChange={(e) => form.setData('fingerprint', e.target.value)}
-                                                />
-                                                {form.errors.fingerprint && (
-                                                    <p className="text-xs text-destructive">
-                                                        {form.errors.fingerprint}
-                                                    </p>
-                                                )}
-                                            </div>
-                                        </div>
-                                        <Button type="submit" size="sm" variant="outline" disabled={form.processing}>
-                                            Approve legacy pairing
-                                        </Button>
-                                    </form>
-                                )}
-                            </div>
-                        )}
-                    </div>
+                                            <Button
+                                                type="submit"
+                                                size="sm"
+                                                variant="outline"
+                                                disabled={legacyForm.processing}
+                                            >
+                                                Approve legacy pairing
+                                            </Button>
+                                        </form>
+                                    )}
+                                </div>
+                            </CollapsibleContent>
+                        </div>
+                    </Collapsible>
                 </div>
             )}
 
-            {/* TAB 3: MEMBERS */}
-            {activeTab === 'members' && (
+            {/* TAB 3: TEAM */}
+            {activeTab === 'team' && (
                 <Card>
-                    <CardHeader>
-                        <CardTitle>Organization members</CardTitle>
-                        <CardDescription>
-                            Manage roles for people in {organization.name}. Project access is granted separately per
-                            project.
-                        </CardDescription>
+                    <CardHeader className="pb-4">
+                        <div className="flex flex-wrap items-start justify-between gap-4">
+                            <div>
+                                <CardTitle>Team members</CardTitle>
+                                <CardDescription>
+                                    People in {organization.name}. You can choose which projects each person can
+                                    access.
+                                </CardDescription>
+                            </div>
+                            {canManageMembers && (
+                                <Button size="sm" onClick={() => setInviteOpen(true)}>
+                                    <UserPlus className="size-4" />
+                                    Invite member
+                                </Button>
+                            )}
+                        </div>
                     </CardHeader>
-                    <CardContent className="space-y-4">
+                    <CardContent>
                         <div className="divide-y rounded-lg border">
                             {members.map((member) => (
                                 <div
                                     key={member.user_id}
                                     className="flex flex-wrap items-center justify-between gap-3 p-3.5"
                                 >
-                                    <div className="flex items-center gap-2.5">
-                                        <span className="flex size-8 items-center justify-center rounded-full bg-muted text-xs font-semibold uppercase">
+                                    <div className="flex items-center gap-3">
+                                        <span className="flex size-9 items-center justify-center rounded-full bg-primary/10 text-xs font-semibold uppercase text-primary">
                                             {member.name.slice(0, 2)}
                                         </span>
-                                        <span className="font-medium text-sm">{member.name}</span>
-                                        <Badge variant="secondary" className="capitalize">
-                                            {member.role}
-                                        </Badge>
+                                        <div>
+                                            <div className="font-medium text-sm">{member.name}</div>
+                                            <div className="text-xs text-muted-foreground capitalize">
+                                                {member.role}
+                                            </div>
+                                        </div>
                                     </div>
                                     {canManageMembers && member.role !== 'owner' && (
-                                        <div className="flex items-center gap-2">
-                                            <Button
-                                                size="sm"
-                                                variant="outline"
-                                                onClick={() =>
-                                                    router.post(base + '/members/' + member.user_id + '/role', {
-                                                        role: member.role === 'admin' ? 'member' : 'admin',
-                                                    })
-                                                }
+                                        <DropdownMenu>
+                                            <DropdownMenuTrigger
+                                                aria-label={`Manage ${member.name}`}
+                                                className={cn(
+                                                    buttonVariants({ variant: 'ghost', size: 'icon' }),
+                                                    'size-8',
+                                                )}
                                             >
-                                                {member.role === 'admin' ? 'Make member' : 'Make admin'}
-                                            </Button>
-                                            <Button
-                                                size="sm"
-                                                variant="ghost"
-                                                className="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                                                onClick={() => {
-                                                    if (window.confirm('Remove this member?'))
-                                                        router.post(base + '/members/' + member.user_id + '/remove');
-                                                }}
-                                            >
-                                                Remove
-                                            </Button>
-                                        </div>
+                                                <MoreHorizontal className="size-4" />
+                                            </DropdownMenuTrigger>
+                                            <DropdownMenuContent align="end">
+                                                <DropdownMenuItem
+                                                    onSelect={() =>
+                                                        router.post(
+                                                            base + '/members/' + member.user_id + '/role',
+                                                            {
+                                                                role: member.role === 'admin' ? 'member' : 'admin',
+                                                            },
+                                                            {
+                                                                onSuccess: () => toast.success('Role updated'),
+                                                            },
+                                                        )
+                                                    }
+                                                >
+                                                    {member.role === 'admin' ? 'Change to Member' : 'Promote to Admin'}
+                                                </DropdownMenuItem>
+                                                <DropdownMenuSeparator />
+                                                <DropdownMenuItem
+                                                    variant="destructive"
+                                                    onSelect={() =>
+                                                        setConfirmAction({
+                                                            title: `Remove ${member.name}?`,
+                                                            description:
+                                                                'They will lose access to this organization and all its projects.',
+                                                            confirmLabel: 'Remove member',
+                                                            onConfirm: () =>
+                                                                router.post(
+                                                                    base + '/members/' + member.user_id + '/remove',
+                                                                    {},
+                                                                    {
+                                                                        onSuccess: () =>
+                                                                            toast.success('Member removed'),
+                                                                    },
+                                                                ),
+                                                        })
+                                                    }
+                                                >
+                                                    <Trash2 className="size-4" />
+                                                    Remove from organization
+                                                </DropdownMenuItem>
+                                            </DropdownMenuContent>
+                                        </DropdownMenu>
                                     )}
                                 </div>
                             ))}
                         </div>
-
-                        {canManageMembers && (
-                            <form
-                                className="space-y-2.5 rounded-lg border bg-muted/30 p-4"
-                                onSubmit={(e) => {
-                                    e.preventDefault();
-                                    invite.post(base + '/invitations', { onSuccess: () => invite.reset() });
-                                }}
-                            >
-                                <Label htmlFor="invite-email" className="flex items-center gap-1.5 text-sm font-medium">
-                                    <UserPlus className="size-4 text-muted-foreground" />
-                                    Invite a verified account
-                                </Label>
-                                <div className="flex flex-wrap gap-2">
-                                    <Input
-                                        id="invite-email"
-                                        className="max-w-xs bg-background"
-                                        type="email"
-                                        required
-                                        placeholder="teammate@example.com"
-                                        value={invite.data.email}
-                                        onChange={(e) => invite.setData('email', e.target.value)}
-                                    />
-                                    <select
-                                        aria-label="Role"
-                                        className="h-9 rounded-md border bg-background px-3 text-sm"
-                                        value={invite.data.role}
-                                        onChange={(e) => invite.setData('role', e.target.value)}
-                                    >
-                                        <option value="member">Member</option>
-                                        <option value="admin">Admin</option>
-                                    </select>
-                                    <Button type="submit" disabled={invite.processing}>
-                                        Send invite
-                                    </Button>
-                                </div>
-                                {(invite.errors.email || invite.errors.role) && (
-                                    <p className="text-xs text-destructive">
-                                        {invite.errors.email || invite.errors.role}
-                                    </p>
-                                )}
-                            </form>
-                        )}
                     </CardContent>
                 </Card>
             )}
+
+            {/* DIALOG: Create Project */}
+            <Dialog open={createProjectOpen} onOpenChange={setCreateProjectOpen}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>Create a new project</DialogTitle>
+                        <DialogDescription>
+                            Give your project a friendly name. You can rename it anytime.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <form
+                        className="space-y-4"
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            projectForm.post(base + '/projects', {
+                                onSuccess: () => {
+                                    projectForm.reset();
+                                    setCreateProjectOpen(false);
+                                    toast.success('Project created');
+                                },
+                            });
+                        }}
+                    >
+                        <div className="space-y-1.5">
+                            <Label htmlFor="new-project-name">Project name</Label>
+                            <Input
+                                id="new-project-name"
+                                required
+                                maxLength={120}
+                                autoFocus
+                                placeholder="e.g. Website Backend, Personal Notes"
+                                value={projectForm.data.name}
+                                onChange={(e) => projectForm.setData('name', e.target.value)}
+                            />
+                            {projectForm.errors.name && (
+                                <p className="text-xs text-destructive">{projectForm.errors.name}</p>
+                            )}
+                        </div>
+                        <DialogFooter>
+                            <Button type="button" variant="outline" onClick={() => setCreateProjectOpen(false)}>
+                                Cancel
+                            </Button>
+                            <Button type="submit" disabled={projectForm.processing}>
+                                {projectForm.processing ? 'Creating…' : 'Create project'}
+                            </Button>
+                        </DialogFooter>
+                    </form>
+                </DialogContent>
+            </Dialog>
+
+            {/* DIALOG: Rename Project */}
+            <Dialog open={renamingProject !== null} onOpenChange={(open) => !open && setRenamingProject(null)}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>Rename project</DialogTitle>
+                        <DialogDescription>
+                            Renaming a project does not break any connected computers, folders, or MCP links.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <form
+                        className="space-y-4"
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!renamingProject) return;
+                            renameForm.post(base + '/projects/' + renamingProject.id + '/rename', {
+                                preserveScroll: true,
+                                onSuccess: () => {
+                                    setRenamingProject(null);
+                                    toast.success('Project renamed');
+                                },
+                            });
+                        }}
+                    >
+                        <div className="space-y-1.5">
+                            <Label htmlFor="rename-project-input">New project name</Label>
+                            <Input
+                                id="rename-project-input"
+                                required
+                                maxLength={120}
+                                autoFocus
+                                value={renameForm.data.name}
+                                onChange={(e) => renameForm.setData('name', e.target.value)}
+                            />
+                            {renameForm.errors.name && (
+                                <p className="text-xs text-destructive">{renameForm.errors.name}</p>
+                            )}
+                        </div>
+                        <DialogFooter>
+                            <Button type="button" variant="outline" onClick={() => setRenamingProject(null)}>
+                                Cancel
+                            </Button>
+                            <Button type="submit" disabled={renameForm.processing}>
+                                {renameForm.processing ? 'Saving…' : 'Save name'}
+                            </Button>
+                        </DialogFooter>
+                    </form>
+                </DialogContent>
+            </Dialog>
+
+            {/* DIALOG: Invite Member */}
+            <Dialog open={inviteOpen} onOpenChange={setInviteOpen}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>Invite a teammate</DialogTitle>
+                        <DialogDescription>
+                            Enter the email address of a verified Roxi Commander account to invite them to{' '}
+                            {organization.name}.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <form
+                        className="space-y-4"
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            inviteForm.post(base + '/invitations', {
+                                onSuccess: () => {
+                                    inviteForm.reset();
+                                    setInviteOpen(false);
+                                    toast.success('Invitation sent');
+                                },
+                            });
+                        }}
+                    >
+                        <div className="space-y-1.5">
+                            <Label htmlFor="invite-email">Email address</Label>
+                            <Input
+                                id="invite-email"
+                                type="email"
+                                required
+                                placeholder="teammate@example.com"
+                                value={inviteForm.data.email}
+                                onChange={(e) => inviteForm.setData('email', e.target.value)}
+                            />
+                            {inviteForm.errors.email && (
+                                <p className="text-xs text-destructive">{inviteForm.errors.email}</p>
+                            )}
+                        </div>
+                        <div className="space-y-1.5">
+                            <Label htmlFor="invite-role">Role</Label>
+                            <select
+                                id="invite-role"
+                                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                value={inviteForm.data.role}
+                                onChange={(e) => inviteForm.setData('role', e.target.value)}
+                            >
+                                <option value="member">Member — can access assigned projects</option>
+                                <option value="admin">Admin — can manage computers and projects</option>
+                            </select>
+                        </div>
+                        <DialogFooter>
+                            <Button type="button" variant="outline" onClick={() => setInviteOpen(false)}>
+                                Cancel
+                            </Button>
+                            <Button type="submit" disabled={inviteForm.processing}>
+                                {inviteForm.processing ? 'Sending…' : 'Send invite'}
+                            </Button>
+                        </DialogFooter>
+                    </form>
+                </DialogContent>
+            </Dialog>
+
+            {/* SHEET: Guided Connect a Computer */}
+            <Sheet open={connectSheetOpen} onOpenChange={setConnectSheetOpen} side="right">
+                <SheetContent className="w-full sm:max-w-lg overflow-y-auto p-6">
+                    <SheetHeader className="p-0">
+                        <SheetTitle className="flex items-center gap-2 text-lg">
+                            <Laptop className="size-5 text-primary" />
+                            Connect a new computer
+                        </SheetTitle>
+                        <SheetDescription>
+                            Follow these 3 quick steps on the Linux computer you want to control.
+                        </SheetDescription>
+                    </SheetHeader>
+
+                    <div className="mt-6 space-y-5">
+                        <div className="space-y-2">
+                            <div className="flex items-center gap-2 text-sm font-semibold">
+                                <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
+                                    1
+                                </span>
+                                Name this computer
+                            </div>
+                            <Input
+                                value={deviceLabel}
+                                onChange={(e) => setDeviceLabel(e.target.value)}
+                                placeholder="e.g. work-laptop or home-server"
+                            />
+                            <p className="text-xs text-muted-foreground">
+                                This name appears in your projects so you can tell your computers apart.
+                            </p>
+                        </div>
+
+                        <div className="space-y-2">
+                            <div className="flex items-center gap-2 text-sm font-semibold">
+                                <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
+                                    2
+                                </span>
+                                Run this command in its terminal
+                            </div>
+                            <div className="rounded-lg border bg-muted/40 p-3 space-y-2.5">
+                                <code className="block break-all font-mono text-xs leading-relaxed text-foreground">
+                                    {connectCmd}
+                                </code>
+                                <CopyButton
+                                    value={connectCmd}
+                                    label="Copy command"
+                                    toastMessage="Connect command copied"
+                                />
+                            </div>
+                            <p className="text-xs text-muted-foreground">
+                                If <code className="rounded bg-muted px-1">roxi-agent.service</code> is already running
+                                on that machine, stop it first with{' '}
+                                <code className="rounded bg-muted px-1">systemctl --user stop roxi-agent.service</code>.
+                            </p>
+                        </div>
+
+                        <div className="space-y-1.5">
+                            <div className="flex items-center gap-2 text-sm font-semibold">
+                                <span className="flex size-5 items-center justify-center rounded-full bg-primary text-[11px] text-primary-foreground">
+                                    3
+                                </span>
+                                Click Approve in your browser
+                            </div>
+                            <p className="text-xs text-muted-foreground leading-relaxed pl-7">
+                                Open the link printed in your terminal, verify the short code, and click{' '}
+                                <strong>Approve</strong>. Then start the background service and add folders inside any
+                                project.
+                            </p>
+                        </div>
+
+                        <div className="rounded-lg border bg-muted/20 p-3.5 text-xs text-muted-foreground flex items-start gap-2.5">
+                            <Terminal className="mt-0.5 size-4 shrink-0 text-primary" />
+                            <span>
+                                Need to activate the new profile right after approval? Run{' '}
+                                <code className="rounded bg-muted px-1 text-foreground">
+                                    roxi-agent connect-profile ~/.local/state/roxi-agent &lt;PROFILE_ID&gt;
+                                </code>
+                                .
+                            </span>
+                        </div>
+                    </div>
+
+                    <SheetFooter className="mt-6 p-0">
+                        <Button variant="outline" onClick={() => setConnectSheetOpen(false)}>
+                            Done
+                        </Button>
+                    </SheetFooter>
+                </SheetContent>
+            </Sheet>
+
+            {/* DIALOG: Confirmation */}
+            <Dialog open={confirmAction !== null} onOpenChange={(open) => !open && setConfirmAction(null)}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle>{confirmAction?.title}</DialogTitle>
+                        <DialogDescription>{confirmAction?.description}</DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button variant="outline" onClick={() => setConfirmAction(null)}>
+                            Cancel
+                        </Button>
+                        <Button
+                            variant="destructive"
+                            onClick={() => {
+                                confirmAction?.onConfirm();
+                                setConfirmAction(null);
+                            }}
+                        >
+                            {confirmAction?.confirmLabel ?? 'Confirm'}
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
         </AppShell>
     );
 }

@@ -117,6 +117,9 @@ pub fn routes(route: &mut Router) {
             .middleware(Throttle::per_minute(30).bucket("project-write"));
         route.get("/organizations/{org}/projects/{project}", projects::show);
         route
+            .post("/organizations/{org}/projects/{project}/rename", projects::rename)
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+        route
             .post(
                 "/organizations/{org}/projects/{project}/machines",
                 projects::machine_context,
@@ -163,6 +166,9 @@ pub fn routes(route: &mut Router) {
                 "/organizations/{org}/projects/{project}/workspaces",
                 projects::workspace,
             )
+            .middleware(Throttle::per_minute(30).bucket("project-write"));
+        route
+            .post("/organizations/{org}/projects/{project}/folders", projects::add_folder)
             .middleware(Throttle::per_minute(30).bucket("project-write"));
         route
             .post(
