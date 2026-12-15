@@ -89,6 +89,11 @@ async fn scoped_native_reads_and_searches_use_verified_worker() {
         Operation::SearchFiles {
             paths: vec!["file.txt".into()],
             query: "beta".into(),
+            search_type: None,
+            ignore_case: None,
+            file_pattern: None,
+            max_results: None,
+            offset: None,
         },
     );
     let mut s = ReadSupervisor::isolated_local(store, &binary).unwrap();

@@ -379,7 +379,10 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
     if unsafe { libc::setrlimit(libc::RLIMIT_CORE, &limit) } != 0 {
         return Err(Error::Isolation);
     }
-    let landlock_abi = if matches!(&input.operation, Operation::ListDirectory { .. }) {
+    let landlock_abi = if matches!(
+        &input.operation,
+        Operation::ListDirectory { .. } | Operation::SearchFiles { .. }
+    ) {
         confinement::apply_listing(root.pinned_fd())?
     } else {
         confinement::apply(root.pinned_fd())?

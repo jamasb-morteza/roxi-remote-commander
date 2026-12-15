@@ -10,6 +10,8 @@ const MAX_FILE: usize = 1024 * 1024;
 pub enum Mutation {
     CreateDirectory {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recursive: Option<bool>,
     },
     Move {
         path: String,
@@ -19,6 +21,8 @@ pub enum Mutation {
         path: String,
         expected_revision: Option<String>,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     EditFile {
         path: String,
@@ -41,7 +45,7 @@ impl Mutation {
         match self {
             Self::WriteFile { path, .. }
             | Self::EditFile { path, .. }
-            | Self::CreateDirectory { path }
+            | Self::CreateDirectory { path, .. }
             | Self::Move { path, .. } => path,
         }
     }
@@ -58,7 +62,9 @@ impl Mutation {
     }
     pub(crate) fn with_leaf(mut self, leaf: String) -> Self {
         match &mut self {
-            Self::WriteFile { path, .. } | Self::EditFile { path, .. } | Self::CreateDirectory { path } => *path = leaf,
+            Self::WriteFile { path, .. } | Self::EditFile { path, .. } | Self::CreateDirectory { path, .. } => {
+                *path = leaf
+            }
             Self::Move { path, destination } => {
                 *path = leaf;
                 *destination = destination.rsplit('/').next().unwrap().into();
@@ -97,9 +103,19 @@ impl Mutation {
                 path,
                 expected_revision,
                 content,
-            } => workspace
-                .edit_guarded(path, expected_revision.as_deref(), content, gate)
-                .map(MutationReceipt::File),
+                mode,
+            } => match mode.as_deref() {
+                None | Some("rewrite") => workspace
+                    .edit_guarded(path, expected_revision.as_deref(), content, gate)
+                    .map(MutationReceipt::File),
+                Some("append") => {
+                    let expected = expected_revision.as_deref().ok_or(Error::Invalid)?;
+                    workspace
+                        .append_guarded(path, expected, content, gate)
+                        .map(MutationReceipt::File)
+                }
+                Some(_) => Err(Error::Invalid),
+            },
             Self::EditFile {
                 path,
                 expected_revision,
@@ -116,9 +132,17 @@ impl Mutation {
                     gate,
                 )
                 .map(MutationReceipt::File),
-            Self::CreateDirectory { path } => workspace
-                .create_directory_guarded(path, || gate(StageEvent::Authorize))
-                .map(MutationReceipt::Directory),
+            Self::CreateDirectory { path, recursive } => {
+                if recursive.unwrap_or(false) {
+                    workspace
+                        .create_directory_recursive_guarded(path, || gate(StageEvent::Authorize))
+                        .map(MutationReceipt::Directory)
+                } else {
+                    workspace
+                        .create_directory_guarded(path, || gate(StageEvent::Authorize))
+                        .map(MutationReceipt::Directory)
+                }
+            }
             Self::Move { path, destination } => workspace
                 .move_guarded(destination_parent, path, destination, || gate(StageEvent::Authorize))
                 .map(MutationReceipt::Directory),
@@ -146,8 +170,8 @@ impl MutationReceipt {
             }
             (
                 Self::Directory(DirectoryReceipt::Created { path }),
-                Mutation::CreateDirectory { path: expected },
-                Mutation::CreateDirectory { path: target },
+                Mutation::CreateDirectory { path: expected, .. },
+                Mutation::CreateDirectory { path: target, .. },
             ) if path == expected => {
                 *path = target.clone();
                 Ok(())

@@ -32,6 +32,16 @@ pub enum Operation {
     SearchFiles {
         paths: Vec<String>,
         query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ignore_case: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_pattern: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_results: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
     },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -115,13 +125,26 @@ impl Offer {
             Operation::ListDirectory { path, depth }
                 if (path == "." || crate::filesystem::valid_directory_path(path))
                     && depth.is_none_or(|d| (1..=crate::filesystem::MAX_LIST_DEPTH).contains(&d)) => {}
-            Operation::SearchFiles { paths, query }
-                if !paths.is_empty()
-                    && paths.len() <= 32
-                    && paths.iter().all(|p| valid(p))
-                    && !query.is_empty()
-                    && query.len() <= 256
-                    && !query.chars().any(char::is_control) => {}
+            Operation::SearchFiles {
+                paths,
+                query,
+                search_type,
+                ignore_case: _,
+                file_pattern,
+                max_results,
+                offset,
+            } if !paths.is_empty()
+                && paths.len() <= 32
+                && paths.iter().all(|p| p == "." || valid(p))
+                && !query.is_empty()
+                && query.len() <= 256
+                && !query.chars().any(char::is_control)
+                && search_type.as_deref().is_none_or(|t| matches!(t, "content" | "files"))
+                && file_pattern
+                    .as_deref()
+                    .is_none_or(|pat| !pat.is_empty() && pat.len() <= 256 && !pat.chars().any(char::is_control))
+                && max_results.is_none_or(|n| (1..=200).contains(&n))
+                && offset.is_none_or(|n| n <= 10_000) => {}
             _ => return Err(Error::Invalid),
         }
         let body = serde_json::to_vec(&self.operation).map_err(|_| Error::Invalid)?;
@@ -236,8 +259,26 @@ pub(crate) fn execute_operation(operation: &Operation, workspace: &Workspace) ->
         Operation::ListDirectory { path, depth } => workspace
             .list_directory_with_depth(path, depth.unwrap_or(1))
             .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
-        Operation::SearchFiles { paths, query } => workspace
-            .search(paths, query)
+        Operation::SearchFiles {
+            paths,
+            query,
+            search_type,
+            ignore_case,
+            file_pattern,
+            max_results,
+            offset,
+        } => workspace
+            .search_with_options(
+                paths,
+                query,
+                &crate::filesystem::SearchOptions {
+                    search_type: search_type.as_deref(),
+                    ignore_case: ignore_case.unwrap_or(false),
+                    file_pattern: file_pattern.as_deref(),
+                    max_results: *max_results,
+                    offset: *offset,
+                },
+            )
             .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
     };
     match result {

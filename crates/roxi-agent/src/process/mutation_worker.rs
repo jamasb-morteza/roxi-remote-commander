@@ -821,6 +821,7 @@ mod tests {
             path: "file".into(),
             expected_revision: Some(Workspace::open(root).unwrap().read("file").unwrap().revision),
             content: "changed".into(),
+            mode: None,
         }
     }
     fn identity() -> JobIdentity {
@@ -1001,7 +1002,14 @@ mod tests {
             .block_on(Journal::open_mutation(&store.profile_dir(profile), profile))
             .unwrap();
         let prepared = backend
-            .prepare(&root, Mutation::CreateDirectory { path: "created".into() }, &store)
+            .prepare(
+                &root,
+                Mutation::CreateDirectory {
+                    path: "created".into(),
+                    recursive: None,
+                },
+                &store,
+            )
             .unwrap();
         let digest = prepared.digest(profile, job).unwrap();
         runtime.block_on(async {

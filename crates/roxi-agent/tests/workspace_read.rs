@@ -123,6 +123,7 @@ fn typed_mutation_preserves_revision_and_rejects_ambiguous_edits() {
         path: "a.txt".into(),
         expected_revision: None,
         content: "سلام\nhello\n".into(),
+        mode: None,
     }
     .apply_local(&ws)
     .unwrap();
@@ -434,4 +435,121 @@ fn edit_file_supports_exact_expected_replacements() {
     .unwrap();
     assert_eq!(ws.read("multi.txt").unwrap().content, "bar 1\nbar 2\nbar 3\n");
     assert_eq!(ws.read("multi.txt").unwrap().revision, updated.revision);
+}
+
+#[test]
+fn recursive_search_supports_content_files_glob_ignore_case_and_pagination() {
+    use roxi_agent::filesystem::SearchOptions;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(root.join("src/sub")).unwrap();
+    fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+    fs::write(
+        root.join("src/lib.rs"),
+        "fn Alpha() {}\nfn beta() {}\nfn alpha_two() {}\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/sub/mod.rs"), "pub fn ALPHA_THREE() {}\n").unwrap();
+    fs::write(root.join("src/notes.md"), "alpha in markdown\n").unwrap();
+    fs::write(root.join("node_modules/pkg/index.rs"), "alpha ignored\n").unwrap();
+    let outside = temp.path().join("outside.rs");
+    fs::write(&outside, "alpha outside\n").unwrap();
+    symlink(&outside, root.join("src/link.rs")).unwrap();
+
+    let ws = Workspace::open(&root).unwrap();
+    // Content search across '.' with ignore_case + file_pattern + pagination
+    let page1 = ws
+        .search_with_options(
+            &[".".into()],
+            "alpha",
+            &SearchOptions {
+                search_type: Some("content"),
+                ignore_case: true,
+                file_pattern: Some("*.rs"),
+                max_results: Some(2),
+                offset: Some(0),
+            },
+        )
+        .unwrap();
+    assert_eq!(page1.hits.len(), 2);
+    assert_eq!(page1.has_more, Some(true));
+    assert!(page1.hits.iter().all(|h| h.path.ends_with(".rs")));
+    assert!(!page1.hits.iter().any(|h| h.path.contains("node_modules")));
+
+    let page2 = ws
+        .search_with_options(
+            &[".".into()],
+            "alpha",
+            &SearchOptions {
+                search_type: Some("content"),
+                ignore_case: true,
+                file_pattern: Some("*.rs"),
+                max_results: Some(2),
+                offset: Some(2),
+            },
+        )
+        .unwrap();
+    assert_eq!(page2.hits.len(), 1);
+    assert_eq!(page2.hits[0].path, "src/sub/mod.rs");
+    assert_eq!(page2.has_more, Some(false));
+
+    // File name search with glob
+    let files = ws
+        .search_with_options(
+            &[".".into()],
+            "*.rs",
+            &SearchOptions {
+                search_type: Some("files"),
+                ignore_case: false,
+                file_pattern: None,
+                max_results: Some(10),
+                offset: None,
+            },
+        )
+        .unwrap();
+    let found: Vec<&str> = files.hits.iter().map(|h| h.path.as_str()).collect();
+    assert_eq!(found, vec!["src/lib.rs", "src/sub/mod.rs"]);
+}
+
+#[test]
+fn write_append_and_recursive_create_directory_are_revision_guarded_and_idempotent() {
+    use roxi_agent::{Error, filesystem::Mutation};
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let ws = Workspace::open(temp.path()).unwrap();
+
+    // Recursive mkdir creates nested parents and succeeds idempotently
+    let created_dir = ws.create_directory_recursive_local("deep/nested/dir").unwrap();
+    assert!(matches!(
+        created_dir,
+        roxi_agent::filesystem::DirectoryReceipt::Created { ref path } if path == "deep/nested/dir"
+    ));
+    assert!(temp.path().join("deep/nested/dir").is_dir());
+    // Idempotent second call
+    ws.create_directory_recursive_local("deep/nested/dir").unwrap();
+
+    // Create file then append with revision guard
+    let first = ws.edit_local("deep/nested/dir/log.txt", None, "part1\n").unwrap();
+    let appended = Mutation::WriteFile {
+        path: "deep/nested/dir/log.txt".into(),
+        expected_revision: Some(first.revision.clone()),
+        content: "part2\n".into(),
+        mode: Some("append".into()),
+    }
+    .apply_local(&ws)
+    .unwrap();
+    assert_eq!(ws.read("deep/nested/dir/log.txt").unwrap().content, "part1\npart2\n");
+    assert_eq!(ws.read("deep/nested/dir/log.txt").unwrap().revision, appended.revision);
+
+    // Stale revision append fails with Conflict
+    assert!(matches!(
+        ws.append_local("deep/nested/dir/log.txt", &first.revision, "stale"),
+        Err(Error::Conflict)
+    ));
+    // Recursive mkdir over an existing file fails with Conflict
+    assert!(matches!(
+        ws.create_directory_recursive_local("deep/nested/dir/log.txt/child"),
+        Err(Error::Conflict)
+    ));
 }

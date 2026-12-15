@@ -178,6 +178,11 @@ struct SearchInput {
     request_id: String,
     paths: Vec<String>,
     query: String,
+    search_type: Option<String>,
+    ignore_case: Option<bool>,
+    file_pattern: Option<String>,
+    max_results: Option<u32>,
+    offset: Option<u32>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -390,14 +395,38 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "start_search",
-            "Submit bounded content search in relative paths; local Runner consent required. Poll get_job_result.",
+            "Submit bounded recursive file or content search in relative paths (files or directories, including '.'). Supports search_type ('content'|'files'), ignore_case, file_pattern globs, max_results, and offset pagination. Local Runner consent required. Poll get_job_result.",
         )
         .argument(
             "paths",
-            json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32}),
+            json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,"description":"Relative file or directory paths ('.' for workspace root)"}),
             true,
         )
-        .text("query", "Literal search query")
+        .text("query", "Search query (content substring or filename substring/glob)")
+        .argument(
+            "search_type",
+            json!({"type":"string","enum":["content","files"],"description":"'content' (default) searches file text; 'files' finds files/directories by name"}),
+            false,
+        )
+        .argument(
+            "ignore_case",
+            json!({"type":"boolean","description":"Case-insensitive matching (default: false)"}),
+            false,
+        )
+        .optional_text(
+            "file_pattern",
+            "Optional glob filter separated by '|' (e.g. '*.rs' or '*.ts|*.tsx')",
+        )
+        .argument(
+            "max_results",
+            json!({"type":"integer","minimum":1,"maximum":200,"description":"Maximum hits returned (default: 200)"}),
+            false,
+        )
+        .argument(
+            "offset",
+            json!({"type":"integer","minimum":0,"maximum":10000,"description":"Number of matching hits to skip for pagination"}),
+            false,
+        )
         .handle_with(|i: SearchInput| async move {
             scoped("jobs.submit", async |p| {
                 create_project_intent::execute(
@@ -412,6 +441,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                     Operation::SearchFiles {
                         paths: i.paths,
                         query: i.query,
+                        search_type: i.search_type,
+                        ignore_case: i.ignore_case,
+                        file_pattern: i.file_pattern,
+                        max_results: i.max_results,
+                        offset: i.offset,
                     },
                 )
                 .await

@@ -632,6 +632,121 @@ async fn personal_daemon_auto_executes_read_write_edit_and_owner_shell_over_mcp(
         "label a\nlabel b\nline 3\nline 4\nline 5"
     );
 
+    // 1c. create_directory (recursive), write_file (append), start_search (recursive files & content with pagination)
+    let mkdir_submit = mcp_call(
+        "create_directory",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "pkg/deep/logs",
+            "recursive": true
+        }),
+    )
+    .await;
+    let mkdir_done = wait_job(mkdir_submit["intent"]["id"].as_str().expect("mkdir job id")).await;
+    assert_eq!(
+        mkdir_done["status"]["state"], "succeeded",
+        "recursive mkdir failed: {mkdir_done}"
+    );
+    assert!(canonical_ws.join("pkg/deep/logs").is_dir());
+
+    let chunk1_submit = mcp_call(
+        "write_file",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "pkg/deep/logs/app.log",
+            "content": "Event Alpha\nline 2"
+        }),
+    )
+    .await;
+    let chunk1_done = wait_job(chunk1_submit["intent"]["id"].as_str().expect("chunk1 job id")).await;
+    assert_eq!(chunk1_done["status"]["state"], "succeeded");
+    let chunk1_meta: Value = serde_json::from_str(chunk1_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    let chunk1_rev = chunk1_meta["revision"].as_str().unwrap().to_owned();
+
+    let chunk2_submit = mcp_call(
+        "write_file",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "pkg/deep/logs/app.log",
+            "expected_revision": chunk1_rev,
+            "content": "|cont\nevent ALPHA 2",
+            "mode": "append"
+        }),
+    )
+    .await;
+    let chunk2_done = wait_job(chunk2_submit["intent"]["id"].as_str().expect("chunk2 job id")).await;
+    assert_eq!(
+        chunk2_done["status"]["state"], "succeeded",
+        "append failed: {chunk2_done}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(canonical_ws.join("pkg/deep/logs/app.log")).unwrap(),
+        "Event Alpha\nline 2|cont\nevent ALPHA 2"
+    );
+
+    let search_files_submit = mcp_call(
+        "start_search",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "paths": ["."],
+            "query": "*.log",
+            "search_type": "files"
+        }),
+    )
+    .await;
+    let search_files_done = wait_job(search_files_submit["intent"]["id"].as_str().expect("search files id")).await;
+    assert_eq!(search_files_done["status"]["state"], "succeeded");
+    let search_files_payload: Value =
+        serde_json::from_str(search_files_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(search_files_payload["hits"][0]["path"], "pkg/deep/logs/app.log");
+
+    let search_content_submit = mcp_call(
+        "start_search",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "paths": ["."],
+            "query": "alpha",
+            "search_type": "content",
+            "ignore_case": true,
+            "file_pattern": "*.log",
+            "max_results": 1,
+            "offset": 1
+        }),
+    )
+    .await;
+    let search_content_done = wait_job(
+        search_content_submit["intent"]["id"]
+            .as_str()
+            .expect("search content id"),
+    )
+    .await;
+    assert_eq!(search_content_done["status"]["state"], "succeeded");
+    let search_content_payload: Value =
+        serde_json::from_str(search_content_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(search_content_payload["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(search_content_payload["hits"][0]["line"], 3);
+    assert_eq!(search_content_payload["has_more"], false);
+
     // 2. owner_shell_v1 execution
     manage_grant::set(user.id, &org, &project, &binding_id, &user.id.to_string(), "execute").await?;
 

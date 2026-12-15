@@ -252,6 +252,82 @@ impl Workspace {
         Ok(DirectoryReceipt::Created { path: path.into() })
     }
 
+    /// Recursively create missing directory components inside the workspace
+    /// (similar to `mkdir -p`), succeeding idempotently if the directory
+    /// already exists with safe ownership/permissions. Never follows symlinks
+    /// or crosses mounts.
+    pub fn create_directory_recursive_local(&self, path: &str) -> Result<DirectoryReceipt> {
+        self.create_directory_recursive_guarded(path, || Ok(()))
+    }
+
+    pub(crate) fn create_directory_recursive_guarded(
+        &self,
+        path: &str,
+        authorize: impl FnOnce() -> Result<()>,
+    ) -> Result<DirectoryReceipt> {
+        if !valid_path(path) {
+            return Err(Error::Invalid);
+        }
+        let uid = unsafe { libc::geteuid() };
+        let root_dev = self.directory_file().metadata()?.dev();
+        let check_dir = |dir: &File| -> Result<()> {
+            let m = dir.metadata()?;
+            if !m.is_dir() || m.uid() != uid || m.mode() & 0o022 != 0 || m.dev() != root_dev {
+                return Err(Error::Isolation);
+            }
+            Ok(())
+        };
+        let mut current = self.clone_pinned()?;
+        check_dir(current.directory_file())?;
+        let parts: Vec<&str> = path.split('/').collect();
+        let mut authorized = false;
+        let mut authorize = Some(authorize);
+        for part in parts {
+            match self.open_relative_directory(current.directory_file(), part) {
+                Ok(existing) => {
+                    check_dir(&existing)?;
+                    current = Workspace::from_pinned_fd(existing.into())?;
+                }
+                Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if unsafe { libc::flock(current.pinned_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                        return Err(Error::Conflict);
+                    }
+                    if !authorized {
+                        if let Some(auth) = authorize.take() {
+                            auth()?;
+                        }
+                        authorized = true;
+                    }
+                    let name = CString::new(part).map_err(|_| Error::Invalid)?;
+                    if unsafe { libc::mkdirat(current.pinned_fd(), name.as_ptr(), 0o700) } != 0 {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() != std::io::ErrorKind::AlreadyExists {
+                            return Err(err.into());
+                        }
+                    }
+                    let next = self
+                        .open_relative_directory(current.directory_file(), part)
+                        .map_err(|_| Error::Conflict)?;
+                    check_dir(&next)?;
+                    next.sync_all().map_err(|_| Error::MutationOutcomeUnknown)?;
+                    current
+                        .directory_file()
+                        .sync_all()
+                        .map_err(|_| Error::MutationOutcomeUnknown)?;
+                    current = Workspace::from_pinned_fd(next.into())?;
+                }
+                Err(Error::Io(e)) if e.raw_os_error() == Some(libc::ENOTDIR) => return Err(Error::Conflict),
+                Err(e) => return Err(e),
+            }
+        }
+        if !authorized {
+            if let Some(auth) = authorize.take() {
+                auth()?;
+            }
+        }
+        Ok(DirectoryReceipt::Created { path: path.into() })
+    }
+
     pub(crate) fn move_guarded(
         &self,
         destination_parent: Option<&Self>,

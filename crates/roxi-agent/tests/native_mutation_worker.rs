@@ -22,6 +22,7 @@ fn write(path: &str, expected: Option<String>, content: &str) -> Mutation {
         path: path.into(),
         expected_revision: expected,
         content: content.into(),
+        mode: None,
     }
 }
 
@@ -211,7 +212,10 @@ async fn isolated_directory_mutations_are_typed_bounded_and_no_overwrite() {
     let store = Store::open(&state).unwrap();
     let profile = store.create("https://example.test", "Directory QA").unwrap().id;
     let owner = LocalMutationOwner::new(store, &binary).unwrap();
-    let create = |path: &str| Mutation::CreateDirectory { path: path.into() };
+    let create = |path: &str| Mutation::CreateDirectory {
+        path: path.into(),
+        recursive: None,
+    };
     let rename = |path: &str, destination: &str| Mutation::Move {
         path: path.into(),
         destination: destination.into(),

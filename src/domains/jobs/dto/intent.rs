@@ -27,6 +27,8 @@ pub enum Operation {
     },
     CreateDirectory {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        recursive: Option<bool>,
     },
     Move {
         path: String,
@@ -48,11 +50,23 @@ pub enum Operation {
     SearchFiles {
         paths: Vec<String>,
         query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        search_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ignore_case: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_pattern: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_results: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
     },
     WriteFile {
         path: String,
         expected_revision: Option<String>,
         content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mode: Option<String>,
     },
     EditFile {
         path: String,
@@ -137,7 +151,7 @@ impl Operation {
                 (path == "." || directory_path(path)) && depth.is_none_or(|d| (1..=4).contains(&d)),
                 422,
             ),
-            Self::CreateDirectory { path } => laravel::abort_unless(directory_path(path), 422),
+            Self::CreateDirectory { path, recursive: _ } => laravel::abort_unless(directory_path(path), 422),
             Self::Move { path, destination } => laravel::abort_unless(
                 directory_path(path)
                     && directory_path(destination)
@@ -151,8 +165,13 @@ impl Operation {
                 path,
                 expected_revision,
                 content,
+                mode,
             } => laravel::abort_unless(
-                valid(path) && expected_revision.as_deref().is_none_or(revision) && content.len() <= 16384,
+                valid(path)
+                    && expected_revision.as_deref().is_none_or(revision)
+                    && content.len() <= 16384
+                    && mode.as_deref().is_none_or(|m| matches!(m, "rewrite" | "append"))
+                    && (mode.as_deref() != Some("append") || expected_revision.is_some()),
                 422,
             ),
             Self::EditFile {
@@ -182,13 +201,27 @@ impl Operation {
                 422,
             ),
             Self::GetFileInfo { path } => laravel::abort_unless(path == "." || directory_path(path), 422),
-            Self::SearchFiles { paths, query } => laravel::abort_unless(
+            Self::SearchFiles {
+                paths,
+                query,
+                search_type,
+                ignore_case: _,
+                file_pattern,
+                max_results,
+                offset,
+            } => laravel::abort_unless(
                 !paths.is_empty()
                     && paths.len() <= 32
-                    && paths.iter().all(|p| valid(p))
+                    && paths.iter().all(|p| p == "." || valid(p))
                     && !query.is_empty()
                     && query.len() <= 256
-                    && !query.chars().any(char::is_control),
+                    && !query.chars().any(char::is_control)
+                    && search_type.as_deref().is_none_or(|t| matches!(t, "content" | "files"))
+                    && file_pattern
+                        .as_deref()
+                        .is_none_or(|pat| !pat.is_empty() && pat.len() <= 256 && !pat.chars().any(char::is_control))
+                    && max_results.is_none_or(|n| (1..=200).contains(&n))
+                    && offset.is_none_or(|n| n <= 10_000),
                 422,
             ),
         }

@@ -879,6 +879,7 @@ async fn filesystem_mutation_admission_is_explicit_scoped_and_never_read_dispatc
         path: "src/a.txt".into(),
         expected_revision: None,
         content: "fixture write".into(),
+        mode: None,
     };
     let before = request_quota::own_usage(developer.id, &o).await?.used;
     for capability in ["read", "execute"] {
@@ -919,16 +920,19 @@ async fn filesystem_mutation_admission_is_explicit_scoped_and_never_read_dispatc
             path: "../outside".into(),
             expected_revision: None,
             content: "x".into(),
+            mode: None,
         },
         Operation::WriteFile {
             path: "src/a".into(),
             expected_revision: Some("invalid".into()),
             content: "x".into(),
+            mode: None,
         },
         Operation::WriteFile {
             path: "src/a".into(),
             expected_revision: None,
             content: "x".repeat(16384),
+            mode: None,
         },
         Operation::EditFile {
             path: "src/a".into(),

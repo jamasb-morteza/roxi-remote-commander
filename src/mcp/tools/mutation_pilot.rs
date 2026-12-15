@@ -17,6 +17,7 @@ struct WriteInput {
     path: String,
     expected_revision: Option<String>,
     content: String,
+    mode: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -41,6 +42,7 @@ struct DirectoryInput {
     workspace: Option<String>,
     request_id: String,
     path: String,
+    recursive: Option<bool>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -82,11 +84,12 @@ pub fn register() {
         .instructions("Isolated mutation intent pilot. Production execution disabled. Requires dedicated test credential, explicit workspace write grant and independent local consent."));
 }
 pub(super) fn register_tools() {
-    ::mcp::register(base("create_directory","Submit creation of one new directory (no recursive parents, no overwrite). Requires local consent and isolated mutation lane.")
+    ::mcp::register(base("create_directory","Submit creation of a directory. Set recursive=true to create missing parent directories idempotently. Requires local consent and isolated mutation lane.")
+        .argument("recursive",serde_json::json!({"type":"boolean","description":"Optional: create missing intermediate parent directories (default: false)"}),false)
         .handle_with(|i:DirectoryInput|async move{
             scoped("files.write",async |p|{
                 create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,
-                TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::CreateDirectory{path:i.path}).await
+                TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::CreateDirectory{path:i.path,recursive:i.recursive}).await
             }).await
         }));
     ::mcp::register(base("move","Submit a same-workspace no-overwrite move of an owned regular single-link file or bounded safe directory tree. Existing source and destination parents required. No cross-workspace, cross-filesystem or deletion.")
@@ -98,14 +101,15 @@ pub(super) fn register_tools() {
             }).await
         }));
 
-    ::mcp::register(base("write_file","Submit a pending UTF-8 create or revision-guarded replacement. Requires explicit local consent and the opt-in isolated managed mutation lane for execution.")
-        .optional_text("expected_revision","Omit for create-only; lowercase SHA-256 from read_file for replace-only")
-        .text("content","New UTF-8 contents; full operation payload at most 16 KiB")
+    ::mcp::register(base("write_file","Submit a pending UTF-8 create, revision-guarded replacement, or revision-guarded append (mode='append'). Requires explicit local consent and the opt-in isolated managed mutation lane.")
+        .optional_text("expected_revision","Omit for create-only; lowercase SHA-256 from read_file for replace or append")
+        .text("content","UTF-8 contents; full operation payload at most 16 KiB")
+        .argument("mode",serde_json::json!({"type":"string","enum":["rewrite","append"],"description":"'rewrite' (default) creates/replaces file; 'append' appends to an existing revision-guarded file"}),false)
         .handle_with(|i:WriteInput|async move{
             scoped("files.write",async |p|{
                 create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,
                     TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                    Operation::WriteFile{path:i.path,expected_revision:i.expected_revision,content:i.content}).await
+                    Operation::WriteFile{path:i.path,expected_revision:i.expected_revision,content:i.content,mode:i.mode}).await
             }).await
         }));
     ::mcp::register(base("edit_file","Submit a pending revision-guarded exact literal edit. By default expects exactly one occurrence; set expected_replacements (1-100) for multiple exact replacements. Execution requires explicit local consent and the isolated managed lane.")

@@ -3759,6 +3759,7 @@ async fn mixed_mutation_fixture(
                 path: name.into(),
                 expected_revision: None,
                 content: "mixed worker".into(),
+                mode: None,
             },
         )
         .await
@@ -6615,7 +6616,10 @@ async fn ipc_mixed_fixture(
         other_project,
         target(),
         Uuid::new_v4().to_string(),
-        Operation::CreateDirectory { path: "ipc-qa".into() },
+        Operation::CreateDirectory {
+            path: "ipc-qa".into(),
+            recursive: None,
+        },
     )
     .await?;
     let mutation_id = Uuid::parse_str(&mutation.intent.id).unwrap();
@@ -7825,6 +7829,7 @@ async fn ipc_file_transaction_fixture(
                     path: name.clone(),
                     expected_revision: None,
                     content: "must not be written without a claim ACK".into(),
+                    mode: None,
                 }
             } else {
                 std::fs::write(&path, "claim boundary source").unwrap();
@@ -8053,6 +8058,7 @@ async fn ipc_file_transaction_fixture(
             path: name,
             expected_revision: None,
             content: content.clone(),
+            mode: None,
         })
         .await?;
         let id_text = id.to_string();
@@ -8509,6 +8515,7 @@ async fn process_mixed_fixture(
         if mutation {
             Operation::CreateDirectory {
                 path: "mixed-qa".into(),
+                recursive: None,
             }
         } else {
             Operation::ReadFile {

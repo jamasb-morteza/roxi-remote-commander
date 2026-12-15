@@ -442,6 +442,11 @@ async fn supervisor_executes_bounded_search_and_excludes_own_private_state() {
     a.offer.operation = Operation::SearchFiles {
         paths: vec!["source.txt".into()],
         query: "alpha".into(),
+        search_type: None,
+        ignore_case: None,
+        file_pattern: None,
+        max_results: None,
+        offset: None,
     };
     a.offer.operation_digest = hex::encode(ring::digest::digest(
         &ring::digest::SHA256,

@@ -346,6 +346,16 @@ fn split_parent_leaf(path: &str) -> (&str, &str) {
 
 fn apply_workspace_mutation(root: &Path, op: &Mutation) -> Result<String> {
     let ws_root = Workspace::open(root)?;
+    if matches!(
+        op,
+        Mutation::CreateDirectory {
+            recursive: Some(true),
+            ..
+        }
+    ) {
+        let receipt = op.apply_guarded(&ws_root, None, |_| Ok(()))?;
+        return serde_json::to_string(&receipt).map_err(|_| Error::Invalid);
+    }
     let (src_parent, src_leaf) = split_parent_leaf(op.path());
     let src_ws = if src_parent == "." {
         ws_root

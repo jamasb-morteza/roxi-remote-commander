@@ -88,7 +88,7 @@ impl MutationOffer {
             let meta: DirectoryMetadata = serde_json::from_str(&receipt.stdout).map_err(|_| laravel::abort(422))?;
             return laravel::abort_unless(
                 match (&self.operation, meta) {
-                    (Operation::CreateDirectory { path }, DirectoryMetadata::Created { path: actual }) => {
+                    (Operation::CreateDirectory { path, .. }, DirectoryMetadata::Created { path: actual }) => {
                         *path == actual
                     }
                     (
@@ -113,11 +113,17 @@ impl MutationOffer {
         }
         let meta: Metadata = serde_json::from_str(&receipt.stdout).map_err(|_| laravel::abort(422))?;
         let path = match &self.operation {
-            Operation::WriteFile { path, content, .. } => {
-                laravel::abort_unless(
-                    meta.bytes == content.len() && meta.revision == crypto::digest_hex(content),
-                    422,
-                )?;
+            Operation::WriteFile {
+                path, content, mode, ..
+            } => {
+                if mode.as_deref() == Some("append") {
+                    laravel::abort_unless(meta.bytes >= content.len(), 422)?;
+                } else {
+                    laravel::abort_unless(
+                        meta.bytes == content.len() && meta.revision == crypto::digest_hex(content),
+                        422,
+                    )?;
+                }
                 path
             }
             Operation::EditFile { path, .. } => path,

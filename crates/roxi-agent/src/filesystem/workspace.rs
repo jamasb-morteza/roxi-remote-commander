@@ -81,6 +81,54 @@ pub struct FileInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
 }
+#[derive(Debug, Default, Clone)]
+pub struct SearchOptions<'a> {
+    pub search_type: Option<&'a str>,
+    pub ignore_case: bool,
+    pub file_pattern: Option<&'a str>,
+    pub max_results: Option<u32>,
+    pub offset: Option<u32>,
+}
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+fn matches_file_pattern(pattern: &str, rel_path: &str, ignore_case: bool) -> bool {
+    let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    pattern.split('|').filter(|s| !s.is_empty()).any(|part| {
+        let target = if part.contains('/') { rel_path } else { file_name };
+        if ignore_case {
+            glob_match(&part.to_lowercase(), &target.to_lowercase())
+        } else {
+            glob_match(part, target)
+        }
+    })
+}
+fn should_skip_search_dir(name: &str) -> bool {
+    matches!(name, ".git" | "node_modules" | "target")
+}
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
     pub path: String,
@@ -93,6 +141,8 @@ pub struct SearchResult {
     pub files_scanned: usize,
     pub bytes_scanned: usize,
     pub truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
 }
 impl Workspace {
     /// Trust boundary: called only by a local operator or a future verified local binding registry.
@@ -506,50 +556,268 @@ impl Workspace {
     }
     /// Bounded literal search over explicitly listed files; no recursive walk or external commands.
     pub fn search(&self, paths: &[String], query: &str) -> Result<SearchResult> {
+        self.search_with_options(paths, query, &SearchOptions::default())
+    }
+
+    /// Bounded file or content search over files and directories (including '.').
+    /// Supports `search_type` ("content" | "files"), `ignore_case`, `file_pattern`
+    /// globs separated by '|', `max_results` (1..=200), and `offset` pagination.
+    pub fn search_with_options(&self, paths: &[String], query: &str, opts: &SearchOptions<'_>) -> Result<SearchResult> {
+        const MAX_SEARCH_DEPTH: usize = 12;
+        const MAX_SEARCH_ENTRIES: usize = 2000;
         if paths.is_empty()
             || paths.len() > 100
             || query.is_empty()
             || query.len() > 256
             || query.chars().any(char::is_control)
+            || opts.search_type.is_some_and(|t| !matches!(t, "content" | "files"))
+            || opts
+                .file_pattern
+                .is_some_and(|p| p.is_empty() || p.len() > 256 || p.chars().any(char::is_control))
+            || opts.max_results.is_some_and(|n| !(1..=MAX_HITS as u32).contains(&n))
+            || opts.offset.is_some_and(|n| n > 10_000)
         {
             return Err(Error::Invalid);
         }
+        let mode = opts.search_type.unwrap_or("content");
+        let limit = opts.max_results.map(|n| n as usize).unwrap_or(MAX_HITS);
+        let skip_target = opts.offset.unwrap_or(0) as usize;
+        let query_lower = if opts.ignore_case {
+            Some(query.to_lowercase())
+        } else {
+            None
+        };
+        let query_is_glob = mode == "files" && (query.contains('*') || query.contains('?'));
+        let has_opts = opts.search_type.is_some()
+            || opts.ignore_case
+            || opts.file_pattern.is_some()
+            || opts.max_results.is_some()
+            || opts.offset.is_some();
+
         let mut result = SearchResult {
             hits: vec![],
             files_scanned: 0,
             bytes_scanned: 0,
             truncated: false,
+            has_more: if has_opts { Some(false) } else { None },
         };
-        for path in paths {
-            if result.bytes_scanned > MAX_SCAN - MAX_FILE {
+        let mut skipped = 0usize;
+        let mut entries_visited = 0usize;
+        let mut done = false;
+
+        let mut record_hit = |result: &mut SearchResult, path: String, line: usize, text: String| -> bool {
+            if skipped < skip_target {
+                skipped += 1;
+                return false;
+            }
+            if result.hits.len() >= limit {
                 result.truncated = true;
+                if has_opts {
+                    result.has_more = Some(true);
+                }
+                return true;
+            }
+            result.hits.push(SearchHit { path, line, text });
+            false
+        };
+
+        let match_name = |rel_path: &str| -> bool {
+            let file_name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+            if let Some(pat) = opts.file_pattern {
+                if !matches_file_pattern(pat, rel_path, opts.ignore_case) {
+                    return false;
+                }
+            }
+            if query_is_glob {
+                let target = if query.contains('/') { rel_path } else { file_name };
+                if let Some(ref q) = query_lower {
+                    glob_match(q, &target.to_lowercase())
+                } else {
+                    glob_match(query, target)
+                }
+            } else if let Some(ref q) = query_lower {
+                rel_path.to_lowercase().contains(q)
+            } else {
+                rel_path.contains(query)
+            }
+        };
+
+        // Collect (relative_path, is_dir, from_walk)
+        let mut candidates: Vec<(String, bool, bool)> = Vec::new();
+        for path in paths {
+            if path == "." {
+                let dir = self.open_directory(".")?;
+                self.collect_search_entries(
+                    &dir,
+                    "",
+                    0,
+                    MAX_SEARCH_DEPTH,
+                    MAX_SEARCH_ENTRIES,
+                    &mut entries_visited,
+                    &mut candidates,
+                    &mut result.truncated,
+                )?;
+            } else if let Ok(dir) = self.open_directory(path) {
+                if mode == "files" {
+                    candidates.push((path.clone(), true, false));
+                }
+                self.collect_search_entries(
+                    &dir,
+                    path,
+                    0,
+                    MAX_SEARCH_DEPTH,
+                    MAX_SEARCH_ENTRIES,
+                    &mut entries_visited,
+                    &mut candidates,
+                    &mut result.truncated,
+                )?;
+            } else {
+                candidates.push((path.clone(), false, false));
+            }
+        }
+
+        for (rel_path, is_dir, from_walk) in candidates {
+            if done {
                 break;
             }
-            let page = self.read(path)?;
+            if mode == "files" {
+                if !from_walk && !is_dir {
+                    // Verify explicit file target safely exists inside workspace
+                    let _ = self.open_file(&rel_path)?;
+                }
+                result.files_scanned += 1;
+                if match_name(&rel_path) {
+                    let kind = if is_dir { "directory" } else { "file" };
+                    if record_hit(&mut result, rel_path, 0, kind.into()) {
+                        done = true;
+                    }
+                }
+                continue;
+            }
+            if is_dir {
+                continue;
+            }
+            if let Some(pat) = opts.file_pattern {
+                if !matches_file_pattern(pat, &rel_path, opts.ignore_case) {
+                    continue;
+                }
+            }
+            if result.bytes_scanned > MAX_SCAN - MAX_FILE {
+                result.truncated = true;
+                if has_opts {
+                    result.has_more = Some(true);
+                }
+                break;
+            }
+            let page = match self.read(&rel_path) {
+                Ok(p) => p,
+                Err(_) if from_walk => continue,
+                Err(e) => return Err(e),
+            };
             result.files_scanned += 1;
             result.bytes_scanned += page.bytes;
             for (line, text) in page.content.lines().enumerate() {
-                if text.contains(query) {
-                    if result.hits.len() >= MAX_HITS {
-                        result.truncated = true;
-                        return Ok(result);
-                    }
+                let matched = if let Some(ref q) = query_lower {
+                    text.to_lowercase().contains(q)
+                } else {
+                    text.contains(query)
+                };
+                if matched {
                     let mut end = text.len().min(MAX_LINE);
                     while !text.is_char_boundary(end) {
                         end -= 1
                     }
                     if end < text.len() {
-                        result.truncated = true
+                        result.truncated = true;
                     }
-                    result.hits.push(SearchHit {
-                        path: path.clone(),
-                        line: line + 1,
-                        text: text[..end].into(),
-                    });
+                    if record_hit(&mut result, rel_path.clone(), line + 1, text[..end].into()) {
+                        done = true;
+                        break;
+                    }
                 }
             }
         }
         Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_search_entries(
+        &self,
+        dir: &File,
+        prefix: &str,
+        depth: usize,
+        max_depth: usize,
+        max_entries: usize,
+        visited: &mut usize,
+        out: &mut Vec<(String, bool, bool)>,
+        truncated: &mut bool,
+    ) -> Result<()> {
+        if depth > max_depth {
+            *truncated = true;
+            return Ok(());
+        }
+        let mut names = Vec::new();
+        for item in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+            let item = item?;
+            let Ok(name) = item.file_name().into_string() else {
+                *truncated = true;
+                continue;
+            };
+            if !super::directory::valid_path(&name) || name.contains('/') || should_skip_search_dir(&name) {
+                continue;
+            }
+            names.push(name);
+        }
+        names.sort();
+        for name in names {
+            if *visited >= max_entries {
+                *truncated = true;
+                return Ok(());
+            }
+            let entry = match self.open_directory_entry(dir, &name) {
+                Ok(f) => f,
+                Err(_) => {
+                    *truncated = true;
+                    continue;
+                }
+            };
+            let m = entry.metadata()?;
+            let relative = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if relative.len() > 4096 {
+                *truncated = true;
+                continue;
+            }
+            if m.is_dir() {
+                *visited += 1;
+                out.push((relative.clone(), true, true));
+                if depth < max_depth {
+                    if let Ok(sub) = self.open_relative_directory(dir, &name) {
+                        self.collect_search_entries(
+                            &sub,
+                            &relative,
+                            depth + 1,
+                            max_depth,
+                            max_entries,
+                            visited,
+                            out,
+                            truncated,
+                        )?;
+                    } else {
+                        *truncated = true;
+                    }
+                }
+            } else if m.is_file() && m.nlink() == 1 {
+                *visited += 1;
+                out.push((relative, false, true));
+            } else {
+                *truncated = true;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -625,6 +893,35 @@ impl Workspace {
     /// than silently lost. This is cooperative CAS; a non-cooperating writer can still race.
     pub fn edit_local(&self, path: &str, expected: Option<&str>, content: &str) -> Result<EditReceipt> {
         self.edit_guarded(path, expected, content, |_| Ok(()))
+    }
+
+    /// Revision-guarded atomic append to an existing UTF-8 file.
+    pub fn append_local(&self, path: &str, expected: &str, content: &str) -> Result<EditReceipt> {
+        self.append_guarded(path, expected, content, |_| Ok(()))
+    }
+
+    pub(crate) fn append_guarded(
+        &self,
+        path: &str,
+        expected: &str,
+        content: &str,
+        gate: impl FnMut(StageEvent<'_>) -> Result<()>,
+    ) -> Result<EditReceipt> {
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f')) {
+            return Err(Error::Invalid);
+        }
+        let page = self.read(path)?;
+        if page.revision != expected {
+            return Err(Error::Conflict);
+        }
+        let total = page.bytes.checked_add(content.len()).ok_or(Error::Capacity)?;
+        if total > MAX_FILE {
+            return Err(Error::Capacity);
+        }
+        let mut combined = String::with_capacity(total);
+        combined.push_str(&page.content);
+        combined.push_str(content);
+        self.edit_guarded(path, Some(expected), &combined, gate)
     }
 
     pub(crate) fn edit_guarded(
