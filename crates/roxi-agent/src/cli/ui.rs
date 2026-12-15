@@ -1,7 +1,7 @@
 //! Terminal UI primitives for the interactive `roxicommander` CLI.
 //! Zero external TUI crates: pure ANSI + rounded Unicode boxes + raw-mode arrow navigation.
 use std::{
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Write},
     os::unix::io::AsRawFd,
     sync::{
         Arc,
@@ -256,7 +256,7 @@ impl RawTermGuard {
             return None;
         }
         let mut raw = original;
-        raw.c_lflag &= !(libc::ICANON | libc::ECHO);
+        raw.c_lflag &= !(libc::ICANON | libc::ECHO | libc::ISIG);
         raw.c_cc[libc::VMIN] = 1;
         raw.c_cc[libc::VTIME] = 0;
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &raw) } != 0 {
@@ -271,6 +271,115 @@ impl Drop for RawTermGuard {
         unsafe {
             libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum KeyAction {
+    Up,
+    Down,
+    First,
+    Last,
+    Confirm,
+    QuickPick(usize),
+    Cancel,
+    Ignore,
+}
+
+fn read_raw_byte(fd: i32) -> io::Result<Option<u8>> {
+    let mut byte = 0u8;
+    loop {
+        let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast(), 1) };
+        if n == 1 {
+            return Ok(Some(byte));
+        }
+        if n == 0 {
+            return Ok(None);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+fn read_raw_byte_timeout(fd: i32, timeout_ms: i32) -> io::Result<Option<u8>> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = loop {
+        let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if r < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        break r;
+    };
+    if ready <= 0 {
+        return Ok(None);
+    }
+    read_raw_byte(fd)
+}
+
+fn read_key_action(fd: i32) -> io::Result<KeyAction> {
+    let Some(first) = read_raw_byte(fd)? else {
+        return Ok(KeyAction::Cancel);
+    };
+    match first {
+        b'\r' | b'\n' | b' ' => Ok(KeyAction::Confirm),
+        b'q' | b'Q' | 3 | 4 => Ok(KeyAction::Cancel),
+        b'k' | b'K' | b'w' | b'W' => Ok(KeyAction::Up),
+        b'j' | b'J' | b's' | b'S' | b'\t' => Ok(KeyAction::Down),
+        b'1'..=b'9' => Ok(KeyAction::QuickPick((first - b'1') as usize)),
+        0x1b => {
+            // Read directly from kernel fd (bypassing std::io::Stdin's BufReader) so multi-byte
+            // arrow-key sequences are never swallowed before poll().
+            let Some(next) = read_raw_byte_timeout(fd, 50)? else {
+                return Ok(KeyAction::Cancel);
+            };
+            match next {
+                b'[' => {
+                    let mut params = [0u8; 16];
+                    let mut plen = 0usize;
+                    for _ in 0..16 {
+                        let Some(b) = read_raw_byte_timeout(fd, 25)? else {
+                            return Ok(KeyAction::Ignore);
+                        };
+                        if (0x40..=0x7e).contains(&b) {
+                            return Ok(match b {
+                                b'A' | b'Z' => KeyAction::Up,
+                                b'B' => KeyAction::Down,
+                                b'H' => KeyAction::First,
+                                b'F' => KeyAction::Last,
+                                b'~' => match params.first().copied() {
+                                    Some(b'1' | b'7') => KeyAction::First,
+                                    Some(b'4' | b'8') => KeyAction::Last,
+                                    Some(b'5') => KeyAction::Up,
+                                    Some(b'6') => KeyAction::Down,
+                                    _ => KeyAction::Ignore,
+                                },
+                                _ => KeyAction::Ignore,
+                            });
+                        }
+                        if plen < params.len() {
+                            params[plen] = b;
+                            plen += 1;
+                        }
+                    }
+                    Ok(KeyAction::Ignore)
+                }
+                b'O' => match read_raw_byte_timeout(fd, 25)? {
+                    Some(b'A') => Ok(KeyAction::Up),
+                    Some(b'B') => Ok(KeyAction::Down),
+                    Some(b'H') => Ok(KeyAction::First),
+                    Some(b'F') => Ok(KeyAction::Last),
+                    _ => Ok(KeyAction::Ignore),
+                },
+                _ => Ok(KeyAction::Ignore),
+            }
+        }
+        _ => Ok(KeyAction::Ignore),
     }
 }
 
@@ -307,7 +416,7 @@ pub fn select(title: &str, items: &[(&str, &str)], default_idx: usize) -> io::Re
     println!(
         "  {} {}",
         bold(title),
-        dim("(↑/↓ to move, Enter to select, Esc to cancel)")
+        dim("(↑/↓ to move, Enter to select, Esc/q to cancel)")
     );
 
     let render = |out: &mut io::Stdout, sel: usize, first: bool| -> io::Result<()> {
@@ -333,62 +442,35 @@ pub fn select(title: &str, items: &[(&str, &str)], default_idx: usize) -> io::Re
 
     render(&mut stdout, selected, true)?;
 
-    let mut stdin = io::stdin();
-    let mut byte = [0u8; 1];
+    let stdin_fd = io::stdin().as_raw_fd();
     let result = loop {
-        if stdin.read(&mut byte)? == 0 {
-            break None;
-        }
-        match byte[0] {
-            b'\r' | b'\n' => break Some(selected),
-            b'q' | 3 => break None, // q or Ctrl+C
-            b'k' => {
+        match read_key_action(stdin_fd)? {
+            KeyAction::Confirm => break Some(selected),
+            KeyAction::Cancel => break None,
+            KeyAction::Up => {
                 selected = if selected == 0 { items.len() - 1 } else { selected - 1 };
                 render(&mut stdout, selected, false)?;
             }
-            b'j' => {
+            KeyAction::Down => {
                 selected = (selected + 1) % items.len();
                 render(&mut stdout, selected, false)?;
             }
-            b'1'..=b'9' => {
-                let idx = (byte[0] - b'1') as usize;
+            KeyAction::First => {
+                selected = 0;
+                render(&mut stdout, selected, false)?;
+            }
+            KeyAction::Last => {
+                selected = items.len() - 1;
+                render(&mut stdout, selected, false)?;
+            }
+            KeyAction::QuickPick(idx) => {
                 if idx < items.len() {
                     selected = idx;
                     render(&mut stdout, selected, false)?;
                     break Some(selected);
                 }
             }
-            0x1b => {
-                // Check with a short poll whether an arrow-key escape sequence follows or bare Esc was pressed.
-                let mut pfd = libc::pollfd {
-                    fd: io::stdin().as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let ready = unsafe { libc::poll(&mut pfd, 1, 50) };
-                if ready <= 0 {
-                    break None;
-                }
-                let mut seq = [0u8; 2];
-                if stdin.read(&mut seq[0..1]).unwrap_or(0) == 1 && seq[0] == b'[' {
-                    if stdin.read(&mut seq[1..2]).unwrap_or(0) == 1 {
-                        match seq[1] {
-                            b'A' => {
-                                selected = if selected == 0 { items.len() - 1 } else { selected - 1 };
-                                render(&mut stdout, selected, false)?;
-                            }
-                            b'B' => {
-                                selected = (selected + 1) % items.len();
-                                render(&mut stdout, selected, false)?;
-                            }
-                            _ => {}
-                        }
-                    }
-                } else {
-                    break None;
-                }
-            }
-            _ => {}
+            KeyAction::Ignore => {}
         }
     };
 
@@ -472,5 +554,38 @@ mod tests {
         let styled = "\x1b[1;36mhello\x1b[0m \x1b[32mworld\x1b[0m";
         assert_eq!(visible_len(styled), 11);
         assert_eq!(visible_len("plain"), 5);
+    }
+
+    #[test]
+    fn read_key_action_handles_csi_ss3_arrows_and_ignores_unknown_keys() {
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (rfd, wfd) = (fds[0], fds[1]);
+
+        let write_bytes = |data: &[u8]| {
+            let n = unsafe { libc::write(wfd, data.as_ptr().cast(), data.len()) };
+            assert_eq!(n, data.len() as isize);
+        };
+
+        // Standard CSI arrows, SS3 application-mode arrows, modified CSI, Left/Right, unknown key, Enter
+        write_bytes(b"\x1b[A\x1b[B\x1bOA\x1bOB\x1b[1;5A\x1b[C\x1b[Dx\r");
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Up);
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Down);
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Up);
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Down);
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Up);
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Ignore);
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Ignore);
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Ignore);
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Confirm);
+
+        // Bare Escape with no follow-up bytes cancels after short poll timeout
+        write_bytes(b"\x1b");
+        assert_eq!(read_key_action(rfd).unwrap(), KeyAction::Cancel);
+
+        unsafe {
+            libc::close(rfd);
+            libc::close(wfd);
+        }
     }
 }

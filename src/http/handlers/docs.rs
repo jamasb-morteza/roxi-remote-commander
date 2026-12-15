@@ -2,7 +2,6 @@ use crate::models::User;
 use laravel::{
     http::Request,
     inertia::{self, Page, props},
-    prelude::*,
 };
 
 pub async fn show(request: Request) -> laravel::Result<Page> {
