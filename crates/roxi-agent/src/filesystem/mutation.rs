@@ -25,6 +25,8 @@ pub enum Mutation {
         expected_revision: String,
         old_text: String,
         new_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_replacements: Option<u32>,
     },
 }
 
@@ -103,8 +105,16 @@ impl Mutation {
                 expected_revision,
                 old_text,
                 new_text,
+                expected_replacements,
             } => workspace
-                .replace_text_guarded(path, expected_revision, old_text, new_text, gate)
+                .replace_text_guarded(
+                    path,
+                    expected_revision,
+                    old_text,
+                    new_text,
+                    *expected_replacements,
+                    gate,
+                )
                 .map(MutationReceipt::File),
             Self::CreateDirectory { path } => workspace
                 .create_directory_guarded(path, || gate(StageEvent::Authorize))
@@ -166,7 +176,19 @@ impl Workspace {
     /// Replace exactly one literal occurrence in the expected file revision.
     /// The final edit_local CAS rechecks the revision under its directory lock.
     pub fn replace_text_local(&self, path: &str, expected: &str, old: &str, new: &str) -> Result<EditReceipt> {
-        self.replace_text_guarded(path, expected, old, new, |_| Ok(()))
+        self.replace_text_guarded(path, expected, old, new, None, |_| Ok(()))
+    }
+    /// Replace an exact number of literal occurrences (`expected_replacements`, default 1)
+    /// in the expected file revision.
+    pub fn replace_text_n_local(
+        &self,
+        path: &str,
+        expected: &str,
+        old: &str,
+        new: &str,
+        expected_replacements: Option<u32>,
+    ) -> Result<EditReceipt> {
+        self.replace_text_guarded(path, expected, old, new, expected_replacements, |_| Ok(()))
     }
     fn replace_text_guarded(
         &self,
@@ -174,29 +196,64 @@ impl Workspace {
         expected: &str,
         old: &str,
         new: &str,
+        expected_replacements: Option<u32>,
         gate: impl FnMut(StageEvent<'_>) -> Result<()>,
     ) -> Result<EditReceipt> {
         if old.is_empty() || old == new || old.len() > MAX_FILE || new.len() > MAX_FILE {
             return Err(Error::Invalid);
         }
+        let expected_count = match expected_replacements {
+            None => 1usize,
+            Some(n) if (1..=100).contains(&n) => n as usize,
+            Some(_) => return Err(Error::Invalid),
+        };
         let page = self.read(path)?;
         if page.revision != expected {
             return Err(Error::Conflict);
         }
-        let at = page.content.find(old).ok_or(Error::Conflict)?;
-        let next = at + old.chars().next().ok_or(Error::Invalid)?.len_utf8();
-        // Reject even overlapping matches, not just match_indices' disjoint ones.
-        if page.content[next..].contains(old) {
+        if expected_count == 1 {
+            let at = page.content.find(old).ok_or(Error::Conflict)?;
+            let next = at + old.chars().next().ok_or(Error::Invalid)?.len_utf8();
+            // Reject even overlapping matches, not just match_indices' disjoint ones.
+            if page.content[next..].contains(old) {
+                return Err(Error::Conflict);
+            }
+            let length = page
+                .bytes
+                .checked_sub(old.len())
+                .and_then(|v| v.checked_add(new.len()))
+                .ok_or(Error::Capacity)?;
+            if length > MAX_FILE {
+                return Err(Error::Capacity);
+            }
+            let mut content = String::with_capacity(length);
+            content.push_str(&page.content[..at]);
+            content.push_str(new);
+            content.push_str(&page.content[at + old.len()..]);
+            return self.edit_guarded(path, Some(expected), &content, gate);
+        }
+        let matches: Vec<usize> = page.content.match_indices(old).map(|(at, _)| at).collect();
+        if matches.len() != expected_count {
             return Err(Error::Conflict);
         }
-        let length = page.bytes - old.len() + new.len();
+        let removed = old.len().checked_mul(expected_count).ok_or(Error::Capacity)?;
+        let added = new.len().checked_mul(expected_count).ok_or(Error::Capacity)?;
+        let length = page
+            .bytes
+            .checked_sub(removed)
+            .and_then(|v| v.checked_add(added))
+            .ok_or(Error::Capacity)?;
         if length > MAX_FILE {
             return Err(Error::Capacity);
         }
         let mut content = String::with_capacity(length);
-        content.push_str(&page.content[..at]);
-        content.push_str(new);
-        content.push_str(&page.content[at + old.len()..]);
+        let mut cursor = 0usize;
+        for at in matches {
+            content.push_str(&page.content[cursor..at]);
+            content.push_str(new);
+            cursor = at + old.len();
+        }
+        content.push_str(&page.content[cursor..]);
         self.edit_guarded(path, Some(expected), &content, gate)
     }
 }

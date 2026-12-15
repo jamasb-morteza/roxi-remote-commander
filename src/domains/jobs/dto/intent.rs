@@ -22,6 +22,8 @@ pub enum Operation {
     },
     ListDirectory {
         path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u8>,
     },
     CreateDirectory {
         path: String,
@@ -31,6 +33,16 @@ pub enum Operation {
         destination: String,
     },
     ReadFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length: Option<u32>,
+    },
+    ReadMultipleFiles {
+        paths: Vec<String>,
+    },
+    GetFileInfo {
         path: String,
     },
     SearchFiles {
@@ -47,6 +59,8 @@ pub enum Operation {
         expected_revision: String,
         old_text: String,
         new_text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_replacements: Option<u32>,
     },
 }
 impl Operation {
@@ -62,7 +76,11 @@ impl Operation {
     pub fn is_read(&self) -> bool {
         matches!(
             self,
-            Self::ReadFile { .. } | Self::SearchFiles { .. } | Self::ListDirectory { .. }
+            Self::ReadFile { .. }
+                | Self::ReadMultipleFiles { .. }
+                | Self::GetFileInfo { .. }
+                | Self::SearchFiles { .. }
+                | Self::ListDirectory { .. }
         )
     }
     pub fn validate(&self) -> laravel::Result<()> {
@@ -115,7 +133,10 @@ impl Operation {
                     422,
                 )
             }
-            Self::ListDirectory { path } => laravel::abort_unless(path == "." || directory_path(path), 422),
+            Self::ListDirectory { path, depth } => laravel::abort_unless(
+                (path == "." || directory_path(path)) && depth.is_none_or(|d| (1..=4).contains(&d)),
+                422,
+            ),
             Self::CreateDirectory { path } => laravel::abort_unless(directory_path(path), 422),
             Self::Move { path, destination } => laravel::abort_unless(
                 directory_path(path)
@@ -139,16 +160,28 @@ impl Operation {
                 expected_revision,
                 old_text,
                 new_text,
+                expected_replacements,
             } => laravel::abort_unless(
                 valid(path)
                     && revision(expected_revision)
                     && !old_text.is_empty()
                     && old_text != new_text
                     && old_text.len() <= 16384
-                    && new_text.len() <= 16384,
+                    && new_text.len() <= 16384
+                    && expected_replacements.is_none_or(|n| (1..=100).contains(&n)),
                 422,
             ),
-            Self::ReadFile { path } => laravel::abort_unless(valid(path), 422),
+            Self::ReadFile { path, offset, length } => laravel::abort_unless(
+                valid(path)
+                    && offset.is_none_or(|v| (-100_000..=1_000_000).contains(&v))
+                    && length.is_none_or(|v| (1..=10_000).contains(&v)),
+                422,
+            ),
+            Self::ReadMultipleFiles { paths } => laravel::abort_unless(
+                !paths.is_empty() && paths.len() <= 16 && paths.iter().all(|p| valid(p)),
+                422,
+            ),
+            Self::GetFileInfo { path } => laravel::abort_unless(path == "." || directory_path(path), 422),
             Self::SearchFiles { paths, query } => laravel::abort_unless(
                 !paths.is_empty()
                     && paths.len() <= 32

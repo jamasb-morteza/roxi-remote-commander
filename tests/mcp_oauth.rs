@@ -353,11 +353,11 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
             .any(|t| t["name"] == "read_file")
     );
     let tools = response.json()["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 11);
     for t in tools {
         let ability = match t["name"].as_str().unwrap() {
             "list_projects" | "get_project_context" | "list_project_machines" => "projects.read",
-            "read_file" | "start_search" | "list_directory" => "jobs.submit",
+            "read_file" | "read_multiple_files" | "get_file_info" | "start_search" | "list_directory" => "jobs.submit",
             "get_job_status" | "get_job_result" => "jobs.read",
             "cancel_job" => "jobs.cancel",
             _ => panic!("unexpected tool"),
@@ -391,7 +391,14 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
         assert!(
             !r.json()["result"]["tools"].as_array().unwrap().iter().any(|t| matches!(
                 t["name"].as_str(),
-                Some("read_file" | "start_search" | "list_directory" | "cancel_job")
+                Some(
+                    "read_file"
+                        | "read_multiple_files"
+                        | "get_file_info"
+                        | "start_search"
+                        | "list_directory"
+                        | "cancel_job"
+                )
             ))
         );
     }

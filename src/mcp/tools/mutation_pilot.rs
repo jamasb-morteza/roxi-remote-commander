@@ -30,6 +30,7 @@ struct EditInput {
     expected_revision: String,
     old_text: String,
     new_text: String,
+    expected_replacements: Option<u32>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -107,15 +108,16 @@ pub(super) fn register_tools() {
                     Operation::WriteFile{path:i.path,expected_revision:i.expected_revision,content:i.content}).await
             }).await
         }));
-    ::mcp::register(base("edit_file","Submit a pending revision-guarded exact literal edit. Repeated or missing matches are conflicts. Execution requires explicit local consent and the isolated managed lane.")
+    ::mcp::register(base("edit_file","Submit a pending revision-guarded exact literal edit. By default expects exactly one occurrence; set expected_replacements (1-100) for multiple exact replacements. Execution requires explicit local consent and the isolated managed lane.")
         .text("expected_revision","Expected lowercase SHA-256 of existing file")
-        .text("old_text","Exactly one literal occurrence")
+        .text("old_text","Exact literal text to replace")
         .text("new_text","Replacement UTF-8 text")
+        .argument("expected_replacements",serde_json::json!({"type":"integer","minimum":1,"maximum":100,"description":"Optional exact number of occurrences to replace (default: 1)"}),false)
         .handle_with(|i:EditInput|async move{
             scoped("files.write",async |p|{
                 create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,
                     TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                    Operation::EditFile{path:i.path,expected_revision:i.expected_revision,old_text:i.old_text,new_text:i.new_text}).await
+                    Operation::EditFile{path:i.path,expected_revision:i.expected_revision,old_text:i.old_text,new_text:i.new_text,expected_replacements:i.expected_replacements}).await
             }).await
         }));
 }

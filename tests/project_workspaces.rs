@@ -206,6 +206,8 @@ async fn read_intent_is_scoped_durable_idempotent_and_never_dispatched(_app: App
         request_id: "12345678-4321-4321-8321-123456789abc".into(),
         operation: Operation::ReadFile {
             path: "src/lib.rs".into(),
+            offset: None,
+            length: None,
         },
     };
     assert!(create_intent::execute(a.id, &o, &p, input.clone()).await.is_err());
@@ -217,11 +219,15 @@ async fn read_intent_is_scoped_durable_idempotent_and_never_dispatched(_app: App
     let mut changed = input.clone();
     changed.operation = Operation::ReadFile {
         path: "README.md".into(),
+        offset: None,
+        length: None,
     };
     assert!(create_intent::execute(a.id, &o, &p, changed).await.is_err());
     let mut invalid = input.clone();
     invalid.operation = Operation::ReadFile {
         path: "../secret".into(),
+        offset: None,
+        length: None,
     };
     assert!(create_intent::execute(a.id, &o, &p, invalid).await.is_err());
     assert!(create_intent::execute(b.id, &o, &p, input.clone()).await.is_err());
@@ -316,6 +322,8 @@ async fn request_quota_counts_only_admitted_logical_requests_and_is_account_scop
         request_id: format!("12345678-4321-4321-8321-{n:012x}"),
         operation: Operation::ReadFile {
             path: "src/lib.rs".into(),
+            offset: None,
+            length: None,
         },
     };
     let initial = request_quota::own_usage(a.id, &o).await?;
@@ -333,6 +341,8 @@ async fn request_quota_counts_only_admitted_logical_requests_and_is_account_scop
     let mut invalid = input(&binding, 1);
     invalid.operation = Operation::ReadFile {
         path: "../secret".into(),
+        offset: None,
+        length: None,
     };
     assert!(create_intent::execute(a.id, &o, &p, invalid).await.is_err());
     let first = create_intent::execute(a.id, &o, &p, input(&binding, 1)).await?;
@@ -341,7 +351,11 @@ async fn request_quota_counts_only_admitted_logical_requests_and_is_account_scop
         first.id
     );
     let mut mismatch = input(&binding, 1);
-    mismatch.operation = Operation::ReadFile { path: "other".into() };
+    mismatch.operation = Operation::ReadFile {
+        path: "other".into(),
+        offset: None,
+        length: None,
+    };
     assert_eq!(
         create_intent::execute(a.id, &o, &p, mismatch)
             .await
@@ -415,6 +429,8 @@ async fn request_quota_calendar_windows_use_utc_and_existing_ledger(_app: Applic
             request_id: "12345678-4321-4321-8321-000000000001".into(),
             operation: Operation::ReadFile {
                 path: "README.md".into(),
+                offset: None,
+                length: None,
             },
         },
     )
@@ -654,6 +670,8 @@ async fn project_context_routes_two_machines_with_explicit_grants_and_no_fallbac
     let req = "12345678-4321-4321-8321-000000000033";
     let operation = || Operation::ReadFile {
         path: "README.md".into(),
+        offset: None,
+        length: None,
     };
     request_quota::configure(&o, actor, Some(1), "day").await?;
     let routed = create_project_intent::execute(
@@ -917,6 +935,7 @@ async fn filesystem_mutation_admission_is_explicit_scoped_and_never_read_dispatc
             expected_revision: "a".repeat(64),
             old_text: "".into(),
             new_text: "x".into(),
+            expected_replacements: None,
         },
     ] {
         assert!(
@@ -972,6 +991,7 @@ async fn filesystem_mutation_admission_is_explicit_scoped_and_never_read_dispatc
         expected_revision: "b".repeat(64),
         old_text: "fixture".into(),
         new_text: "new".into(),
+        expected_replacements: None,
     };
     assert!(
         create_project_intent::execute(developer.id, &o, &p, target.clone(), request.clone(), changed.clone())
@@ -1015,6 +1035,8 @@ async fn filesystem_mutation_admission_is_explicit_scoped_and_never_read_dispatc
         uuid::Uuid::new_v4().to_string(),
         Operation::ReadFile {
             path: "src/a.txt".into(),
+            offset: None,
+            length: None,
         },
     )
     .await?;

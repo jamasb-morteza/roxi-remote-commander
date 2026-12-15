@@ -9,7 +9,10 @@ use std::{
 };
 
 pub const MAX_DIRECTORY_ENTRIES: usize = 96;
+pub const MAX_RECURSIVE_DIRECTORY_ENTRIES: usize = 256;
+pub const MAX_LIST_DEPTH: u8 = 4;
 const MAX_SCAN: usize = 1024;
+const MAX_RECURSIVE_SCAN: usize = 4096;
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DirectoryEntry {
@@ -109,6 +112,115 @@ impl Workspace {
             entries,
             truncated,
         })
+    }
+
+    /// Bounded directory listing with optional recursion depth (1..=4).
+    /// Depth 1 matches `list_directory` identically; depth 2..=4 returns sorted
+    /// workspace-relative paths under `path` up to MAX_RECURSIVE_DIRECTORY_ENTRIES.
+    pub fn list_directory_with_depth(&self, path: &str, depth: u8) -> Result<DirectoryListing> {
+        if !(1..=MAX_LIST_DEPTH).contains(&depth) {
+            return Err(Error::Invalid);
+        }
+        if depth == 1 {
+            return self.list_directory(path);
+        }
+        if path != "." && !valid_path(path) {
+            return Err(Error::Invalid);
+        }
+        let dir = self.open_directory(path)?;
+        let mut entries = Vec::new();
+        let mut scanned = 0usize;
+        let mut truncated = false;
+        self.collect_directory_recursive(&dir, "", 1, depth, &mut entries, &mut scanned, &mut truncated)?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(DirectoryListing {
+            path: path.into(),
+            entries,
+            truncated,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_directory_recursive(
+        &self,
+        dir: &File,
+        prefix: &str,
+        current_depth: u8,
+        max_depth: u8,
+        entries: &mut Vec<DirectoryEntry>,
+        scanned: &mut usize,
+        truncated: &mut bool,
+    ) -> Result<()> {
+        let mut names = Vec::new();
+        for item in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+            if *scanned >= MAX_RECURSIVE_SCAN {
+                *truncated = true;
+                break;
+            }
+            *scanned += 1;
+            let item = item?;
+            let Ok(name) = item.file_name().into_string() else {
+                *truncated = true;
+                continue;
+            };
+            if !valid_path(&name) || name.contains('/') {
+                *truncated = true;
+                continue;
+            }
+            names.push(name);
+        }
+        names.sort();
+        for name in names {
+            if entries.len() >= MAX_RECURSIVE_DIRECTORY_ENTRIES {
+                *truncated = true;
+                break;
+            }
+            let entry = match self.open_directory_entry(dir, &name) {
+                Ok(f) => f,
+                Err(_) => {
+                    *truncated = true;
+                    continue;
+                }
+            };
+            let m = entry.metadata()?;
+            let kind = if m.is_dir() {
+                EntryKind::Directory
+            } else if m.is_file() && m.nlink() == 1 {
+                EntryKind::File
+            } else {
+                *truncated = true;
+                continue;
+            };
+            let relative = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if relative.len() > 4096 {
+                *truncated = true;
+                continue;
+            }
+            entries.push(DirectoryEntry {
+                name: relative.clone(),
+                kind,
+            });
+            if kind == EntryKind::Directory && current_depth < max_depth {
+                if let Ok(sub) = self.open_relative_directory(dir, &name) {
+                    self.collect_directory_recursive(
+                        &sub,
+                        &relative,
+                        current_depth + 1,
+                        max_depth,
+                        entries,
+                        scanned,
+                        truncated,
+                    )?;
+                } else {
+                    *truncated = true;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn create_directory_guarded(

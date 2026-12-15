@@ -11,9 +11,28 @@ use uuid::Uuid;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
-    ReadFile { path: String },
-    ListDirectory { path: String },
-    SearchFiles { paths: Vec<String>, query: String },
+    ReadFile {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        length: Option<u32>,
+    },
+    ReadMultipleFiles {
+        paths: Vec<String>,
+    },
+    GetFileInfo {
+        path: String,
+    },
+    ListDirectory {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        depth: Option<u8>,
+    },
+    SearchFiles {
+        paths: Vec<String>,
+        query: String,
+    },
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -86,8 +105,16 @@ impl Offer {
                 && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
         };
         match &self.operation {
-            Operation::ReadFile { path } if valid(path) => {}
-            Operation::ListDirectory { path } if path == "." || crate::filesystem::valid_directory_path(path) => {}
+            Operation::ReadFile { path, offset, length }
+                if valid(path)
+                    && offset.is_none_or(|v| (-100_000..=1_000_000).contains(&v))
+                    && length.is_none_or(|v| (1..=10_000).contains(&v)) => {}
+            Operation::ReadMultipleFiles { paths }
+                if !paths.is_empty() && paths.len() <= 16 && paths.iter().all(|p| valid(p)) => {}
+            Operation::GetFileInfo { path } if path == "." || crate::filesystem::valid_directory_path(path) => {}
+            Operation::ListDirectory { path, depth }
+                if (path == "." || crate::filesystem::valid_directory_path(path))
+                    && depth.is_none_or(|d| (1..=crate::filesystem::MAX_LIST_DEPTH).contains(&d)) => {}
             Operation::SearchFiles { paths, query }
                 if !paths.is_empty()
                     && paths.len() <= 32
@@ -197,11 +224,17 @@ impl PreparedRead {
 }
 pub(crate) fn execute_operation(operation: &Operation, workspace: &Workspace) -> Receipt {
     let result = match operation {
-        Operation::ReadFile { path } => workspace
-            .read(path)
+        Operation::ReadFile { path, offset, length } => workspace
+            .read_range(path, *offset, *length)
             .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
-        Operation::ListDirectory { path } => workspace
-            .list_directory(path)
+        Operation::ReadMultipleFiles { paths } => workspace
+            .read_multiple(paths)
+            .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
+        Operation::GetFileInfo { path } => workspace
+            .file_info(path)
+            .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
+        Operation::ListDirectory { path, depth } => workspace
+            .list_directory_with_depth(path, depth.unwrap_or(1))
             .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
         Operation::SearchFiles { paths, query } => workspace
             .search(paths, query)

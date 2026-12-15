@@ -58,7 +58,7 @@ impl OfferRow {
 }
 impl ReadOffer {
     pub fn validate_directory_receipt(&self, receipt: &ReadReceipt) -> laravel::Result<()> {
-        if let Operation::ListDirectory { path } = &self.operation {
+        if let Operation::ListDirectory { path, depth } = &self.operation {
             if receipt.state == "succeeded" {
                 #[derive(Deserialize)]
                 #[serde(deny_unknown_fields)]
@@ -74,15 +74,28 @@ impl ReadOffer {
                     truncated: bool,
                 }
                 let listing: Listing = serde_json::from_str(&receipt.stdout).map_err(|_| laravel::abort(422))?;
+                let recursive = depth.unwrap_or(1) > 1;
+                let max_entries = if recursive { 256 } else { 96 };
                 laravel::abort_unless(
-                    listing.path == *path && listing.entries.len() <= 96 && !receipt.truncated,
+                    listing.path == *path && listing.entries.len() <= max_entries && !receipt.truncated,
                     422,
                 )?;
                 // Truncation belongs to the structured result, not a cut-off JSON receipt.
                 let _ = listing.truncated;
                 let mut last: Option<&str> = None;
                 for e in &listing.entries {
-                    laravel::abort_unless(
+                    let valid_name = if recursive {
+                        !e.name.is_empty()
+                            && e.name.len() <= 4096
+                            && !e.name.chars().any(char::is_control)
+                            && e.name.split('/').all(|c| {
+                                !c.is_empty()
+                                    && c.len() <= 255
+                                    && c != "."
+                                    && c != ".."
+                                    && !c.starts_with(".roxi-edit-")
+                            })
+                    } else {
                         !e.name.is_empty()
                             && e.name.len() <= 255
                             && e.name != "."
@@ -90,6 +103,9 @@ impl ReadOffer {
                             && !e.name.contains('/')
                             && !e.name.starts_with(".roxi-edit-")
                             && !e.name.chars().any(char::is_control)
+                    };
+                    laravel::abort_unless(
+                        valid_name
                             && matches!(e.kind.as_str(), "file" | "directory")
                             && last.is_none_or(|n| n < e.name.as_str()),
                         422,

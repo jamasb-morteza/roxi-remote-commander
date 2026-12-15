@@ -131,6 +131,7 @@ fn typed_mutation_preserves_revision_and_rejects_ambiguous_edits() {
         expected_revision: first.revision.clone(),
         old_text: "سلام".into(),
         new_text: "درود".into(),
+        expected_replacements: None,
     }
     .apply_local(&ws)
     .unwrap();
@@ -257,4 +258,180 @@ fn bounded_directory_listing_never_follows_links_or_exposes_staging() {
     let listing = ws.list_directory(".").unwrap();
     assert_eq!(listing.entries.len(), MAX_DIRECTORY_ENTRIES);
     assert!(listing.truncated);
+}
+
+#[test]
+fn read_range_supports_offsets_length_and_negative_tail() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    let body = "line0\nline1\nline2\nline3\nline4\n";
+    fs::write(root.join("log.txt"), body).unwrap();
+    let ws = Workspace::open(&root).unwrap();
+    let full = ws.read("log.txt").unwrap();
+
+    let slice = ws.read_range("log.txt", Some(1), Some(2)).unwrap();
+    assert_eq!(slice.content, "line1\nline2");
+    assert_eq!(slice.revision, full.revision);
+    assert_eq!(slice.bytes, full.bytes);
+    assert_eq!(slice.total_lines, Some(5));
+    assert_eq!(slice.start_line, Some(1));
+    assert_eq!(slice.lines_returned, Some(2));
+    assert_eq!(slice.has_more, Some(true));
+
+    let tail = ws.read_range("log.txt", Some(-2), None).unwrap();
+    assert_eq!(tail.content, "line3\nline4");
+    assert_eq!(tail.start_line, Some(3));
+    assert_eq!(tail.lines_returned, Some(2));
+    assert_eq!(tail.has_more, Some(false));
+    assert_eq!(tail.revision, full.revision);
+
+    let past_end = ws.read_range("log.txt", Some(50), Some(10)).unwrap();
+    assert_eq!(past_end.content, "");
+    assert_eq!(past_end.lines_returned, Some(0));
+    assert_eq!(past_end.has_more, Some(false));
+
+    assert!(ws.read_range("log.txt", Some(-200_000), None).is_err());
+    assert!(ws.read_range("log.txt", Some(0), Some(0)).is_err());
+    assert!(ws.read_range("log.txt", Some(0), Some(20_000)).is_err());
+}
+
+#[test]
+fn read_multiple_and_file_info_handle_errors_and_metadata_safely() {
+    use roxi_agent::filesystem::EntryKind;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(root.join("sub")).unwrap();
+    fs::write(root.join("a.txt"), "alpha\nbeta\n").unwrap();
+    fs::write(root.join("b.txt"), "gamma").unwrap();
+    fs::write(root.join("bin.dat"), [0xff, 0x00, 0xfe]).unwrap();
+    let outside = temp.path().join("outside");
+    fs::write(&outside, "secret").unwrap();
+    symlink(&outside, root.join("link.txt")).unwrap();
+
+    let ws = Workspace::open(&root).unwrap();
+    let batch = ws
+        .read_multiple(&["a.txt".into(), "missing.txt".into(), "link.txt".into(), "b.txt".into()])
+        .unwrap();
+    assert!(!batch.truncated);
+    assert_eq!(batch.files.len(), 4);
+    assert!(batch.files[0].ok);
+    assert_eq!(batch.files[0].content.as_deref(), Some("alpha\nbeta\n"));
+    assert!(!batch.files[1].ok);
+    assert_eq!(batch.files[1].error.as_deref(), Some("not_found"));
+    assert!(!batch.files[2].ok);
+    assert_eq!(batch.files[2].error.as_deref(), Some("invalid_file"));
+    assert!(batch.files[3].ok);
+    assert_eq!(batch.files[3].content.as_deref(), Some("gamma"));
+    assert!(ws.read_multiple(&[]).is_err());
+
+    let root_info = ws.file_info(".").unwrap();
+    assert_eq!(root_info.kind, EntryKind::Directory);
+    assert!(root_info.revision.is_none());
+
+    let dir_info = ws.file_info("sub").unwrap();
+    assert_eq!(dir_info.kind, EntryKind::Directory);
+
+    let text_info = ws.file_info("a.txt").unwrap();
+    assert_eq!(text_info.kind, EntryKind::File);
+    assert_eq!(text_info.bytes, 11);
+    assert_eq!(text_info.is_utf8_text, Some(true));
+    assert_eq!(text_info.line_count, Some(2));
+    assert_eq!(
+        text_info.revision.as_deref(),
+        Some(ws.read("a.txt").unwrap().revision.as_str())
+    );
+
+    let bin_info = ws.file_info("bin.dat").unwrap();
+    assert_eq!(bin_info.kind, EntryKind::File);
+    assert_eq!(bin_info.bytes, 3);
+    assert_eq!(bin_info.is_utf8_text, Some(false));
+    assert_eq!(bin_info.line_count, None);
+    assert!(bin_info.revision.is_some());
+
+    assert!(ws.file_info("link.txt").is_err());
+    assert!(ws.file_info("../outside").is_err());
+}
+
+#[test]
+fn recursive_directory_listing_respects_depth_and_blocks_symlinks() {
+    use roxi_agent::filesystem::EntryKind;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("workspace");
+    fs::create_dir_all(root.join("a/b/c")).unwrap();
+    fs::write(root.join("top.txt"), "top").unwrap();
+    fs::write(root.join("a/mid.txt"), "mid").unwrap();
+    fs::write(root.join("a/b/deep.txt"), "deep").unwrap();
+    fs::write(root.join("a/b/c/too_deep.txt"), "too deep").unwrap();
+    symlink(temp.path(), root.join("a/escape")).unwrap();
+
+    let ws = Workspace::open(&root).unwrap();
+    let d1 = ws.list_directory_with_depth(".", 1).unwrap();
+    assert_eq!(
+        d1.entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
+        vec!["a", "top.txt"]
+    );
+
+    let d2 = ws.list_directory_with_depth(".", 2).unwrap();
+    assert!(d2.truncated); // symlink skipped
+    assert_eq!(
+        d2.entries.iter().map(|e| (e.name.as_str(), e.kind)).collect::<Vec<_>>(),
+        vec![
+            ("a", EntryKind::Directory),
+            ("a/b", EntryKind::Directory),
+            ("a/mid.txt", EntryKind::File),
+            ("top.txt", EntryKind::File),
+        ]
+    );
+
+    let d3 = ws.list_directory_with_depth(".", 3).unwrap();
+    assert!(d3.entries.iter().any(|e| e.name == "a/b/deep.txt"));
+    assert!(d3.entries.iter().any(|e| e.name == "a/b/c"));
+    assert!(!d3.entries.iter().any(|e| e.name == "a/b/c/too_deep.txt"));
+
+    assert!(ws.list_directory_with_depth(".", 0).is_err());
+    assert!(ws.list_directory_with_depth(".", 5).is_err());
+}
+
+#[test]
+fn edit_file_supports_exact_expected_replacements() {
+    use roxi_agent::{Error, filesystem::Mutation};
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let ws = Workspace::open(temp.path()).unwrap();
+    let created = ws.edit_local("multi.txt", None, "foo 1\nfoo 2\nfoo 3\n").unwrap();
+
+    // Default (1) rejects multiple occurrences
+    assert!(matches!(
+        ws.replace_text_n_local("multi.txt", &created.revision, "foo", "bar", None),
+        Err(Error::Conflict)
+    ));
+    // Wrong expected count conflicts
+    assert!(matches!(
+        ws.replace_text_n_local("multi.txt", &created.revision, "foo", "bar", Some(2)),
+        Err(Error::Conflict)
+    ));
+    // Invalid counts rejected
+    assert!(matches!(
+        ws.replace_text_n_local("multi.txt", &created.revision, "foo", "bar", Some(0)),
+        Err(Error::Invalid)
+    ));
+    assert!(matches!(
+        ws.replace_text_n_local("multi.txt", &created.revision, "foo", "bar", Some(101)),
+        Err(Error::Invalid)
+    ));
+    // Exact count succeeds via Mutation::EditFile
+    let updated = Mutation::EditFile {
+        path: "multi.txt".into(),
+        expected_revision: created.revision.clone(),
+        old_text: "foo".into(),
+        new_text: "bar".into(),
+        expected_replacements: Some(3),
+    }
+    .apply_local(&ws)
+    .unwrap();
+    assert_eq!(ws.read("multi.txt").unwrap().content, "bar 1\nbar 2\nbar 3\n");
+    assert_eq!(ws.read("multi.txt").unwrap().revision, updated.revision);
 }

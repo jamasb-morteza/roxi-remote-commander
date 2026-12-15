@@ -46,7 +46,11 @@ pub async fn store(
         CreateIntent {
             binding_id: input.binding_id,
             request_id: input.request_id,
-            operation: Operation::ReadFile { path: input.path },
+            operation: Operation::ReadFile {
+                path: input.path,
+                offset: None,
+                length: None,
+            },
         },
     )
     .await?;
@@ -66,7 +70,11 @@ pub async fn store_routed(
             workspace: input.workspace,
         },
         input.request_id,
-        Operation::ReadFile { path: input.path },
+        Operation::ReadFile {
+            path: input.path,
+            offset: None,
+            length: None,
+        },
     )
     .await?;
     Ok(back(&org, &project))

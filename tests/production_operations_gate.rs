@@ -179,6 +179,8 @@ async fn production_gate_is_fail_closed_by_default_and_opens_on_explicit_opt_in(
             let _workspace = fixture_project::workspace(&user, &org, &project).await?;
             let closed_ctx = project_context::get(user.id, &org, &project).await?;
             assert!(!closed_ctx.supported_intent_operations.contains(&"list_directory"));
+            assert!(!closed_ctx.supported_intent_operations.contains(&"read_multiple_files"));
+            assert!(!closed_ctx.supported_intent_operations.contains(&"get_file_info"));
             let binding = closed_ctx.machines[0].workspaces[0].binding_id.clone();
             let err = manage_grant::set(user.id, &org, &project, &binding, &user.id.to_string(), "write")
                 .await
@@ -217,6 +219,8 @@ async fn production_gate_is_fail_closed_by_default_and_opens_on_explicit_opt_in(
         let _workspace = fixture_project::workspace(&user, &org, &project).await?;
         let ctx = project_context::get(user.id, &org, &project).await?;
         assert!(ctx.supported_intent_operations.contains(&"list_directory"));
+        assert!(ctx.supported_intent_operations.contains(&"read_multiple_files"));
+        assert!(ctx.supported_intent_operations.contains(&"get_file_info"));
         let binding_id = ctx.machines[0].workspaces[0].binding_id.clone();
         manage_grant::set(user.id, &org, &project, &binding_id, &user.id.to_string(), "write").await?;
 
@@ -297,6 +301,8 @@ async fn production_gate_is_fail_closed_by_default_and_opens_on_explicit_opt_in(
         for expected in [
             "list_projects",
             "read_file",
+            "read_multiple_files",
+            "get_file_info",
             "list_directory",
             "write_file",
             "edit_file",

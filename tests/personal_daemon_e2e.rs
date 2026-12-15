@@ -490,6 +490,148 @@ async fn personal_daemon_auto_executes_read_write_edit_and_owner_shell_over_mcp(
         "hello personal-mvp\nline two"
     );
 
+    // 1b. read_file (offset/length/tail), read_multiple_files, get_file_info, list_directory (depth), edit_file (expected_replacements)
+    std::fs::create_dir_all(canonical_ws.join("nested/sub")).unwrap();
+    std::fs::set_permissions(canonical_ws.join("nested"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(canonical_ws.join("nested/sub"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(
+        canonical_ws.join("nested/sub/notes.txt"),
+        "tag a\ntag b\nline 3\nline 4\nline 5",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        canonical_ws.join("nested/sub/notes.txt"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+
+    let tail_submit = mcp_call(
+        "read_file",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "nested/sub/notes.txt",
+            "offset": -2
+        }),
+    )
+    .await;
+    let tail_done = wait_job(tail_submit["intent"]["id"].as_str().expect("tail job id")).await;
+    assert_eq!(
+        tail_done["status"]["state"], "succeeded",
+        "tail read failed: {tail_done}"
+    );
+    let tail_payload: Value = serde_json::from_str(tail_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(tail_payload["content"], "line 4\nline 5");
+    assert_eq!(tail_payload["total_lines"], 5);
+    assert_eq!(tail_payload["start_line"], 3);
+    let notes_rev = tail_payload["revision"].as_str().unwrap().to_owned();
+
+    let multi_submit = mcp_call(
+        "read_multiple_files",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "paths": ["hello.txt", "does-not-exist.txt", "nested/sub/notes.txt"]
+        }),
+    )
+    .await;
+    let multi_done = wait_job(multi_submit["intent"]["id"].as_str().expect("multi job id")).await;
+    assert_eq!(
+        multi_done["status"]["state"], "succeeded",
+        "read_multiple_files failed: {multi_done}"
+    );
+    let multi_payload: Value = serde_json::from_str(multi_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(multi_payload["files"][0]["ok"], true);
+    assert_eq!(multi_payload["files"][0]["content"], "hello personal-mvp\nline two");
+    assert_eq!(multi_payload["files"][1]["ok"], false);
+    assert_eq!(multi_payload["files"][1]["error"], "not_found");
+    assert_eq!(multi_payload["files"][2]["ok"], true);
+
+    let info_submit = mcp_call(
+        "get_file_info",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "nested/sub/notes.txt"
+        }),
+    )
+    .await;
+    let info_done = wait_job(info_submit["intent"]["id"].as_str().expect("info job id")).await;
+    assert_eq!(
+        info_done["status"]["state"], "succeeded",
+        "get_file_info failed: {info_done}"
+    );
+    let info_payload: Value = serde_json::from_str(info_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(info_payload["kind"], "file");
+    assert_eq!(info_payload["is_utf8_text"], true);
+    assert_eq!(info_payload["line_count"], 5);
+    assert_eq!(info_payload["revision"], notes_rev);
+
+    let list_submit = mcp_call(
+        "list_directory",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": ".",
+            "depth": 3
+        }),
+    )
+    .await;
+    let list_done = wait_job(list_submit["intent"]["id"].as_str().expect("list job id")).await;
+    assert_eq!(
+        list_done["status"]["state"], "succeeded",
+        "list_directory depth failed: {list_done}"
+    );
+    let list_payload: Value = serde_json::from_str(list_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    let entry_names: Vec<&str> = list_payload["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["name"].as_str())
+        .collect();
+    assert!(
+        entry_names.contains(&"nested/sub/notes.txt"),
+        "missing nested file in {entry_names:?}"
+    );
+
+    let multi_edit_submit = mcp_call(
+        "edit_file",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "nested/sub/notes.txt",
+            "expected_revision": notes_rev,
+            "old_text": "tag",
+            "new_text": "label",
+            "expected_replacements": 2
+        }),
+    )
+    .await;
+    let multi_edit_done = wait_job(multi_edit_submit["intent"]["id"].as_str().expect("multi edit job id")).await;
+    assert_eq!(
+        multi_edit_done["status"]["state"], "succeeded",
+        "multi edit failed: {multi_edit_done}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(canonical_ws.join("nested/sub/notes.txt")).unwrap(),
+        "label a\nlabel b\nline 3\nline 4\nline 5"
+    );
+
     // 2. owner_shell_v1 execution
     manage_grant::set(user.id, &org, &project, &binding_id, &user.id.to_string(), "execute").await?;
 

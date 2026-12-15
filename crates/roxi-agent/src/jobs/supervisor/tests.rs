@@ -27,6 +27,8 @@ fn fixture(store: &Store, base: &Path, label: &str) -> Fixture {
     fs::write(root.join("source.txt"), format!("real {label} content")).unwrap();
     let operation = Operation::ReadFile {
         path: "source.txt".into(),
+        offset: None,
+        length: None,
     };
     let operation_digest = hex::encode(ring::digest::digest(
         &ring::digest::SHA256,
@@ -171,6 +173,8 @@ async fn rejects_wrong_principal_binding_root_digest_and_expired_lease() {
     let mut altered = a.offer.clone();
     altered.operation = Operation::ReadFile {
         path: "other.txt".into(),
+        offset: None,
+        length: None,
     };
     assert!(
         s.submit(a.profile, &a.principal, altered, lease(), Instant::now())

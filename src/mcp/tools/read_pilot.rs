@@ -134,6 +134,39 @@ struct ReadInput {
     workspace: Option<String>,
     request_id: String,
     path: String,
+    offset: Option<i64>,
+    length: Option<u32>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListDirectoryInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    path: String,
+    depth: Option<u8>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadMultipleInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    paths: Vec<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileInfoInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    path: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -232,16 +265,128 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             }),
         );
     }
-    ::mcp::register(submit_base("list_directory","Submit a bounded non-recursive directory listing; root is '.'. Local consent required. Returns pending job; poll get_job_result.")
-        .text("path","Relative directory path or '.' for workspace root").handle_with(|i:ReadInput|async move{
-            scoped("jobs.submit",async |p|{
-                create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::ListDirectory{path:i.path}).await
-            }).await
-        }));
-    ::mcp::register(submit_base("read_file","Submit bounded file read; returns a pending job, not file contents. Local Runner consent is required. Poll get_job_result.")
-        .text("path","Relative file path").handle_with(|i:ReadInput|async move{scoped("jobs.submit",async |p|{
-            create_project_intent::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project,TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,Operation::ReadFile{path:i.path}).await
-        }).await}));
+    ::mcp::register(
+        submit_base(
+            "list_directory",
+            "Submit a bounded directory listing; root is '.'. Optional depth (1-4) enables recursive listing. Local consent required. Returns pending job; poll get_job_result.",
+        )
+        .text("path", "Relative directory path or '.' for workspace root")
+        .argument(
+            "depth",
+            json!({"type":"integer","minimum":1,"maximum":4,"description":"Optional recursion depth (1 = direct children only, up to 4)"}),
+            false,
+        )
+        .handle_with(|i: ListDirectoryInput| async move {
+            scoped("jobs.submit", async |p| {
+                create_project_intent::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project,
+                    TargetSelector {
+                        machine: i.machine,
+                        workspace: i.workspace,
+                    },
+                    i.request_id,
+                    Operation::ListDirectory {
+                        path: i.path,
+                        depth: i.depth,
+                    },
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        submit_base(
+            "read_file",
+            "Submit bounded file read with optional line range or negative tail offset; returns a pending job, not file contents. Local Runner consent is required. Poll get_job_result.",
+        )
+        .text("path", "Relative file path")
+        .argument(
+            "offset",
+            json!({"type":"integer","minimum":-100000,"maximum":1000000,"description":"Optional 0-based start line, or negative value to read last N lines (tail)"}),
+            false,
+        )
+        .argument(
+            "length",
+            json!({"type":"integer","minimum":1,"maximum":10000,"description":"Optional max lines to read from non-negative offset"}),
+            false,
+        )
+        .handle_with(|i: ReadInput| async move {
+            scoped("jobs.submit", async |p| {
+                create_project_intent::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project,
+                    TargetSelector {
+                        machine: i.machine,
+                        workspace: i.workspace,
+                    },
+                    i.request_id,
+                    Operation::ReadFile {
+                        path: i.path,
+                        offset: i.offset,
+                        length: i.length,
+                    },
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        submit_base(
+            "read_multiple_files",
+            "Submit a bounded batch read of up to 16 relative files in one job; individual file errors do not abort the batch. Local consent required. Poll get_job_result.",
+        )
+        .argument(
+            "paths",
+            json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":16,"description":"Relative file paths to read"}),
+            true,
+        )
+        .handle_with(|i: ReadMultipleInput| async move {
+            scoped("jobs.submit", async |p| {
+                create_project_intent::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project,
+                    TargetSelector {
+                        machine: i.machine,
+                        workspace: i.workspace,
+                    },
+                    i.request_id,
+                    Operation::ReadMultipleFiles { paths: i.paths },
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        submit_base(
+            "get_file_info",
+            "Submit a bounded metadata lookup for a relative file or directory (size, permissions, timestamps, UTF-8 line count, and SHA-256 revision). Local consent required. Poll get_job_result.",
+        )
+        .text("path", "Relative file or directory path, or '.' for workspace root")
+        .handle_with(|i: FileInfoInput| async move {
+            scoped("jobs.submit", async |p| {
+                create_project_intent::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project,
+                    TargetSelector {
+                        machine: i.machine,
+                        workspace: i.workspace,
+                    },
+                    i.request_id,
+                    Operation::GetFileInfo { path: i.path },
+                )
+                .await
+            })
+            .await
+        }),
+    );
     ::mcp::register(
         submit_base(
             "start_search",
@@ -342,6 +487,8 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         "get_project_context",
         "list_project_machines",
         "read_file",
+        "read_multiple_files",
+        "get_file_info",
         "list_directory",
         "start_search",
         "get_job_status",

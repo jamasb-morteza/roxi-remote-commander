@@ -57,6 +57,8 @@ pub(crate) async fn execute_with_target(
     if matches!(
         &input.operation,
         crate::domains::jobs::dto::intent::Operation::ListDirectory { .. }
+            | crate::domains::jobs::dto::intent::Operation::ReadMultipleFiles { .. }
+            | crate::domains::jobs::dto::intent::Operation::GetFileInfo { .. }
     ) {
         laravel::abort_unless(crate::config::alpha_web::operations_enabled() && target.is_some(), 404)?;
     }

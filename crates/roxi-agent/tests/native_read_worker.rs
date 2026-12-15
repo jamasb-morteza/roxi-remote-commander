@@ -78,6 +78,8 @@ async fn scoped_native_reads_and_searches_use_verified_worker() {
         "A",
         Operation::ReadFile {
             path: "file.txt".into(),
+            offset: None,
+            length: None,
         },
     );
     let (b, pb, ob) = fixture(
@@ -136,7 +138,10 @@ async fn scoped_native_reads_and_searches_use_verified_worker() {
     }
     let mut list = oa.clone();
     list.id = Uuid::new_v4();
-    list.operation = Operation::ListDirectory { path: ".".into() };
+    list.operation = Operation::ListDirectory {
+        path: ".".into(),
+        depth: None,
+    };
     list.operation_digest = hex::encode(ring::digest::digest(
         &ring::digest::SHA256,
         &serde_json::to_vec(&list.operation).unwrap(),

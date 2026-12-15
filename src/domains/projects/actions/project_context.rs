@@ -124,7 +124,13 @@ pub async fn get(actor: u64, org: &str, selector: &str) -> laravel::Result<Proje
         local_approval_required: true,
         remote_execution_enabled: false,
         supported_intent_operations: if crate::config::alpha_web::operations_enabled() {
-            vec!["read_file", "search_files", "list_directory"]
+            vec![
+                "read_file",
+                "read_multiple_files",
+                "get_file_info",
+                "search_files",
+                "list_directory",
+            ]
         } else {
             vec!["read_file", "search_files"]
         },

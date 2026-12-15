@@ -81,6 +81,8 @@ async fn real_https_pairing_and_signed_refresh_with_fixture() {
     std::fs::write(root.join("read.txt"), "verified HTTPS read").unwrap();
     let operation = Operation::ReadFile {
         path: "read.txt".into(),
+        offset: None,
+        length: None,
     };
     let expected_offer = Offer {
         id: Uuid::new_v4(),

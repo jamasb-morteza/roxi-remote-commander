@@ -18,6 +18,8 @@ fn setup() -> (tempfile::TempDir, Store, PathBuf) {
 fn read() -> Operation {
     Operation::ReadFile {
         path: "file.txt".into(),
+        offset: None,
+        length: None,
     }
 }
 #[test]

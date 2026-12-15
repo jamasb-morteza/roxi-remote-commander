@@ -66,6 +66,7 @@ async fn isolated_mutation_has_durable_separate_receipts_and_no_replay() {
         expected_revision: revision.clone(),
         old_text: "world".into(),
         new_text: "Roxi".into(),
+        expected_replacements: None,
     };
     assert_eq!(
         owner

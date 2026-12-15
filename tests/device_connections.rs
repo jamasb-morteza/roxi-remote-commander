@@ -516,6 +516,8 @@ async fn read_job_uses_real_agent_journal_and_device_consent(app: Application) -
         request_id: Uuid::new_v4().to_string(),
         operation: Operation::ReadFile {
             path: "fixture.txt".into(),
+            offset: None,
+            length: None,
         },
     };
     let j = create_intent::execute(a.id, &org, &project, input.clone()).await?;
@@ -532,6 +534,8 @@ async fn read_job_uses_real_agent_journal_and_device_consent(app: Application) -
     let mut tampered = offer.clone();
     tampered.operation = roxi_agent::jobs::read::Operation::ReadFile {
         path: "other.txt".into(),
+        offset: None,
+        length: None,
     };
     assert!(PreparedRead::prepare(local.id, &binding, &root, tampered).is_err());
     let prepared = PreparedRead::prepare(local.id, &binding, &root, offer.clone()).unwrap();
@@ -856,6 +860,8 @@ async fn reconnect_renews_server_credential_and_reconciles_journal(app: Applicat
             request_id: Uuid::new_v4().to_string(),
             operation: Operation::ReadFile {
                 path: "reconcile.txt".into(),
+                offset: None,
+                length: None,
             },
         },
     )
@@ -2237,6 +2243,8 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
         request_id: Uuid::new_v4().to_string(),
         operation: Operation::ReadFile {
             path: "read.txt".into(),
+            offset: None,
+            length: None,
         },
     };
     let ja = create_intent::execute(a.id, &org, &pa, read_input(&bind_a)).await?;
@@ -2283,7 +2291,13 @@ async fn managed_issuer_real_https_auto_renewal_and_bound_credentials(app: Appli
                     #[cfg(feature = "qa-restricted-runtime")]
                     if matches!(
                         std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref(),
-                        Ok("mixed_ipc" | "mixed_ipc_prepared" | "mixed_ipc_ack" | "mixed_ipc_drain" | "mixed_ipc_output" | "mixed_ipc_executable" | "mixed_ipc_files")
+                        Ok("mixed_ipc"
+                            | "mixed_ipc_prepared"
+                            | "mixed_ipc_ack"
+                            | "mixed_ipc_drain"
+                            | "mixed_ipc_output"
+                            | "mixed_ipc_executable"
+                            | "mixed_ipc_files")
                     ) {
                         Box::pin(ipc_mixed_fixture(
                             &app,
@@ -2871,6 +2885,8 @@ async fn managed_daemon_read_fixture(
         request_id: Uuid::new_v4().to_string(),
         operation: Operation::ReadFile {
             path: "read.txt".into(),
+            offset: None,
+            length: None,
         },
     };
     let admission = Admission {
@@ -3757,6 +3773,8 @@ async fn mixed_mutation_fixture(
                 request_id: Uuid::new_v4().to_string(),
                 operation: Operation::ReadFile {
                     path: "read.txt".into(),
+                    offset: None,
+                    length: None,
                 },
             },
         )
@@ -4070,6 +4088,8 @@ async fn mixed_mutation_fixture(
                 request_id: Uuid::new_v4().to_string(),
                 operation: Operation::ReadFile {
                     path: "daemon-second.txt".into(),
+                    offset: None,
+                    length: None,
                 },
             },
         )
@@ -6544,6 +6564,8 @@ async fn ipc_mixed_fixture(
         Uuid::new_v4().to_string(),
         Operation::ReadFile {
             path: "read.txt".into(),
+            offset: None,
+            length: None,
         },
     )
     .await?;
@@ -6637,7 +6659,15 @@ async fn ipc_mixed_fixture(
     }
     assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 1);
     assert_eq!(request_quota::own_usage(other, org).await?.used, before_other + 2);
-    let owner = if matches!(std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref(), Ok("mixed_ipc_prepared" | "mixed_ipc_ack" | "mixed_ipc_drain" | "mixed_ipc_output" | "mixed_ipc_executable" | "mixed_ipc_files")) {
+    let owner = if matches!(
+        std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref(),
+        Ok("mixed_ipc_prepared"
+            | "mixed_ipc_ack"
+            | "mixed_ipc_drain"
+            | "mixed_ipc_output"
+            | "mixed_ipc_executable"
+            | "mixed_ipc_files")
+    ) {
         drop(process);
         drop(owner);
         let (
@@ -6662,33 +6692,69 @@ async fn ipc_mixed_fixture(
         laravel::task::spawn(async move {
             if std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref() == Ok("mixed_ipc_drain") {
                 return Box::pin(ipc_drain_release_fixture(
-                    &fixture_actor, &fixture_org, &fixture_project, &fixture_workspace,
-                    profile, &fixture_state, &fixture_binary, &fixture_root,
-                )).await;
+                    &fixture_actor,
+                    &fixture_org,
+                    &fixture_project,
+                    &fixture_workspace,
+                    profile,
+                    &fixture_state,
+                    &fixture_binary,
+                    &fixture_root,
+                ))
+                .await;
             }
             if std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref() == Ok("mixed_ipc_files") {
                 return Box::pin(ipc_file_transaction_fixture(
-                    &fixture_actor, &fixture_org, &fixture_project, &fixture_workspace,
-                    &fixture_binding, profile, &fixture_state, &fixture_binary, &fixture_root,
-                )).await;
+                    &fixture_actor,
+                    &fixture_org,
+                    &fixture_project,
+                    &fixture_workspace,
+                    &fixture_binding,
+                    profile,
+                    &fixture_state,
+                    &fixture_binary,
+                    &fixture_root,
+                ))
+                .await;
             }
             if std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref() == Ok("mixed_ipc_executable") {
                 return Box::pin(ipc_executable_output_fixture(
-                    &fixture_actor, &fixture_org, &fixture_project, &fixture_workspace,
-                    profile, &fixture_state, &fixture_binary, &fixture_root,
-                )).await;
+                    &fixture_actor,
+                    &fixture_org,
+                    &fixture_project,
+                    &fixture_workspace,
+                    profile,
+                    &fixture_state,
+                    &fixture_binary,
+                    &fixture_root,
+                ))
+                .await;
             }
             if std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref() == Ok("mixed_ipc_output") {
                 return Box::pin(ipc_output_boundary_fixture(
-                    &fixture_actor, &fixture_org, &fixture_project, &fixture_workspace,
-                    profile, &fixture_state, &fixture_binary, &fixture_root,
-                )).await;
+                    &fixture_actor,
+                    &fixture_org,
+                    &fixture_project,
+                    &fixture_workspace,
+                    profile,
+                    &fixture_state,
+                    &fixture_binary,
+                    &fixture_root,
+                ))
+                .await;
             }
             if std::env::var("ROXI_QA_PROCESS_RECOVERY").as_deref() == Ok("mixed_ipc_ack") {
                 return Box::pin(ipc_ack_boundary_fixture(
-                    &fixture_actor, &fixture_org, &fixture_project, &fixture_workspace,
-                    profile, &fixture_state, &fixture_binary, &fixture_root,
-                )).await;
+                    &fixture_actor,
+                    &fixture_org,
+                    &fixture_project,
+                    &fixture_workspace,
+                    profile,
+                    &fixture_state,
+                    &fixture_binary,
+                    &fixture_root,
+                ))
+                .await;
             }
             Box::pin(ipc_prepared_worker_fixture(
                 &fixture_actor,
@@ -6800,7 +6866,10 @@ async fn wait_prepared_fixture_challenge_capacity(device: &str) -> laravel::Resu
             println!("QA: waiting for unchanged Issuer challenge window (recent={recent}, pending={pending})");
             reported = true;
         }
-        assert!(tokio::time::Instant::now() < deadline, "Issuer capacity did not recover: recent={recent}, pending={pending}");
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Issuer capacity did not recover: recent={recent}, pending={pending}"
+        );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
 }
@@ -6975,7 +7044,8 @@ async fn ipc_ack_boundary_fixture(
     let client = local_mcp::register_public_client(
         "IPC transaction and ACK acceptance",
         &["http://127.0.0.1:49191/callback".into()],
-    ).await?;
+    )
+    .await?;
     let token = integrated_runtime::authorize_fixture(&actor.email, &client).await;
     for phase in ["go_uncommitted", "go_committed", "completion_committed"] {
         wait_prepared_fixture_challenge_capacity(&device).await?;
@@ -6986,8 +7056,16 @@ async fn ipc_ack_boundary_fixture(
             "cwd":".","runtime_ms":1000,"output_limit_bytes":4096
         });
         let response = integrated_runtime::rpc(&token, "start_process", args.clone()).await;
-        assert_eq!(response["result"]["structuredContent"]["intent"]["state"], "pending_approval", "{response}");
-        let id = Uuid::parse_str(response["result"]["structuredContent"]["intent"]["id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+            "{response}"
+        );
+        let id = Uuid::parse_str(
+            response["result"]["structuredContent"]["intent"]["id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         let id_text = id.to_string();
         let replay = integrated_runtime::rpc(&token, "start_process", args).await;
         assert_eq!(replay["result"]["structuredContent"]["intent"]["id"], id_text);
@@ -6998,7 +7076,10 @@ async fn ipc_ack_boundary_fixture(
             Box::pin(owner.execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| Ok(()))),
             integrated_runtime::crash_authority_boundary(phase, id)
         );
-        assert!(matches!(result, Err(roxi_agent::Error::ProcessOutcomeUnknown)), "{phase}: {result:?}");
+        assert!(
+            matches!(result, Err(roxi_agent::Error::ProcessOutcomeUnknown)),
+            "{phase}: {result:?}"
+        );
         let completed = phase == "completion_committed";
         let authorized = phase != "go_uncommitted";
         let server_state = if completed { "succeeded" } else { "claimed" };
@@ -7009,13 +7090,21 @@ async fn ipc_ack_boundary_fixture(
             Ok(())
         }).await?;
         let history = db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
-        assert_eq!(history, match phase {
-            "go_uncommitted" => "created,claimed",
-            "go_committed" => "created,claimed,process_authorized",
-            _ => "created,claimed,process_authorized,succeeded",
-        });
-        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
-        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
+        assert_eq!(
+            history,
+            match phase {
+                "go_uncommitted" => "created,claimed",
+                "go_committed" => "created,claimed,process_authorized",
+                _ => "created,claimed,process_authorized,succeeded",
+            }
+        );
+        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)")
+            .scalar::<String>()
+            .await?
+            .unwrap();
+        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+            .await
+            .unwrap();
         let receipt = journal.receipt(identity).await.unwrap();
         if completed {
             let r = receipt.as_ref().expect("durable local receipt before lost ACK");
@@ -7041,23 +7130,49 @@ async fn ipc_ack_boundary_fixture(
         let terminal = if completed { "succeeded" } else { "unknown" };
         assert_eq!(db::query!("SELECT state={terminal} AND dispatch_id=CAST({dispatch} AS uuid) AND (process_authorized_at IS NOT NULL)={authorized} AND (receipt IS NOT NULL)={completed} FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<bool>().await?, Some(true));
         let final_history = db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
-        assert_eq!(final_history, if completed { history } else { format!("{history},unknown") });
-        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
+        assert_eq!(
+            final_history,
+            if completed {
+                history
+            } else {
+                format!("{history},unknown")
+            }
+        );
+        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+            .await
+            .unwrap();
         assert_eq!(journal.receipt(identity).await.unwrap(), receipt);
         assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
         // Reconciliation may mark a receipt delivered, but must never
         // append a second local accepted/running execution event.
         let after = journal.audit(identity).await.unwrap();
-        assert_eq!(after.iter().filter(|(_,e,_)| e=="accepted" || e=="running").count(), 2);
-        assert_eq!(local_history.iter().filter(|(_,e,_)| e=="accepted" || e=="running").count(), 2);
+        assert_eq!(
+            after
+                .iter()
+                .filter(|(_, e, _)| e == "accepted" || e == "running")
+                .count(),
+            2
+        );
+        assert_eq!(
+            local_history
+                .iter()
+                .filter(|(_, e, _)| e == "accepted" || e == "running")
+                .count(),
+            2
+        );
         journal.close().await;
         if let Some(r) = receipt {
-            let hub = app::domains::jobs::actions::get_project_job::result(actor.id, org, project, &id_text).await?.receipt.unwrap();
+            let hub = app::domains::jobs::actions::get_project_job::result(actor.id, org, project, &id_text)
+                .await?
+                .receipt
+                .unwrap();
             assert_eq!(hub.stdout, r.stdout);
             assert_eq!(hub.stderr, r.stderr);
             assert_eq!(hub.exit_code, r.exit_code.unwrap());
         }
-        println!("PASS: actual Authority SIGKILL at {phase}; exact transaction/ACK state, same dispatch, two reconciliations, no execution replay");
+        println!(
+            "PASS: actual Authority SIGKILL at {phase}; exact transaction/ACK state, same dispatch, two reconciliations, no execution replay"
+        );
     }
     assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 3);
     Ok(())
@@ -7091,9 +7206,15 @@ async fn ipc_output_boundary_fixture(
     let client = local_mcp::register_public_client(
         "Isolated IPC durable output acceptance",
         &["http://127.0.0.1:49191/callback".into()],
-    ).await?;
+    )
+    .await?;
     let token = integrated_runtime::authorize_fixture(&actor.email, &client).await;
-    for phase in ["stdout_uncommitted", "stdout_committed", "stderr_uncommitted", "stderr_committed"] {
+    for phase in [
+        "stdout_uncommitted",
+        "stdout_committed",
+        "stderr_uncommitted",
+        "stderr_committed",
+    ] {
         wait_prepared_fixture_challenge_capacity(&device).await?;
         let mut session = ManagedProcessSession::open_local(owner.store(), profile).await.unwrap();
         let args = json!({
@@ -7102,8 +7223,16 @@ async fn ipc_output_boundary_fixture(
             "cwd":".","runtime_ms":1000,"output_limit_bytes":4096
         });
         let response = integrated_runtime::rpc(&token, "start_process", args.clone()).await;
-        assert_eq!(response["result"]["structuredContent"]["intent"]["state"], "pending_approval", "{response}");
-        let id = Uuid::parse_str(response["result"]["structuredContent"]["intent"]["id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+            "{response}"
+        );
+        let id = Uuid::parse_str(
+            response["result"]["structuredContent"]["intent"]["id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         let id_text = id.to_string();
         let replay = integrated_runtime::rpc(&token, "start_process", args).await;
         assert_eq!(replay["result"]["structuredContent"]["intent"]["id"], id_text);
@@ -7114,7 +7243,10 @@ async fn ipc_output_boundary_fixture(
             Box::pin(owner.execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| Ok(()))),
             integrated_runtime::crash_authority_boundary(phase, id)
         );
-        assert!(matches!(result, Err(roxi_agent::Error::ProcessOutcomeUnknown)), "{phase}: {result:?}");
+        assert!(
+            matches!(result, Err(roxi_agent::Error::ProcessOutcomeUnknown)),
+            "{phase}: {result:?}"
+        );
         let (expected_out, expected_err) = match phase {
             "stdout_uncommitted" => ("", ""),
             "stdout_committed" => (&OUT[..16], ""),
@@ -7127,7 +7259,10 @@ async fn ipc_output_boundary_fixture(
             assert_eq!(db::query!(tx,"SELECT state='claimed' AND process_authorized_at IS NOT NULL AND receipt IS NULL AND process_observed_stdout={expected_out} AND process_observed_stderr={expected_err} FROM remote_job_intents WHERE id=CAST({id_text} AS uuid) FOR UPDATE").scalar::<bool>().await?, Some(true), "{phase}");
             Ok(())
         }).await?;
-        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
+        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)")
+            .scalar::<String>()
+            .await?
+            .unwrap();
         let history = async || -> laravel::Result<String> {
             Ok(db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap())
         };
@@ -7135,12 +7270,25 @@ async fn ipc_output_boundary_fixture(
         // Read the on-disk spool independently of the publisher; do not
         // change its contents or synthesize the native worker receipt.
         let path = owner.store().profile_dir(profile).join("process-journal.sqlite");
-        let pool = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path).read_only(true)).await.unwrap();
-        let spool: (String, String) = sqlx::query_as("SELECT stdout,stderr FROM process_output_spool WHERE job_id=?").bind(&id_text).fetch_one(&pool).await.unwrap();
+        let pool =
+            sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path).read_only(true))
+                .await
+                .unwrap();
+        let spool: (String, String) = sqlx::query_as("SELECT stdout,stderr FROM process_output_spool WHERE job_id=?")
+            .bind(&id_text)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(spool, (OUT.into(), ERR.into()));
         pool.close().await;
-        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
-        let receipt = journal.receipt(identity).await.unwrap().expect("verified native terminal receipt");
+        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+            .await
+            .unwrap();
+        let receipt = journal
+            .receipt(identity)
+            .await
+            .unwrap()
+            .expect("verified native terminal receipt");
         assert_eq!(receipt.state, TerminalState::Succeeded);
         assert_eq!(receipt.stdout, OUT);
         assert_eq!(receipt.stderr, ERR);
@@ -7166,7 +7314,9 @@ async fn ipc_output_boundary_fixture(
             assert!(recovered.is_err(), "lost recovery ACK must not mark receipt delivered");
             let err_prefix = &ERR[..16];
             assert_eq!(db::query!("SELECT state='claimed' AND receipt IS NULL AND dispatch_id=CAST({dispatch} AS uuid) AND process_observed_stdout={OUT} AND process_observed_stderr={err_prefix} FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<bool>().await?, Some(true));
-            let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
+            let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+                .await
+                .unwrap();
             assert_eq!(journal.unreconciled_receipts().await.unwrap().len(), 1);
             assert_eq!(journal.receipt(identity).await.unwrap(), Some(receipt.clone()));
             assert_eq!(journal.audit(identity).await.unwrap(), local_history);
@@ -7182,12 +7332,17 @@ async fn ipc_output_boundary_fixture(
             assert_eq!(db::query!("SELECT state='succeeded' AND dispatch_id=CAST({dispatch} AS uuid) AND process_observed_stdout={OUT} AND process_observed_stderr={ERR} AND receipt IS NOT NULL FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<bool>().await?, Some(true), "{phase}");
             assert_eq!(history().await?, "created,claimed,process_authorized,succeeded");
         }
-        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
+        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+            .await
+            .unwrap();
         assert_eq!(journal.receipt(identity).await.unwrap(), Some(receipt.clone()));
         assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
         assert_eq!(journal.audit(identity).await.unwrap(), local_history);
         journal.close().await;
-        let hub = app::domains::jobs::actions::get_project_job::result(actor.id, org, project, &id_text).await?.receipt.unwrap();
+        let hub = app::domains::jobs::actions::get_project_job::result(actor.id, org, project, &id_text)
+            .await?
+            .receipt
+            .unwrap();
         assert_eq!(hub.stdout, receipt.stdout);
         assert_eq!(hub.stderr, receipt.stderr);
         assert_eq!(hub.exit_code, 0);
@@ -7197,10 +7352,15 @@ async fn ipc_output_boundary_fixture(
             let mut cursor = 0usize;
             let mut joined = String::new();
             while cursor < expected.len() {
-                let page = integrated_runtime::rpc(&token, "read_process_output", json!({
-                    "organization_id":org,"project_id":project,"job_id":id_text,
-                    "stream":stream,"cursor":cursor,"max_bytes":7
-                })).await;
+                let page = integrated_runtime::rpc(
+                    &token,
+                    "read_process_output",
+                    json!({
+                        "organization_id":org,"project_id":project,"job_id":id_text,
+                        "stream":stream,"cursor":cursor,"max_bytes":7
+                    }),
+                )
+                .await;
                 let data = &page["result"]["structuredContent"];
                 assert_eq!(data["source"], "receipt", "{page}");
                 let chunk = data["data"].as_str().unwrap();
@@ -7217,7 +7377,9 @@ async fn ipc_output_boundary_fixture(
             }
             assert_eq!(joined, expected);
         }
-        println!("PASS: {phase}; exact PostgreSQL prefix after SIGKILL, durable dual-stream spool, cursor/receipt replay twice without execution replay");
+        println!(
+            "PASS: {phase}; exact PostgreSQL prefix after SIGKILL, durable dual-stream spool, cursor/receipt replay twice without execution replay"
+        );
     }
     assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 4);
     Ok(())
@@ -7247,23 +7409,27 @@ async fn ipc_executable_output_fixture(
     let image = std::env::var("ROXI_QA_DEVELOPER_IMAGE").expect("explicit offline image");
     // All executable paths and output originate from this disposable workspace.
     // 1033 bytes first; the next Persian codepoint straddles byte 4096.
-    std::fs::write(root.join("Makefile"), concat!(
-        ".PHONY: staged hold\n",
-        "staged:\n",
-        "\t@/bin/busybox head -c 1024 /dev/zero | /bin/busybox tr '\\000' a\n",
-        "\t@/bin/busybox printf 'سلام\\n'\n",
-        "\t@/bin/busybox sleep 2\n",
-        "\t@/bin/busybox head -c 3062 /dev/zero | /bin/busybox tr '\\000' b\n",
-        "\t@/bin/busybox printf 'سلام\\n'\n",
-        "\t@/bin/busybox head -c 6000 /dev/zero | /bin/busybox tr '\\000' c\n",
-        "\t@/bin/busybox printf '\\n'\n",
-        "\t@/bin/busybox head -c 4095 /dev/zero | /bin/busybox tr '\\000' e >&2\n",
-        "\t@/bin/busybox printf '🙂\\n' >&2\n",
-        "\t@/bin/busybox head -c 4200 /dev/zero | /bin/busybox tr '\\000' f >&2\n",
-        "\t@/bin/busybox printf '\\n' >&2\n",
-        "hold: staged\n",
-        "\t@/bin/busybox sleep 30\n",
-    )).unwrap();
+    std::fs::write(
+        root.join("Makefile"),
+        concat!(
+            ".PHONY: staged hold\n",
+            "staged:\n",
+            "\t@/bin/busybox head -c 1024 /dev/zero | /bin/busybox tr '\\000' a\n",
+            "\t@/bin/busybox printf 'سلام\\n'\n",
+            "\t@/bin/busybox sleep 2\n",
+            "\t@/bin/busybox head -c 3062 /dev/zero | /bin/busybox tr '\\000' b\n",
+            "\t@/bin/busybox printf 'سلام\\n'\n",
+            "\t@/bin/busybox head -c 6000 /dev/zero | /bin/busybox tr '\\000' c\n",
+            "\t@/bin/busybox printf '\\n'\n",
+            "\t@/bin/busybox head -c 4095 /dev/zero | /bin/busybox tr '\\000' e >&2\n",
+            "\t@/bin/busybox printf '🙂\\n' >&2\n",
+            "\t@/bin/busybox head -c 4200 /dev/zero | /bin/busybox tr '\\000' f >&2\n",
+            "\t@/bin/busybox printf '\\n' >&2\n",
+            "hold: staged\n",
+            "\t@/bin/busybox sleep 30\n",
+        ),
+    )
+    .unwrap();
     let prefix = format!("{}سلام\n", "a".repeat(1024));
     let out = format!("{prefix}{}سلام\n{}\n", "b".repeat(3062), "c".repeat(6000));
     let err = format!("{}🙂\n{}\n", "e".repeat(4095), "f".repeat(4200));
@@ -7276,7 +7442,8 @@ async fn ipc_executable_output_fixture(
     let client = local_mcp::register_public_client(
         "Isolated executable overlapping output replay",
         &["http://127.0.0.1:49191/callback".into()],
-    ).await?;
+    )
+    .await?;
     let token = integrated_runtime::authorize_fixture(&actor.email, &client).await;
     for cancelled in [false, true] {
         wait_prepared_fixture_challenge_capacity(&device).await?;
@@ -7288,35 +7455,84 @@ async fn ipc_executable_output_fixture(
             "executable":{"image":image,"entry":"/usr/bin/make","argv":[if cancelled {"hold"} else {"staged"}]}
         });
         let response = integrated_runtime::rpc(&token, "start_process", args.clone()).await;
-        assert_eq!(response["result"]["structuredContent"]["intent"]["state"], "pending_approval", "{response}");
-        let id = Uuid::parse_str(response["result"]["structuredContent"]["intent"]["id"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            response["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+            "{response}"
+        );
+        let id = Uuid::parse_str(
+            response["result"]["structuredContent"]["intent"]["id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         let id_text = id.to_string();
         let replay = integrated_runtime::rpc(&token, "start_process", args).await;
         assert_eq!(replay["result"]["structuredContent"]["intent"]["id"], id_text);
         let offer = session.offer(id).await.unwrap();
         let identity = offer.identity();
-        let phase = if cancelled {"stderr_committed"} else {"executable_stdout_after_prefix_uncommitted"};
+        let phase = if cancelled {
+            "stderr_committed"
+        } else {
+            "executable_stdout_after_prefix_uncommitted"
+        };
         integrated_runtime::arm_authority_boundary(phase, id);
         let path = owner.store().profile_dir(profile).join("process-journal.sqlite");
         let fault = async {
             integrated_runtime::wait_authority_boundary(phase, id).await;
-            let pool = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(&path).read_only(true)).await.unwrap();
+            let pool = sqlx::SqlitePool::connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(&path)
+                    .read_only(true),
+            )
+            .await
+            .unwrap();
             // Wait for complete capture, not for the independent Podman
             // cleanup/receipt transaction. Cleanup can outlive an output ACK.
             // Report the observed spool even on a fixture timing failure,
             // then retire the exact armed service rather than abandon it.
             let started = tokio::time::Instant::now();
             let complete = loop {
-                let (o,e): (String,String) = sqlx::query_as("SELECT stdout,stderr FROM process_output_spool WHERE job_id=?").bind(&id_text).fetch_one(&pool).await.unwrap();
-                let n: i64 = sqlx::query_scalar("SELECT count(*) FROM job_receipts WHERE job_id=?").bind(&id_text).fetch_one(&pool).await.unwrap();
-                let ready = o==out && e==err;
-                if ready && (cancelled || n==1 || started.elapsed()>=Duration::from_millis(900)) || started.elapsed()>=Duration::from_millis(1300) {
-                    println!("QA output boundary {phase}: stdout={} stderr={} expected={}/{} complete={ready} receipt_rows={n} elapsed_ms={}",o.len(),e.len(),out.len(),err.len(),started.elapsed().as_millis());
+                let (o, e): (String, String) =
+                    sqlx::query_as("SELECT stdout,stderr FROM process_output_spool WHERE job_id=?")
+                        .bind(&id_text)
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                let n: i64 = sqlx::query_scalar("SELECT count(*) FROM job_receipts WHERE job_id=?")
+                    .bind(&id_text)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                let ready = o == out && e == err;
+                if ready && (cancelled || n == 1 || started.elapsed() >= Duration::from_millis(900))
+                    || started.elapsed() >= Duration::from_millis(1300)
+                {
+                    println!(
+                        "QA output boundary {phase}: stdout={} stderr={} expected={}/{} complete={ready} receipt_rows={n} elapsed_ms={}",
+                        o.len(),
+                        e.len(),
+                        out.len(),
+                        err.len(),
+                        started.elapsed().as_millis()
+                    );
                     if !ready {
-                        let mismatch = |a: &str,b: &str| a.bytes().zip(b.bytes()).position(|(x,y)|x!=y);
-                        println!("QA stdout mismatch {:?}; stderr mismatch {:?}; stderr tail {:?}",mismatch(&o,&out),mismatch(&e,&err),e.chars().rev().take(80).collect::<Vec<_>>().into_iter().rev().collect::<String>());
+                        let mismatch = |a: &str, b: &str| a.bytes().zip(b.bytes()).position(|(x, y)| x != y);
+                        println!(
+                            "QA stdout mismatch {:?}; stderr mismatch {:?}; stderr tail {:?}",
+                            mismatch(&o, &out),
+                            mismatch(&e, &err),
+                            e.chars()
+                                .rev()
+                                .take(80)
+                                .collect::<Vec<_>>()
+                                .into_iter()
+                                .rev()
+                                .collect::<String>()
+                        );
                     }
-                    if cancelled { assert_eq!(n,0,"hold worker must still be active"); }
+                    if cancelled {
+                        assert_eq!(n, 0, "hold worker must still be active");
+                    }
                     break ready;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -7325,10 +7541,18 @@ async fn ipc_executable_output_fixture(
             if cancelled {
                 // Commit an explicit operator stop while the actual output
                 // reply is withheld, then lose the Authority connection.
-                let stop = integrated_runtime::rpc(&token, "kill_process", json!({
-                    "organization_id":org,"project_id":project,"job_id":id
-                })).await;
-                assert_eq!(stop["result"]["structuredContent"]["process_control_request"], "stop", "{stop}");
+                let stop = integrated_runtime::rpc(
+                    &token,
+                    "kill_process",
+                    json!({
+                        "organization_id":org,"project_id":project,"job_id":id
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    stop["result"]["structuredContent"]["process_control_request"], "stop",
+                    "{stop}"
+                );
             }
             integrated_runtime::crash_authority_boundary(phase, id).await;
             assert!(complete, "complete durable capture at ACK boundary");
@@ -7337,8 +7561,14 @@ async fn ipc_executable_output_fixture(
             Box::pin(owner.execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| Ok(()))),
             Box::pin(fault)
         );
-        assert!(matches!(result, Err(roxi_agent::Error::ProcessOutcomeUnknown)), "{phase}: {result:?}");
-        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
+        assert!(
+            matches!(result, Err(roxi_agent::Error::ProcessOutcomeUnknown)),
+            "{phase}: {result:?}"
+        );
+        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)")
+            .scalar::<String>()
+            .await?
+            .unwrap();
         let (prior_out, prior_err) = db::transaction(async |tx| {
             assert_eq!(db::query!(tx,"SELECT state='claimed' AND process_authorized_at IS NOT NULL AND receipt IS NULL FROM remote_job_intents WHERE id=CAST({id_text} AS uuid) FOR UPDATE").scalar::<bool>().await?, Some(true));
             let o = db::query!(tx,"SELECT process_observed_stdout FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
@@ -7353,20 +7583,41 @@ async fn ipc_executable_output_fixture(
             assert_eq!(prior_out, prefix);
             assert!(prior_err.is_empty());
         }
-        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
-        let receipt = journal.receipt(identity).await.unwrap().expect("verified native executable receipt");
-        assert_eq!(receipt.state, if cancelled {TerminalState::Cancelled} else {TerminalState::Succeeded});
-        assert_eq!(receipt.exit_code, if cancelled {None} else {Some(0)});
+        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+            .await
+            .unwrap();
+        let receipt = journal
+            .receipt(identity)
+            .await
+            .unwrap()
+            .expect("verified native executable receipt");
+        assert_eq!(
+            receipt.state,
+            if cancelled {
+                TerminalState::Cancelled
+            } else {
+                TerminalState::Succeeded
+            }
+        );
+        assert_eq!(receipt.exit_code, if cancelled { None } else { Some(0) });
         assert_eq!(receipt.stdout, out);
         assert_eq!(receipt.stderr, err);
         assert!(!receipt.truncated);
         let pending = journal.unreconciled_receipts().await.unwrap();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].identity, identity);
-        assert_eq!(journal.process_spool(identity, &pending[0].digest).await.unwrap(), Some((out.clone(),err.clone())));
+        assert_eq!(
+            journal.process_spool(identity, &pending[0].digest).await.unwrap(),
+            Some((out.clone(), err.clone()))
+        );
         let local_history = journal.audit(identity).await.unwrap();
         journal.close().await;
-        assert!(roxi_agent::process::sandbox_slots().unwrap().iter().all(|slot| !slot.occupied_or_fenced));
+        assert!(
+            roxi_agent::process::sandbox_slots()
+                .unwrap()
+                .iter()
+                .all(|slot| !slot.occupied_or_fenced)
+        );
         integrated_runtime::restart_authority().await;
         if !cancelled {
             // RecoverOutput re-frames 1033 committed bytes into a 4095
@@ -7382,14 +7633,18 @@ async fn ipc_executable_output_fixture(
             assert!(recovered.is_err());
             let overlap = &out[..4095];
             assert_eq!(db::query!("SELECT state='claimed' AND dispatch_id=CAST({dispatch} AS uuid) AND receipt IS NULL AND process_observed_stdout={overlap} AND process_observed_stderr='' FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<bool>().await?, Some(true));
-            let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
+            let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+                .await
+                .unwrap();
             assert_eq!(journal.unreconciled_receipts().await.unwrap().len(), 1);
             assert_eq!(journal.audit(identity).await.unwrap(), local_history);
             journal.close().await;
             integrated_runtime::restart_authority().await;
-            println!("PASS: real overlapping RecoverOutput committed 4095 UTF-8 bytes from 1033-byte prefix; ACK lost, original receipt still pending");
+            println!(
+                "PASS: real overlapping RecoverOutput committed 4095 UTF-8 bytes from 1033-byte prefix; ACK lost, original receipt still pending"
+            );
         }
-        let terminal = if cancelled {"cancelled"} else {"succeeded"};
+        let terminal = if cancelled { "cancelled" } else { "succeeded" };
         for _ in 0..2 {
             wait_prepared_fixture_challenge_capacity(&device).await?;
             let fresh = ManagedProcessSession::open_local(owner.store(), profile).await.unwrap();
@@ -7397,19 +7652,25 @@ async fn ipc_executable_output_fixture(
             assert_eq!(db::query!("SELECT state={terminal} AND dispatch_id=CAST({dispatch} AS uuid) AND process_observed_stdout={out} AND process_observed_stderr={err} AND (receipt IS NULL)={cancelled} FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<bool>().await?, Some(true));
         }
         let history = db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
-        assert_eq!(history, if cancelled {
-            "created,claimed,process_authorized,process_stop_requested,cancelled"
-        } else {
-            "created,claimed,process_authorized,succeeded"
-        });
-        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
+        assert_eq!(
+            history,
+            if cancelled {
+                "created,claimed,process_authorized,process_stop_requested,cancelled"
+            } else {
+                "created,claimed,process_authorized,succeeded"
+            }
+        );
+        let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+            .await
+            .unwrap();
         assert_eq!(journal.audit(identity).await.unwrap(), local_history);
         assert_eq!(journal.receipt(identity).await.unwrap(), Some(receipt.clone()));
         assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
         journal.close().await;
         let hub = app::domains::jobs::actions::get_project_job::result(actor.id, org, project, &id_text).await?;
-        if cancelled { assert!(hub.receipt.is_none()); }
-        else {
+        if cancelled {
+            assert!(hub.receipt.is_none());
+        } else {
             let r = hub.receipt.unwrap();
             assert_eq!(r.stdout, out);
             assert_eq!(r.stderr, err);
@@ -7419,29 +7680,46 @@ async fn ipc_executable_output_fixture(
             let mut cursor = 0usize;
             let mut joined = String::new();
             while cursor < expected.len() {
-                let page = integrated_runtime::rpc(&token, "read_process_output", json!({
-                    "organization_id":org,"project_id":project,"job_id":id_text,
-                    "stream":stream,"cursor":cursor,"max_bytes":4096
-                })).await;
+                let page = integrated_runtime::rpc(
+                    &token,
+                    "read_process_output",
+                    json!({
+                        "organization_id":org,"project_id":project,"job_id":id_text,
+                        "stream":stream,"cursor":cursor,"max_bytes":4096
+                    }),
+                )
+                .await;
                 let data = &page["result"]["structuredContent"];
-                assert_eq!(data["source"], if cancelled {"observed"} else {"receipt"}, "{page}");
+                assert_eq!(data["source"], if cancelled { "observed" } else { "receipt" }, "{page}");
                 let chunk = data["data"].as_str().unwrap();
-                let next = expected.floor_char_boundary((cursor+4096).min(expected.len()));
+                let next = expected.floor_char_boundary((cursor + 4096).min(expected.len()));
                 assert_eq!(chunk, &expected[cursor..next]);
                 joined.push_str(chunk);
-                assert_eq!(data["eof"], next==expected.len());
-                if next==expected.len() { assert!(data["next_cursor"].is_null()); }
-                else { assert_eq!(data["next_cursor"],next); }
+                assert_eq!(data["eof"], next == expected.len());
+                if next == expected.len() {
+                    assert!(data["next_cursor"].is_null());
+                } else {
+                    assert_eq!(data["next_cursor"], next);
+                }
                 cursor = next;
             }
             assert_eq!(&joined, expected);
-            let invalid = integrated_runtime::rpc(&token, "read_process_output", json!({
-                "organization_id":org,"project_id":project,"job_id":id_text,
-                "stream":stream,"cursor":4096,"max_bytes":4096
-            })).await;
+            let invalid = integrated_runtime::rpc(
+                &token,
+                "read_process_output",
+                json!({
+                    "organization_id":org,"project_id":project,"job_id":id_text,
+                    "stream":stream,"cursor":4096,"max_bytes":4096
+                }),
+            )
+            .await;
             assert_eq!(invalid["result"]["isError"], true, "{invalid}");
         }
-        println!("PASS: real executable {terminal}; multi-frame UTF-8 stdout={} stderr={}, exact spool/dispatch/audit and two reconciliations, empty sandbox slots", out.len(), err.len());
+        println!(
+            "PASS: real executable {terminal}; multi-frame UTF-8 stdout={} stderr={}, exact spool/dispatch/audit and two reconciliations, empty sandbox slots",
+            out.len(),
+            err.len()
+        );
     }
     assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 2);
     Ok(())
@@ -7460,18 +7738,27 @@ async fn ipc_file_transaction_fixture(
     root: &std::path::Path,
 ) -> laravel::Result<()> {
     use app::domains::{
-        jobs::{actions::{create_project_intent, get_project_job}, dto::intent::Operation},
+        jobs::{
+            actions::{create_project_intent, get_project_job},
+            dto::intent::Operation,
+        },
         projects::{actions::manage_grant, dto::context::TargetSelector},
         quota::actions::request_quota,
     };
     use roxi_agent::{
-        connections::{credentials::CredentialClient, managed_read::ManagedReadSession, managed_mutation::ManagedMutationSession, tls::profile_tls},
-        jobs::{managed_pilot::ManagedReadPilot, supervisor::ReadSupervisor, mutation::LocalMutationOwner},
+        connections::{
+            credentials::CredentialClient, managed_mutation::ManagedMutationSession, managed_read::ManagedReadSession,
+            tls::profile_tls,
+        },
+        jobs::{managed_pilot::ManagedReadPilot, mutation::LocalMutationOwner, supervisor::ReadSupervisor},
         journal::{Journal, TerminalState},
         process::mutation_worker::MutationControl,
         profiles::Store,
     };
-    use std::{os::unix::fs::{MetadataExt, PermissionsExt}, time::Duration};
+    use std::{
+        os::unix::fs::{MetadataExt, PermissionsExt},
+        time::Duration,
+    };
     std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
     let store = Store::open(state).unwrap();
     let device = store.binding(profile).unwrap().unwrap().device_id.to_string();
@@ -7491,217 +7778,326 @@ async fn ipc_file_transaction_fixture(
         ManagedMutationSession::open_local(store, profile).await.unwrap()
     };
     let submit = async |operation: Operation| -> laravel::Result<Uuid> {
-        let target = || TargetSelector{machine:"app".into(),workspace:Some(workspace.into())};
+        let target = || TargetSelector {
+            machine: "app".into(),
+            workspace: Some(workspace.into()),
+        };
         let request = Uuid::new_v4().to_string();
-        let first = create_project_intent::execute(actor.id,org,project,target(),request.clone(),operation.clone()).await?;
-        let replay = create_project_intent::execute(actor.id,org,project,target(),request,operation).await?;
-        assert_eq!(first.intent.id,replay.intent.id);
-        assert_eq!(first.intent.state,"pending_approval");
+        let first =
+            create_project_intent::execute(actor.id, org, project, target(), request.clone(), operation.clone())
+                .await?;
+        let replay = create_project_intent::execute(actor.id, org, project, target(), request, operation).await?;
+        assert_eq!(first.intent.id, replay.intent.id);
+        assert_eq!(first.intent.state, "pending_approval");
         Ok(Uuid::parse_str(&first.intent.id).unwrap())
     };
     let history = async |id: &str| -> laravel::Result<String> {
-        Ok(db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id} AS uuid)").scalar::<String>().await?.unwrap())
+        Ok(db::query!(
+            "SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id} AS uuid)"
+        )
+        .scalar::<String>()
+        .await?
+        .unwrap())
     };
     let mut lost_claims = Vec::new();
     let mut pending_claims = Vec::new();
-    for mutation in [false,true] {
-        manage_grant::set(actor.id,org,project,binding,&actor.id.to_string(),if mutation {"write"} else {"read"}).await?;
-        for committed in [false,true] {
-            let phase = match (mutation,committed) {
-                (false,false)=>"read_claim_uncommitted",(false,true)=>"read_claim_committed",
-                (true,false)=>"mutation_claim_uncommitted",(true,true)=>"mutation_claim_committed",
+    for mutation in [false, true] {
+        manage_grant::set(
+            actor.id,
+            org,
+            project,
+            binding,
+            &actor.id.to_string(),
+            if mutation { "write" } else { "read" },
+        )
+        .await?;
+        for committed in [false, true] {
+            let phase = match (mutation, committed) {
+                (false, false) => "read_claim_uncommitted",
+                (false, true) => "read_claim_committed",
+                (true, false) => "mutation_claim_uncommitted",
+                (true, true) => "mutation_claim_committed",
             };
             let name = format!("ipc-{phase}.txt");
             let path = root.join(&name);
             let operation = if mutation {
-                Operation::WriteFile{path:name.clone(),expected_revision:None,content:"must not be written without a claim ACK".into()}
+                Operation::WriteFile {
+                    path: name.clone(),
+                    expected_revision: None,
+                    content: "must not be written without a claim ACK".into(),
+                }
             } else {
-                std::fs::write(&path,"claim boundary source").unwrap();
-                Operation::ReadFile{path:name.clone()}
+                std::fs::write(&path, "claim boundary source").unwrap();
+                Operation::ReadFile {
+                    path: name.clone(),
+                    offset: None,
+                    length: None,
+                }
             };
             let id;
             let identity;
             if mutation {
-                let owner = LocalMutationOwner::new(Store::open(state).unwrap(),binary).unwrap();
+                let owner = LocalMutationOwner::new(Store::open(state).unwrap(), binary).unwrap();
                 let mut session = mutation_session(owner.store()).await;
                 id = submit(operation).await?;
                 let offer = session.offer(id).await.unwrap();
                 identity = offer.identity();
-                integrated_runtime::arm_authority_boundary(phase,id);
-                let (r,()) = tokio::join!(
-                    Box::pin(owner.execute_managed(session,offer,root,Arc::new(MutationControl::default()))),
-                    integrated_runtime::crash_authority_boundary(phase,id)
+                integrated_runtime::arm_authority_boundary(phase, id);
+                let (r, ()) = tokio::join!(
+                    Box::pin(owner.execute_managed(session, offer, root, Arc::new(MutationControl::default()))),
+                    integrated_runtime::crash_authority_boundary(phase, id)
                 );
-                assert!(r.is_err(),"{phase}: {r:?}");
+                assert!(r.is_err(), "{phase}: {r:?}");
                 assert!(!path.exists());
             } else {
-                let supervisor = ReadSupervisor::isolated_local(Store::open(state).unwrap(),binary).unwrap();
+                let supervisor = ReadSupervisor::isolated_local(Store::open(state).unwrap(), binary).unwrap();
                 let mut pilot = ManagedReadPilot::new(supervisor);
                 let session = read_session(pilot.store()).await;
                 pilot.attach(session).await.unwrap();
                 id = submit(operation).await?;
-                let offer = pilot.offer(profile,id).await.unwrap();
+                let offer = pilot.offer(profile, id).await.unwrap();
                 identity = offer.identity();
-                integrated_runtime::arm_authority_boundary(phase,id);
-                let (r,()) = tokio::join!(pilot.approve(profile,offer,root),integrated_runtime::crash_authority_boundary(phase,id));
-                assert!(r.is_err(),"{phase}: {r:?}");
+                integrated_runtime::arm_authority_boundary(phase, id);
+                let (r, ()) = tokio::join!(
+                    pilot.approve(profile, offer, root),
+                    integrated_runtime::crash_authority_boundary(phase, id)
+                );
+                assert!(r.is_err(), "{phase}: {r:?}");
                 assert!(!pilot.has_pending());
-                assert_eq!(pilot.counts(),(0,0));
+                assert_eq!(pilot.counts(), (0, 0));
                 pilot.shutdown().await.unwrap();
                 drop(pilot);
-                assert_eq!(std::fs::read_to_string(&path).unwrap(),"claim boundary source");
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "claim boundary source");
             }
             let id_text = id.to_string();
-            let expected = if committed {"claimed"} else {"pending_approval"};
+            let expected = if committed { "claimed" } else { "pending_approval" };
             db::transaction(async |tx| {
                 assert_eq!(db::query!(tx,"SELECT state={expected} AND (dispatch_id IS NOT NULL)={committed} AND receipt IS NULL AND mutation_commit_at IS NULL FROM remote_job_intents WHERE id=CAST({id_text} AS uuid) FOR UPDATE").scalar::<bool>().await?,Some(true));
                 Ok(())
             }).await?;
-            assert_eq!(history(&id_text).await?,if committed {"created,claimed"} else {"created"});
-            let journal = if mutation {Journal::open_mutation(&profile_dir,profile).await.unwrap()} else {Journal::open(&profile_dir,profile).await.unwrap()};
+            assert_eq!(
+                history(&id_text).await?,
+                if committed { "created,claimed" } else { "created" }
+            );
+            let journal = if mutation {
+                Journal::open_mutation(&profile_dir, profile).await.unwrap()
+            } else {
+                Journal::open(&profile_dir, profile).await.unwrap()
+            };
             assert!(journal.audit(identity).await.unwrap().is_empty());
             assert!(journal.receipt(identity).await.unwrap().is_none());
             journal.close().await;
             integrated_runtime::restart_authority().await;
             if committed {
-                let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
+                let dispatch =
+                    db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)")
+                        .scalar::<String>()
+                        .await?
+                        .unwrap();
                 if mutation {
-                    let owner = LocalMutationOwner::new(Store::open(state).unwrap(),binary).unwrap();
+                    let owner = LocalMutationOwner::new(Store::open(state).unwrap(), binary).unwrap();
                     let mut session = mutation_session(owner.store()).await;
                     let offer = session.offer(id).await.unwrap();
-                    assert_eq!(offer.dispatch_id.unwrap().to_string(),dispatch);
-                    assert!(session.claim(owner.store(),&offer).await.is_err());
-                    assert!(owner.reconcile_managed(session,id).await.is_err());
+                    assert_eq!(offer.dispatch_id.unwrap().to_string(), dispatch);
+                    assert!(session.claim(owner.store(), &offer).await.is_err());
+                    assert!(owner.reconcile_managed(session, id).await.is_err());
                 } else {
                     let store = Store::open(state).unwrap();
                     let mut session = read_session(&store).await;
                     let offer = session.offer(id).await.unwrap();
-                    assert_eq!(offer.dispatch_id.unwrap().to_string(),dispatch);
-                    assert!(session.claim(&store,&offer).await.is_err());
+                    assert_eq!(offer.dispatch_id.unwrap().to_string(), dispatch);
+                    assert!(session.claim(&store, &offer).await.is_err());
                 }
-                assert_eq!(history(&id_text).await?,"created,claimed");
-                lost_claims.push((id_text,dispatch));
+                assert_eq!(history(&id_text).await?, "created,claimed");
+                lost_claims.push((id_text, dispatch));
             } else {
                 pending_claims.push(id_text);
             }
             println!("PASS: {phase}; exact claim transaction state, no local execution or receipt, no implicit retry");
         }
     }
-    manage_grant::set(actor.id,org,project,binding,&actor.id.to_string(),"read").await?;
-    for committed in [false,true] {
-        let phase = if committed {"read_completion_committed"} else {"read_completion_uncommitted"};
+    manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "read").await?;
+    for committed in [false, true] {
+        let phase = if committed {
+            "read_completion_committed"
+        } else {
+            "read_completion_uncommitted"
+        };
         let name = format!("ipc-{phase}.txt");
         let path = root.join(&name);
         let original = format!("original {phase}");
-        std::fs::write(&path,&original).unwrap();
-        let supervisor = ReadSupervisor::isolated_local(Store::open(state).unwrap(),binary).unwrap();
+        std::fs::write(&path, &original).unwrap();
+        let supervisor = ReadSupervisor::isolated_local(Store::open(state).unwrap(), binary).unwrap();
         let admission = supervisor.local_admission().unwrap();
         let mut pilot = ManagedReadPilot::new(supervisor);
         let session = read_session(pilot.store()).await;
-                pilot.attach(session).await.unwrap();
-        let id = submit(Operation::ReadFile{path:name}).await?;
+        pilot.attach(session).await.unwrap();
+        let id = submit(Operation::ReadFile {
+            path: name,
+            offset: None,
+            length: None,
+        })
+        .await?;
         let id_text = id.to_string();
-        let offer = pilot.offer(profile,id).await.unwrap();
+        let offer = pilot.offer(profile, id).await.unwrap();
         let identity = offer.identity();
-        pilot.approve(profile,offer,root).await.unwrap();
-        integrated_runtime::arm_authority_boundary(phase,id);
-        let ((),()) = tokio::join!(async {
-            tokio::time::timeout(Duration::from_secs(15),async {
-                while pilot.has_pending() {
-                    pilot.tick(admission).await.unwrap();
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }).await.unwrap();
-        },integrated_runtime::crash_authority_boundary(phase,id));
+        pilot.approve(profile, offer, root).await.unwrap();
+        integrated_runtime::arm_authority_boundary(phase, id);
+        let ((), ()) = tokio::join!(
+            async {
+                tokio::time::timeout(Duration::from_secs(15), async {
+                    while pilot.has_pending() {
+                        pilot.tick(admission).await.unwrap();
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                })
+                .await
+                .unwrap();
+            },
+            integrated_runtime::crash_authority_boundary(phase, id)
+        );
         pilot.shutdown().await.unwrap();
         drop(pilot);
-        let expected = if committed {"succeeded"} else {"claimed"};
+        let expected = if committed { "succeeded" } else { "claimed" };
         db::transaction(async |tx| {
             assert_eq!(db::query!(tx,"SELECT state={expected} AND (receipt IS NOT NULL)={committed} FROM remote_job_intents WHERE id=CAST({id_text} AS uuid) FOR UPDATE").scalar::<bool>().await?,Some(true));
             Ok(())
         }).await?;
-        assert_eq!(history(&id_text).await?,if committed {"created,claimed,succeeded"} else {"created,claimed"});
-        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
-        let journal = Journal::open(&profile_dir,profile).await.unwrap();
+        assert_eq!(
+            history(&id_text).await?,
+            if committed {
+                "created,claimed,succeeded"
+            } else {
+                "created,claimed"
+            }
+        );
+        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)")
+            .scalar::<String>()
+            .await?
+            .unwrap();
+        let journal = Journal::open(&profile_dir, profile).await.unwrap();
         let receipt = journal.receipt(identity).await.unwrap().expect("native read receipt");
-        assert_eq!(receipt.state,TerminalState::Succeeded);
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&receipt.stdout).unwrap()["content"],original);
+        assert_eq!(receipt.state, TerminalState::Succeeded);
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&receipt.stdout).unwrap()["content"],
+            original
+        );
         let pending = journal.unreconciled_receipts().await.unwrap();
-        assert_eq!(pending.len(),1);
-        assert_eq!(pending[0].identity,identity);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].identity, identity);
         let local_history = journal.audit(identity).await.unwrap();
         journal.close().await;
         // A replay must deliver the original durable read, not read again.
-        std::fs::write(&path,"changed after original read").unwrap();
+        std::fs::write(&path, "changed after original read").unwrap();
         integrated_runtime::restart_authority().await;
         for attempt in 0..2 {
-            let mut supervisor = ReadSupervisor::isolated_local(Store::open(state).unwrap(),binary).unwrap();
+            let mut supervisor = ReadSupervisor::isolated_local(Store::open(state).unwrap(), binary).unwrap();
             let mut fresh = read_session(supervisor.store()).await;
             let report = supervisor.reconcile_managed(&mut fresh).await.unwrap();
-            assert_eq!(report.reconciled,if attempt==0 {1} else {0});
-            assert_eq!(report.deferred,0);
-            let ack = fresh.complete(id,Uuid::parse_str(&dispatch).unwrap(),&roxi_agent::jobs::read::wire(&receipt).unwrap()).await.unwrap();
+            assert_eq!(report.reconciled, if attempt == 0 { 1 } else { 0 });
+            assert_eq!(report.deferred, 0);
+            let ack = fresh
+                .complete(
+                    id,
+                    Uuid::parse_str(&dispatch).unwrap(),
+                    &roxi_agent::jobs::read::wire(&receipt).unwrap(),
+                )
+                .await
+                .unwrap();
             assert!(ack.duplicate);
             supervisor.shutdown().await.unwrap();
             drop(supervisor);
-            assert_eq!(history(&id_text).await?,"created,claimed,succeeded");
+            assert_eq!(history(&id_text).await?, "created,claimed,succeeded");
         }
-        let journal = Journal::open(&profile_dir,profile).await.unwrap();
-        assert_eq!(journal.receipt(identity).await.unwrap(),Some(receipt.clone()));
-        assert_eq!(journal.audit(identity).await.unwrap(),local_history);
+        let journal = Journal::open(&profile_dir, profile).await.unwrap();
+        assert_eq!(journal.receipt(identity).await.unwrap(), Some(receipt.clone()));
+        assert_eq!(journal.audit(identity).await.unwrap(), local_history);
         assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
         journal.close().await;
-        assert_eq!(db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap(),dispatch);
-        let hub = get_project_job::result(actor.id,org,project,&id_text).await?.receipt.unwrap();
-        assert_eq!(hub.stdout,receipt.stdout);
-        assert_eq!(hub.stderr,receipt.stderr);
-        assert_eq!(hub.exit_code,0);
-        println!("PASS: {phase}; original native read receipt survives changed source, two reconciliations, duplicate ACK only");
+        assert_eq!(
+            db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)")
+                .scalar::<String>()
+                .await?
+                .unwrap(),
+            dispatch
+        );
+        let hub = get_project_job::result(actor.id, org, project, &id_text)
+            .await?
+            .receipt
+            .unwrap();
+        assert_eq!(hub.stdout, receipt.stdout);
+        assert_eq!(hub.stderr, receipt.stderr);
+        assert_eq!(hub.exit_code, 0);
+        println!(
+            "PASS: {phase}; original native read receipt survives changed source, two reconciliations, duplicate ACK only"
+        );
     }
-    manage_grant::set(actor.id,org,project,binding,&actor.id.to_string(),"write").await?;
-    for phase in ["mutation_authorize_uncommitted","mutation_authorize_committed","mutation_completion_uncommitted","mutation_completion_committed"] {
+    manage_grant::set(actor.id, org, project, binding, &actor.id.to_string(), "write").await?;
+    for phase in [
+        "mutation_authorize_uncommitted",
+        "mutation_authorize_committed",
+        "mutation_completion_uncommitted",
+        "mutation_completion_committed",
+    ] {
         let complete = phase.starts_with("mutation_completion");
         let committed = phase.ends_with("_committed");
         let authorized = complete || committed;
         let server_completed = complete && committed;
-        let expected = if server_completed {"succeeded"} else {"claimed"};
+        let expected = if server_completed { "succeeded" } else { "claimed" };
         let name = format!("ipc-{phase}.txt");
         let path = root.join(&name);
         let content = format!("durable native write {phase}");
-        let owner = LocalMutationOwner::new(Store::open(state).unwrap(),binary).unwrap();
+        let owner = LocalMutationOwner::new(Store::open(state).unwrap(), binary).unwrap();
         let mut session = mutation_session(owner.store()).await;
-        let id = submit(Operation::WriteFile{path:name,expected_revision:None,content:content.clone()}).await?;
+        let id = submit(Operation::WriteFile {
+            path: name,
+            expected_revision: None,
+            content: content.clone(),
+        })
+        .await?;
         let id_text = id.to_string();
         let offer = session.offer(id).await.unwrap();
         let identity = offer.identity();
-        integrated_runtime::arm_authority_boundary(phase,id);
-        let (r,()) = tokio::join!(
-            Box::pin(owner.execute_managed(session,offer,root,Arc::new(MutationControl::default()))),
-            integrated_runtime::crash_authority_boundary(phase,id)
+        integrated_runtime::arm_authority_boundary(phase, id);
+        let (r, ()) = tokio::join!(
+            Box::pin(owner.execute_managed(session, offer, root, Arc::new(MutationControl::default()))),
+            integrated_runtime::crash_authority_boundary(phase, id)
         );
-        assert!(matches!(r,Err(roxi_agent::Error::MutationOutcomeUnknown)),"{phase}: {r:?}");
+        assert!(
+            matches!(r, Err(roxi_agent::Error::MutationOutcomeUnknown)),
+            "{phase}: {r:?}"
+        );
         db::transaction(async |tx| {
             assert_eq!(db::query!(tx,"SELECT state={expected} AND (receipt IS NOT NULL)={server_completed} AND (mutation_commit_at IS NOT NULL)={authorized} FROM remote_job_intents WHERE id=CAST({id_text} AS uuid) FOR UPDATE").scalar::<bool>().await?,Some(true));
             Ok(())
         }).await?;
-        let expected_history = if server_completed {"created,claimed,mutation_commit_authorized,succeeded"} else if authorized {"created,claimed,mutation_commit_authorized"} else {"created,claimed"};
-        assert_eq!(history(&id_text).await?,expected_history);
-        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<String>().await?.unwrap();
-        let journal = Journal::open_mutation(&profile_dir,profile).await.unwrap();
+        let expected_history = if server_completed {
+            "created,claimed,mutation_commit_authorized,succeeded"
+        } else if authorized {
+            "created,claimed,mutation_commit_authorized"
+        } else {
+            "created,claimed"
+        };
+        assert_eq!(history(&id_text).await?, expected_history);
+        let dispatch = db::query!("SELECT dispatch_id::text FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)")
+            .scalar::<String>()
+            .await?
+            .unwrap();
+        let journal = Journal::open_mutation(&profile_dir, profile).await.unwrap();
         let receipt = journal.receipt(identity).await.unwrap();
         let local_history = journal.audit(identity).await.unwrap();
         let inode = if complete {
-            assert_eq!(std::fs::read_to_string(&path).unwrap(),content);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), content);
             let r = receipt.as_ref().expect("durable native mutation receipt");
-            assert_eq!(r.state,TerminalState::Succeeded);
+            assert_eq!(r.state, TerminalState::Succeeded);
             let pending = journal.unreconciled_receipts().await.unwrap();
-            assert_eq!(pending.len(),1);
-            assert_eq!(pending[0].identity,identity);
-            assert_eq!(&pending[0].receipt,r);
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].identity, identity);
+            assert_eq!(&pending[0].receipt, r);
             let inode = std::fs::metadata(&path).unwrap().ino();
             // The original file is deliberately edited after receipt. A
             // replay of the native operation would not preserve these bytes.
-            std::fs::write(&path,"independent subsequent edit").unwrap();
+            std::fs::write(&path, "independent subsequent edit").unwrap();
             Some(inode)
         } else {
             assert!(!path.exists());
@@ -7711,60 +8107,98 @@ async fn ipc_file_transaction_fixture(
         };
         journal.close().await;
         integrated_runtime::restart_authority().await;
-        let terminal = if complete {"succeeded"} else {"unknown"};
+        let terminal = if complete { "succeeded" } else { "unknown" };
         for _ in 0..2 {
-            owner.reconcile_managed(mutation_session(owner.store()).await,id).await.unwrap();
+            owner
+                .reconcile_managed(mutation_session(owner.store()).await, id)
+                .await
+                .unwrap();
             assert_eq!(db::query!("SELECT state={terminal} AND dispatch_id=CAST({dispatch} AS uuid) AND (mutation_commit_at IS NOT NULL)={authorized} AND (receipt IS NOT NULL)={complete} FROM remote_job_intents WHERE id=CAST({id_text} AS uuid)").scalar::<bool>().await?,Some(true));
-            if let Some(inode)=inode {
-                assert_eq!(std::fs::metadata(&path).unwrap().ino(),inode);
-                assert_eq!(std::fs::read_to_string(&path).unwrap(),"independent subsequent edit");
-            } else {assert!(!path.exists());}
+            if let Some(inode) = inode {
+                assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), "independent subsequent edit");
+            } else {
+                assert!(!path.exists());
+            }
         }
-        let final_history = if complete {"created,claimed,mutation_commit_authorized,succeeded"} else if authorized {"created,claimed,mutation_commit_authorized,unknown"} else {"created,claimed,unknown"};
-        assert_eq!(history(&id_text).await?,final_history);
-        let journal = Journal::open_mutation(&profile_dir,profile).await.unwrap();
-        assert_eq!(journal.receipt(identity).await.unwrap(),receipt);
-        assert_eq!(journal.audit(identity).await.unwrap(),local_history);
+        let final_history = if complete {
+            "created,claimed,mutation_commit_authorized,succeeded"
+        } else if authorized {
+            "created,claimed,mutation_commit_authorized,unknown"
+        } else {
+            "created,claimed,unknown"
+        };
+        assert_eq!(history(&id_text).await?, final_history);
+        let journal = Journal::open_mutation(&profile_dir, profile).await.unwrap();
+        assert_eq!(journal.receipt(identity).await.unwrap(), receipt);
+        assert_eq!(journal.audit(identity).await.unwrap(), local_history);
         assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
         journal.close().await;
-        let pool = sqlx::SqlitePool::connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(profile_dir.join("mutation-journal.sqlite")).read_only(true)).await.unwrap();
-        let staged:i64 = sqlx::query_scalar("SELECT count(*) FROM mutation_staging WHERE job_id=?").bind(&id_text).fetch_one(&pool).await.unwrap();
-        assert_eq!(staged,0);
+        let pool = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(profile_dir.join("mutation-journal.sqlite"))
+                .read_only(true),
+        )
+        .await
+        .unwrap();
+        let staged: i64 = sqlx::query_scalar("SELECT count(*) FROM mutation_staging WHERE job_id=?")
+            .bind(&id_text)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(staged, 0);
         pool.close().await;
-        assert!(std::fs::read_dir(root).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".roxi-edit-")));
-        let hub = get_project_job::result(actor.id,org,project,&id_text).await?;
-        if let Some(r)=receipt {
-            let remote=hub.receipt.unwrap();
-            assert_eq!(remote.stdout,r.stdout);
-            assert_eq!(remote.stderr,r.stderr);
-            assert_eq!(remote.exit_code,0);
-        } else {assert!(hub.receipt.is_none());}
-        println!("PASS: {phase}; exact authorization/receipt state, twice reconciled original dispatch, no filesystem replay or staging leak");
+        assert!(
+            std::fs::read_dir(root).unwrap().all(|e| !e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".roxi-edit-"))
+        );
+        let hub = get_project_job::result(actor.id, org, project, &id_text).await?;
+        if let Some(r) = receipt {
+            let remote = hub.receipt.unwrap();
+            assert_eq!(remote.stdout, r.stdout);
+            assert_eq!(remote.stderr, r.stderr);
+            assert_eq!(remote.exit_code, 0);
+        } else {
+            assert!(hub.receipt.is_none());
+        }
+        println!(
+            "PASS: {phase}; exact authorization/receipt state, twice reconciled original dispatch, no filesystem replay or staging leak"
+        );
     }
     // A committed claim whose ACK never arrived is not a new pending job.
     // Wait for the actual lease window; do not rewrite any clock or lease.
-    let deadline = tokio::time::Instant::now()+Duration::from_secs(125);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(125);
     loop {
         let mut all_expired = true;
-        for (id,_) in &lost_claims {
+        for (id, _) in &lost_claims {
             // The live Scheduler may already have expired this lease.
             all_expired &= db::query!("SELECT state IN ('claimed','unknown') AND lease_expires_at<=clock_timestamp() FROM remote_job_intents WHERE id=CAST({id} AS uuid)").scalar::<bool>().await?==Some(true);
         }
-        if all_expired {break;}
-        assert!(tokio::time::Instant::now()<deadline,"claim lease expiration deadline");
+        if all_expired {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "claim lease expiration deadline"
+        );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    integrated_runtime::cli("roxi_qa_scheduler",&["roxi:expire-read-leases"]).await;
-    for (id,dispatch) in lost_claims {
+    integrated_runtime::cli("roxi_qa_scheduler", &["roxi:expire-read-leases"]).await;
+    for (id, dispatch) in lost_claims {
         assert_eq!(db::query!("SELECT state='unknown' AND dispatch_id=CAST({dispatch} AS uuid) AND receipt IS NULL AND mutation_commit_at IS NULL FROM remote_job_intents WHERE id=CAST({id} AS uuid)").scalar::<bool>().await?,Some(true));
-        assert_eq!(history(&id).await?,"created,claimed,unknown");
+        assert_eq!(history(&id).await?, "created,claimed,unknown");
     }
     for id in pending_claims {
         assert_eq!(db::query!("SELECT state='pending_approval' AND dispatch_id IS NULL AND receipt IS NULL FROM remote_job_intents WHERE id=CAST({id} AS uuid)").scalar::<bool>().await?,Some(true));
-        assert_eq!(history(&id).await?,"created");
+        assert_eq!(history(&id).await?, "created");
     }
-    assert_eq!(request_quota::own_usage(actor.id,org).await?.used,before+10);
-    println!("PASS: natural lost-claim lease expiry via restricted Scheduler, rollback claims stay pending, exactly ten logical requests");
+    assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 10);
+    println!(
+        "PASS: natural lost-claim lease expiry via restricted Scheduler, rollback claims stay pending, exactly ten logical requests"
+    );
     Ok(())
 }
 
@@ -7795,21 +8229,37 @@ async fn ipc_drain_release_fixture(
     let client = local_mcp::register_public_client(
         "Active job drain and archived IPC release",
         &["http://127.0.0.1:49191/callback".into()],
-    ).await?;
+    )
+    .await?;
     let token = integrated_runtime::authorize_fixture(&actor.email, &client).await;
-    let input = |hold: bool| json!({
-        "organization_id":org,"project":project,"machine":"app","workspace":workspace,
-        "request_id":Uuid::new_v4().to_string(),
-        "recipe":if hold {"workspace_probe_hold_v1"} else {"workspace_probe_v1"},
-        "cwd":".","runtime_ms":if hold {8000} else {1000},"output_limit_bytes":4096
-    });
+    let input = |hold: bool| {
+        json!({
+            "organization_id":org,"project":project,"machine":"app","workspace":workspace,
+            "request_id":Uuid::new_v4().to_string(),
+            "recipe":if hold {"workspace_probe_hold_v1"} else {"workspace_probe_v1"},
+            "cwd":".","runtime_ms":if hold {8000} else {1000},"output_limit_bytes":4096
+        })
+    };
     let submit = async |hold: bool| {
         let response = integrated_runtime::rpc(&token, "start_process", input(hold)).await;
-        assert_eq!(response["result"]["structuredContent"]["intent"]["state"], "pending_approval", "{response}");
-        Uuid::parse_str(response["result"]["structuredContent"]["intent"]["id"].as_str().unwrap()).unwrap()
+        assert_eq!(
+            response["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+            "{response}"
+        );
+        Uuid::parse_str(
+            response["result"]["structuredContent"]["intent"]["id"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
     };
     let set_accepting = async |accepting: bool| -> laravel::Result<()> {
-        assert_eq!(db::query!("UPDATE roxi_qa_drain.admission SET accepting={accepting} WHERE singleton").update().await?, 1);
+        assert_eq!(
+            db::query!("UPDATE roxi_qa_drain.admission SET accepting={accepting} WHERE singleton")
+                .update()
+                .await?,
+            1
+        );
         Ok(())
     };
     let snapshot = async || -> laravel::Result<String> {
@@ -7837,10 +8287,18 @@ async fn ipc_drain_release_fixture(
         let denied = integrated_runtime::rpc(&token, "start_process", input(false)).await;
         assert_eq!(denied["result"]["isError"], true, "{denied}");
         assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 2);
-        let continued = integrated_runtime::rpc(&token, "interact_process", json!({
-            "organization_id":org,"project_id":project,"job_id":active,"interaction":"continue"
-        })).await;
-        assert_eq!(continued["result"]["structuredContent"]["process_control_request"], "continue", "{continued}");
+        let continued = integrated_runtime::rpc(
+            &token,
+            "interact_process",
+            json!({
+                "organization_id":org,"project_id":project,"job_id":active,"interaction":"continue"
+            }),
+        )
+        .await;
+        assert_eq!(
+            continued["result"]["structuredContent"]["process_control_request"], "continue",
+            "{continued}"
+        );
         println!("PASS: active worker blocks replacement; new intent rejected while drain permits existing control");
         Ok::<_, laravel::Error>(())
     };
@@ -7852,11 +8310,21 @@ async fn ipc_drain_release_fixture(
     let active_receipt = result.unwrap();
     assert_eq!(active_receipt.state, TerminalState::Succeeded);
     assert_eq!(active_receipt.stdout, "workspace_probe_v1: ready\n");
-    let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
-    assert_eq!(journal.receipt(active_identity).await.unwrap(), Some(active_receipt.clone()));
+    let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+        .await
+        .unwrap();
+    assert_eq!(
+        journal.receipt(active_identity).await.unwrap(),
+        Some(active_receipt.clone())
+    );
     assert!(journal.unreconciled_receipts().await.unwrap().is_empty());
     journal.close().await;
-    assert_eq!(db::query!("SELECT count(*) FROM remote_job_intents WHERE state='claimed'").scalar::<i64>().await?, Some(0));
+    assert_eq!(
+        db::query!("SELECT count(*) FROM remote_job_intents WHERE state='claimed'")
+            .scalar::<i64>()
+            .await?,
+        Some(0)
+    );
     // A previously admitted intent cannot claim after the fence is closed.
     wait_prepared_fixture_challenge_capacity(&device).await?;
     let mut blocked = ManagedProcessSession::open_local(owner.store(), profile).await.unwrap();
@@ -7883,7 +8351,10 @@ async fn ipc_drain_release_fixture(
     let mut session = ManagedProcessSession::open_local(owner.store(), profile).await.unwrap();
     let offer = session.offer(pending).await.unwrap();
     let pending_identity = offer.identity();
-    let receipt = owner.execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| Ok(())).await.unwrap();
+    let receipt = owner
+        .execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| Ok(()))
+        .await
+        .unwrap();
     assert_eq!(receipt.state, TerminalState::Succeeded);
     println!("PASS: current Gateway + archived Authority completed previously fenced job");
     set_accepting(false).await?;
@@ -7904,7 +8375,10 @@ async fn ipc_drain_release_fixture(
     let third = submit(false).await;
     let offer = session.offer(third).await.unwrap();
     let third_identity = offer.identity();
-    let third_receipt = owner.execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| Ok(())).await.unwrap();
+    let third_receipt = owner
+        .execute_managed(session, offer, root, Arc::new(ProcessControl::default()), |_| Ok(()))
+        .await
+        .unwrap();
     assert_eq!(third_receipt.state, TerminalState::Succeeded);
     println!("PASS: archived Gateway + current Authority completed new native job");
     set_accepting(false).await?;
@@ -7914,19 +8388,39 @@ async fn ipc_drain_release_fixture(
     let fresh = ManagedProcessSession::open_local(owner.store(), profile).await.unwrap();
     owner.reconcile_managed(fresh, third).await.unwrap();
     assert_eq!(snapshot().await?, before_switch);
-    let journal = Journal::open_process(&owner.store().profile_dir(profile), profile).await.unwrap();
-    for (identity, expected) in [(active_identity, active_receipt), (pending_identity, receipt), (third_identity, third_receipt)] {
+    let journal = Journal::open_process(&owner.store().profile_dir(profile), profile)
+        .await
+        .unwrap();
+    for (identity, expected) in [
+        (active_identity, active_receipt),
+        (pending_identity, receipt),
+        (third_identity, third_receipt),
+    ] {
         assert_eq!(journal.receipt(identity).await.unwrap(), Some(expected.clone()));
         let local = journal.audit(identity).await.unwrap();
-        assert_eq!(local.iter().map(|(_,e,_)|e.as_str()).collect::<Vec<_>>(), ["accepted","running","succeeded"]);
+        assert_eq!(
+            local.iter().map(|(_, e, _)| e.as_str()).collect::<Vec<_>>(),
+            ["accepted", "running", "succeeded"]
+        );
         let id = identity.id.to_string();
-        let events = db::query!("SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id} AS uuid)").scalar::<String>().await?.unwrap();
-        assert_eq!(events, if identity == active_identity {
-            "created,claimed,process_authorized,process_continue_requested,succeeded"
-        } else {
-            "created,claimed,process_authorized,succeeded"
-        });
-        let hub = app::domains::jobs::actions::get_project_job::result(actor.id, org, project, &id).await?.receipt.unwrap();
+        let events = db::query!(
+            "SELECT string_agg(event,',' ORDER BY seq) FROM remote_job_intent_events WHERE intent_id=CAST({id} AS uuid)"
+        )
+        .scalar::<String>()
+        .await?
+        .unwrap();
+        assert_eq!(
+            events,
+            if identity == active_identity {
+                "created,claimed,process_authorized,process_continue_requested,succeeded"
+            } else {
+                "created,claimed,process_authorized,succeeded"
+            }
+        );
+        let hub = app::domains::jobs::actions::get_project_job::result(actor.id, org, project, &id)
+            .await?
+            .receipt
+            .unwrap();
         assert_eq!(hub.stdout, expected.stdout);
         assert_eq!(hub.stderr, expected.stderr);
         assert_eq!(hub.exit_code, expected.exit_code.unwrap());
@@ -7935,7 +8429,9 @@ async fn ipc_drain_release_fixture(
     journal.close().await;
     assert_eq!(request_quota::own_usage(actor.id, org).await?.used, before + 3);
     set_accepting(true).await?;
-    println!("PASS: drained binary downgrade/upgrade, both mixed-release directions, exact history/receipt/quota and no execution replay");
+    println!(
+        "PASS: drained binary downgrade/upgrade, both mixed-release directions, exact history/receipt/quota and no execution replay"
+    );
     Ok(())
 }
 
@@ -8017,6 +8513,8 @@ async fn process_mixed_fixture(
         } else {
             Operation::ReadFile {
                 path: "read.txt".into(),
+                offset: None,
+                length: None,
             }
         },
     )

@@ -15,7 +15,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str) -> laravel::Result<
             tx,
             "SELECT j.id::text AS job_id,
                 CASE
-                    WHEN j.operation->>'kind' IN ('read_file','search_files','list_directory') THEN 'read'
+                    WHEN j.operation->>'kind' IN ('read_file','read_multiple_files','get_file_info','search_files','list_directory') THEN 'read'
                     WHEN j.operation->>'kind' IN ('write_file','edit_file','create_directory','move') THEN 'mutation'
                     ELSE 'process'
                 END AS lane,
@@ -39,7 +39,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str) -> laravel::Result<
               AND u.email_verified_at IS NOT NULL
               AND d.revoked_at IS NULL
               AND (
-                (j.operation->>'kind' IN ('read_file','search_files','list_directory'))
+                (j.operation->>'kind' IN ('read_file','read_multiple_files','get_file_info','search_files','list_directory'))
                 OR (j.operation->>'kind' IN ('write_file','edit_file','create_directory','move')
                     AND g.capability='write' AND m.role IN ('owner','developer')
                     AND mc.environment IN ('development','testing')

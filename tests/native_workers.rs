@@ -98,6 +98,8 @@ async fn expire_read_leases_job_fences_expired_leases_idempotently(_app: Applica
             request_id: Uuid::new_v4().to_string(),
             operation: Operation::ReadFile {
                 path: "README.md".into(),
+                offset: None,
+                length: None,
             },
         },
     )
@@ -153,6 +155,8 @@ async fn prune_observations_job_respects_retention_and_preserves_audit_events(
             request_id: Uuid::new_v4().to_string(),
             operation: Operation::ReadFile {
                 path: "Cargo.toml".into(),
+                offset: None,
+                length: None,
             },
         },
     )

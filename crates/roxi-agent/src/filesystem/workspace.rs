@@ -39,6 +39,47 @@ pub struct FilePage {
     pub bytes: usize,
     pub revision: String,
     pub content: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lines_returned: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+}
+#[derive(Debug, Serialize)]
+pub struct MultiFileEntry {
+    pub path: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct MultiFileReadResult {
+    pub files: Vec<MultiFileEntry>,
+    pub truncated: bool,
+}
+#[derive(Debug, Serialize)]
+pub struct FileInfo {
+    pub path: String,
+    pub kind: super::EntryKind,
+    pub bytes: u64,
+    pub mode: String,
+    pub modified_at_unix: i64,
+    pub changed_at_unix: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_utf8_text: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct SearchHit {
@@ -239,6 +280,228 @@ impl Workspace {
             bytes,
             revision,
             content,
+            total_lines: None,
+            start_line: None,
+            lines_returned: None,
+            has_more: None,
+        })
+    }
+    /// Bounded file read supporting optional 0-based line offset, positive line
+    /// count, or negative tail offset (reads last |offset| lines). Preserves the
+    /// full-file SHA-256 revision so follow-up edits remain revision-guarded.
+    pub fn read_range(&self, path: &str, offset: Option<i64>, length: Option<u32>) -> Result<FilePage> {
+        if offset.is_none() && length.is_none() {
+            return self.read(path);
+        }
+        if offset.is_some_and(|v| !(-100_000..=1_000_000).contains(&v))
+            || length.is_some_and(|v| !(1..=10_000).contains(&v))
+        {
+            return Err(Error::Invalid);
+        }
+        let page = self.read(path)?;
+        let lines: Vec<&str> = page.content.lines().collect();
+        let total_lines = lines.len();
+        let (start, end) = match offset {
+            Some(neg) if neg < 0 => {
+                let tail = neg.unsigned_abs() as usize;
+                (total_lines.saturating_sub(tail), total_lines)
+            }
+            _ => {
+                let start = (offset.unwrap_or(0).max(0) as usize).min(total_lines);
+                let end = match length {
+                    Some(len) => start.saturating_add(len as usize).min(total_lines),
+                    None => total_lines,
+                };
+                (start, end)
+            }
+        };
+        let slice = &lines[start..end];
+        let content = slice.join("\n");
+        Ok(FilePage {
+            path: page.path,
+            bytes: page.bytes,
+            revision: page.revision,
+            content,
+            total_lines: Some(total_lines),
+            start_line: Some(start),
+            lines_returned: Some(slice.len()),
+            has_more: Some(end < total_lines),
+        })
+    }
+    /// Bounded batch read of up to 16 workspace-relative files. Individual file
+    /// errors are reported per entry instead of aborting the batch.
+    pub fn read_multiple(&self, paths: &[String]) -> Result<MultiFileReadResult> {
+        const MAX_MULTI_FILES: usize = 16;
+        const MAX_MULTI_CONTENT_BYTES: usize = 48 * 1024;
+        if paths.is_empty() || paths.len() > MAX_MULTI_FILES {
+            return Err(Error::Invalid);
+        }
+        let mut files = Vec::with_capacity(paths.len());
+        let mut used_bytes = 0usize;
+        let mut truncated = false;
+        for path in paths {
+            if used_bytes >= MAX_MULTI_CONTENT_BYTES {
+                truncated = true;
+                break;
+            }
+            match self.read(path) {
+                Ok(page) => {
+                    if page.content.len() > MAX_MULTI_CONTENT_BYTES {
+                        truncated = true;
+                        files.push(MultiFileEntry {
+                            path: path.clone(),
+                            ok: false,
+                            bytes: Some(page.bytes),
+                            revision: Some(page.revision),
+                            content: None,
+                            error: Some("exceeds_batch_limit".into()),
+                        });
+                        continue;
+                    }
+                    if used_bytes + page.content.len() > MAX_MULTI_CONTENT_BYTES && !files.is_empty() {
+                        truncated = true;
+                        break;
+                    }
+                    used_bytes += page.content.len();
+                    files.push(MultiFileEntry {
+                        path: page.path,
+                        ok: true,
+                        bytes: Some(page.bytes),
+                        revision: Some(page.revision),
+                        content: Some(page.content),
+                        error: None,
+                    });
+                }
+                Err(err) => {
+                    let reason = match err {
+                        Error::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::NotFound => "not_found",
+                        Error::Capacity => "too_large",
+                        Error::Conflict => "conflict",
+                        Error::Invalid => "invalid_file",
+                        _ => "read_failed",
+                    };
+                    files.push(MultiFileEntry {
+                        path: path.clone(),
+                        ok: false,
+                        bytes: None,
+                        revision: None,
+                        content: None,
+                        error: Some(reason.into()),
+                    });
+                }
+            }
+        }
+        Ok(MultiFileReadResult { files, truncated })
+    }
+    /// Bounded metadata inspection for a workspace-relative file or directory.
+    /// Regular files within MAX_FILE also report SHA-256 revision and UTF-8 line count.
+    pub fn file_info(&self, path: &str) -> Result<FileInfo> {
+        let root_dev = self.root.metadata()?.dev();
+        if path == "." {
+            let m = self.root.metadata()?;
+            return Ok(FileInfo {
+                path: ".".into(),
+                kind: super::EntryKind::Directory,
+                bytes: m.len(),
+                mode: format!("{:04o}", m.mode() & 0o7777),
+                modified_at_unix: m.mtime(),
+                changed_at_unix: m.ctime(),
+                is_utf8_text: None,
+                line_count: None,
+                revision: None,
+            });
+        }
+        if !super::directory::valid_path(path) {
+            return Err(Error::Invalid);
+        }
+        let name = CString::new(Path::new(path).as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
+        let how = OpenHow {
+            flags: (libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW) as u64,
+            mode: 0,
+            resolve: NO_XDEV | NO_MAGICLINKS | NO_SYMLINKS | BENEATH,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.root.as_raw_fd(),
+                name.as_ptr(),
+                &how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENOSYS) {
+                return Err(Error::Isolation);
+            }
+            return Err(e.into());
+        }
+        let f = unsafe { File::from_raw_fd(fd as i32) };
+        let m = f.metadata()?;
+        if m.dev() != root_dev || m.file_type().is_symlink() {
+            return Err(Error::Invalid);
+        }
+        if m.is_dir() {
+            return Ok(FileInfo {
+                path: path.into(),
+                kind: super::EntryKind::Directory,
+                bytes: m.len(),
+                mode: format!("{:04o}", m.mode() & 0o7777),
+                modified_at_unix: m.mtime(),
+                changed_at_unix: m.ctime(),
+                is_utf8_text: None,
+                line_count: None,
+                revision: None,
+            });
+        }
+        if !m.is_file() || m.nlink() != 1 {
+            return Err(Error::Invalid);
+        }
+        let mut is_utf8_text = None;
+        let mut line_count = None;
+        let mut revision = None;
+        if m.len() <= MAX_FILE as u64 {
+            let readable = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(format!("/proc/self/fd/{}", f.as_raw_fd()))?;
+            let reopened = readable.metadata()?;
+            if !reopened.is_file() || reopened.ino() != m.ino() || reopened.dev() != m.dev() || reopened.nlink() != 1 {
+                return Err(Error::Conflict);
+            }
+            let mut data = Vec::new();
+            (&readable).take(MAX_FILE as u64 + 1).read_to_end(&mut data)?;
+            let after = readable.metadata()?;
+            if data.len() <= MAX_FILE
+                && reopened.len() == after.len()
+                && reopened.mtime() == after.mtime()
+                && reopened.mtime_nsec() == after.mtime_nsec()
+                && reopened.ctime() == after.ctime()
+                && reopened.ctime_nsec() == after.ctime_nsec()
+                && after.nlink() == 1
+            {
+                revision = Some(hex::encode(ring::digest::digest(&ring::digest::SHA256, &data)));
+                match std::str::from_utf8(&data) {
+                    Ok(text) => {
+                        is_utf8_text = Some(true);
+                        line_count = Some(text.lines().count());
+                    }
+                    Err(_) => {
+                        is_utf8_text = Some(false);
+                    }
+                }
+            }
+        }
+        Ok(FileInfo {
+            path: path.into(),
+            kind: super::EntryKind::File,
+            bytes: m.len(),
+            mode: format!("{:04o}", m.mode() & 0o7777),
+            modified_at_unix: m.mtime(),
+            changed_at_unix: m.ctime(),
+            is_utf8_text,
+            line_count,
+            revision,
         })
     }
     /// Bounded literal search over explicitly listed files; no recursive walk or external commands.
