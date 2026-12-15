@@ -80,8 +80,17 @@ impl ProcessOffer {
             }
         )
     }
+    pub fn verify(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::StartProcess {
+                recipe: super::process::ProcessRecipe::VerifyV1,
+                ..
+            }
+        )
+    }
     pub fn streaming_freeform(&self) -> bool {
-        self.executable() || self.owner_shell()
+        self.executable() || self.owner_shell() || self.verify()
     }
     pub fn expected_streams(&self) -> laravel::Result<(&'static str, &'static str, bool)> {
         let Operation::StartProcess {

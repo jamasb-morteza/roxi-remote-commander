@@ -181,6 +181,7 @@ async fn production_gate_is_fail_closed_by_default_and_opens_on_explicit_opt_in(
             assert!(!closed_ctx.supported_intent_operations.contains(&"list_directory"));
             assert!(!closed_ctx.supported_intent_operations.contains(&"read_multiple_files"));
             assert!(!closed_ctx.supported_intent_operations.contains(&"get_file_info"));
+            assert!(!closed_ctx.supported_intent_operations.contains(&"get_repo_brief"));
             let binding = closed_ctx.machines[0].workspaces[0].binding_id.clone();
             let err = manage_grant::set(user.id, &org, &project, &binding, &user.id.to_string(), "write")
                 .await
@@ -221,6 +222,7 @@ async fn production_gate_is_fail_closed_by_default_and_opens_on_explicit_opt_in(
         assert!(ctx.supported_intent_operations.contains(&"list_directory"));
         assert!(ctx.supported_intent_operations.contains(&"read_multiple_files"));
         assert!(ctx.supported_intent_operations.contains(&"get_file_info"));
+        assert!(ctx.supported_intent_operations.contains(&"get_repo_brief"));
         let binding_id = ctx.machines[0].workspaces[0].binding_id.clone();
         manage_grant::set(user.id, &org, &project, &binding_id, &user.id.to_string(), "write").await?;
 
@@ -303,12 +305,15 @@ async fn production_gate_is_fail_closed_by_default_and_opens_on_explicit_opt_in(
             "read_file",
             "read_multiple_files",
             "get_file_info",
+            "get_repo_brief",
             "list_directory",
             "write_file",
             "edit_file",
+            "apply_batch_edits",
             "start_process",
             "read_process_output",
             "kill_process",
+            "run_verify",
         ] {
             assert!(names.contains(&expected), "missing tool {expected} in {names:?}");
         }

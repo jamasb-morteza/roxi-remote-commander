@@ -170,6 +170,17 @@ struct FileInfoInput {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RepoBriefInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    path: Option<String>,
+    max_depth: Option<u8>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SearchInput {
     organization_id: String,
     project: String,
@@ -394,6 +405,38 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     );
     ::mcp::register(
         submit_base(
+            "get_repo_brief",
+            "Submit a single-call workspace overview returning detected stack/manifests, compact directory tree, README excerpt, and git branch/HEAD commit without invoking a shell. Local consent required. Poll get_job_result.",
+        )
+        .optional_text("path", "Relative subdirectory or '.' for workspace root (default: '.')")
+        .argument(
+            "max_depth",
+            json!({"type":"integer","minimum":1,"maximum":3,"description":"Directory tree depth (1-3, default: 2)"}),
+            false,
+        )
+        .handle_with(|i: RepoBriefInput| async move {
+            scoped("jobs.submit", async |p| {
+                create_project_intent::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project,
+                    TargetSelector {
+                        machine: i.machine,
+                        workspace: i.workspace,
+                    },
+                    i.request_id,
+                    Operation::GetRepoBrief {
+                        path: i.path.unwrap_or_else(|| ".".into()),
+                        max_depth: i.max_depth,
+                    },
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        submit_base(
             "start_search",
             "Submit bounded recursive file or content search in relative paths (files or directories, including '.'). Supports search_type ('content'|'files'), ignore_case, file_pattern globs, max_results, and offset pagination. Local Runner consent required. Poll get_job_result.",
         )
@@ -523,6 +566,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         "read_file",
         "read_multiple_files",
         "get_file_info",
+        "get_repo_brief",
         "list_directory",
         "start_search",
         "get_job_status",
@@ -533,6 +577,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         tools.extend([
             "write_file",
             "edit_file",
+            "apply_batch_edits",
             "create_directory",
             "move",
             "start_process",
@@ -540,7 +585,12 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "read_process_output",
         ]);
         if local_interaction {
-            tools.extend(["interact_process", "interact_with_process", "kill_process"]);
+            tools.extend([
+                "interact_process",
+                "interact_with_process",
+                "kill_process",
+                "run_verify",
+            ]);
         }
     }
     ::mcp::endpoint(::mcp::Endpoint::new("projects")

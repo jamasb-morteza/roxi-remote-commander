@@ -572,6 +572,7 @@ async fn run() -> Result<()> {
                 output_limit_bytes: output_limit.parse().map_err(|_| Error::Invalid)?,
                 executable: None,
                 shell_command: None,
+                verify: None,
             };
             let owner = LocalProcessOwner::new(Store::open(Path::new(dir))?, &std::env::current_exe()?)?;
             let control = Arc::new(ProcessControl::default());

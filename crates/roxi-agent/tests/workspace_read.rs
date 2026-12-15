@@ -553,3 +553,103 @@ fn write_append_and_recursive_create_directory_are_revision_guarded_and_idempote
         Err(Error::Conflict)
     ));
 }
+
+#[test]
+fn repo_brief_detects_stack_tree_git_and_readme_without_shell() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("repo");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("node_modules/ignored")).unwrap();
+    fs::create_dir_all(root.join(".git/refs/heads")).unwrap();
+    fs::write(root.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(root.join("tsconfig.json"), "{}").unwrap();
+    fs::write(root.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(root.join("README.md"), "# Demo Repo\nLine two\n").unwrap();
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(
+        root.join(".git/refs/heads/main"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )
+    .unwrap();
+    fs::write(root.join("node_modules/ignored/x.js"), "ignored").unwrap();
+
+    let ws = Workspace::open(&root).unwrap();
+    let brief = ws.repo_brief(".", 2).unwrap();
+    assert!(brief.stack.contains(&"rust".to_string()));
+    assert!(brief.stack.contains(&"typescript".to_string()));
+    assert!(brief.manifests.contains(&"Cargo.toml".to_string()));
+    assert!(brief.tree.contains(&"src/lib.rs".to_string()));
+    assert!(
+        !brief
+            .tree
+            .iter()
+            .any(|p| p.contains("node_modules") || p.contains(".git"))
+    );
+    let git = brief.git.expect("git brief");
+    assert_eq!(git.branch.as_deref(), Some("main"));
+    assert_eq!(git.head_commit.as_deref(), Some("0123456789ab"));
+    assert!(!git.detached);
+    assert!(brief.readme_excerpt.as_deref().unwrap().contains("# Demo Repo"));
+}
+
+#[test]
+fn apply_batch_edits_is_all_or_nothing_on_validation_and_supports_multi_file() {
+    use roxi_agent::{Error, filesystem::BatchEditSpec};
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let ws = Workspace::open(temp.path()).unwrap();
+    let a = ws.edit_local("a.txt", None, "alpha\nbeta\n").unwrap();
+    let b = ws.edit_local("b.txt", None, "one\none\n").unwrap();
+
+    // Second edit fails -> first file must remain untouched
+    let fail = ws.apply_batch_edits_local(&[
+        BatchEditSpec {
+            path: "a.txt".into(),
+            expected_revision: a.revision.clone(),
+            old_text: "alpha".into(),
+            new_text: "ALPHA".into(),
+            expected_replacements: None,
+        },
+        BatchEditSpec {
+            path: "b.txt".into(),
+            expected_revision: b.revision.clone(),
+            old_text: "missing".into(),
+            new_text: "TWO".into(),
+            expected_replacements: None,
+        },
+    ]);
+    assert!(matches!(fail, Err(Error::Conflict)));
+    assert_eq!(ws.read("a.txt").unwrap().content, "alpha\nbeta\n");
+
+    // Multiple sequential edits on a.txt + multi-replacement on b.txt succeed together
+    let receipt = ws
+        .apply_batch_edits_local(&[
+            BatchEditSpec {
+                path: "a.txt".into(),
+                expected_revision: a.revision.clone(),
+                old_text: "alpha".into(),
+                new_text: "ALPHA".into(),
+                expected_replacements: None,
+            },
+            BatchEditSpec {
+                path: "a.txt".into(),
+                expected_revision: a.revision.clone(),
+                old_text: "beta".into(),
+                new_text: "BETA".into(),
+                expected_replacements: None,
+            },
+            BatchEditSpec {
+                path: "b.txt".into(),
+                expected_revision: b.revision.clone(),
+                old_text: "one".into(),
+                new_text: "two".into(),
+                expected_replacements: Some(2),
+            },
+        ])
+        .unwrap();
+    assert_eq!(receipt.count, 3);
+    assert_eq!(receipt.edits.len(), 2);
+    assert_eq!(ws.read("a.txt").unwrap().content, "ALPHA\nBETA\n");
+    assert_eq!(ws.read("b.txt").unwrap().content, "two\ntwo\n");
+}

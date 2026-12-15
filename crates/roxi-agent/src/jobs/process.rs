@@ -24,6 +24,31 @@ pub enum ProcessRecipe {
     WorkspaceManifestCheckV1,
     WorkspaceExecutableV1,
     OwnerShellV1,
+    VerifyV1,
+}
+
+/// Structured cross-platform verifier contract for `run_verify` (`verify_v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifySpec {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+impl VerifySpec {
+    pub fn valid(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "auto" | "cargo_check" | "cargo_test" | "tsc" | "npm_test" | "pytest" | "go_test"
+        ) && self.target.as_deref().is_none_or(|t| {
+            !t.is_empty()
+                && t.len() <= 128
+                && !t.starts_with('-')
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@'))
+                && !t.contains("..")
+        })
+    }
 }
 
 /// Exact local image and executable contract; no shell expansion or host env.
@@ -98,6 +123,8 @@ pub enum ProcessRequest {
         executable: Option<ExecutableSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shell_command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify: Option<VerifySpec>,
     },
 }
 impl ProcessRequest {
@@ -148,8 +175,22 @@ impl ProcessRequest {
             _ => None,
         }
     }
+    pub(crate) fn verify(&self) -> Option<&VerifySpec> {
+        match self {
+            Self::StartProcess {
+                recipe: ProcessRecipe::VerifyV1,
+                verify,
+                ..
+            } => verify.as_ref(),
+            _ => None,
+        }
+    }
     pub(crate) fn durable_output(&self) -> bool {
-        self.dual_stream() || self.manifest_check() || self.executable().is_some() || self.shell_command().is_some()
+        self.dual_stream()
+            || self.manifest_check()
+            || self.executable().is_some()
+            || self.shell_command().is_some()
+            || self.verify().is_some()
     }
     pub(crate) fn parameters(&self) -> (&str, u32, u32) {
         match self {
@@ -167,10 +208,12 @@ impl ProcessRequest {
             recipe,
             executable,
             shell_command,
+            verify,
             ..
         } = self;
         if *recipe == ProcessRecipe::WorkspaceExecutableV1 {
             if shell_command.is_some()
+                || verify.is_some()
                 || cwd != "."
                 || !(1000..=30000).contains(&runtime)
                 || runtime % 1000 != 0
@@ -183,6 +226,7 @@ impl ProcessRequest {
         }
         if *recipe == ProcessRecipe::OwnerShellV1 {
             if executable.is_some()
+                || verify.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
                 || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
@@ -192,8 +236,21 @@ impl ProcessRequest {
             }
             return Ok(());
         }
+        if *recipe == ProcessRecipe::VerifyV1 {
+            if executable.is_some()
+                || shell_command.is_some()
+                || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
+                || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
+                || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
+                || !verify.as_ref().is_some_and(VerifySpec::valid)
+            {
+                return Err(Error::Invalid);
+            }
+            return Ok(());
+        }
         if executable.is_some()
             || shell_command.is_some()
+            || verify.is_some()
             || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
             || !(100..=8000).contains(&runtime)
             || !(1..=32768).contains(&output)

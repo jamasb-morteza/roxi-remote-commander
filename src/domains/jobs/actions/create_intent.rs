@@ -30,7 +30,8 @@ pub(crate) async fn execute_with_target(
         &input.operation,
         crate::domains::jobs::dto::intent::Operation::StartProcess {
             recipe: crate::domains::jobs::dto::process::ProcessRecipe::WorkspaceExecutableV1
-                | crate::domains::jobs::dto::process::ProcessRecipe::OwnerShellV1,
+                | crate::domains::jobs::dto::process::ProcessRecipe::OwnerShellV1
+                | crate::domains::jobs::dto::process::ProcessRecipe::VerifyV1,
             ..
         }
     ) {
@@ -59,6 +60,7 @@ pub(crate) async fn execute_with_target(
         crate::domains::jobs::dto::intent::Operation::ListDirectory { .. }
             | crate::domains::jobs::dto::intent::Operation::ReadMultipleFiles { .. }
             | crate::domains::jobs::dto::intent::Operation::GetFileInfo { .. }
+            | crate::domains::jobs::dto::intent::Operation::GetRepoBrief { .. }
     ) {
         laravel::abort_unless(crate::config::alpha_web::operations_enabled() && target.is_some(), 404)?;
     }

@@ -24,6 +24,11 @@ pub enum Operation {
     GetFileInfo {
         path: String,
     },
+    GetRepoBrief {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_depth: Option<u8>,
+    },
     ListDirectory {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,6 +127,9 @@ impl Offer {
             Operation::ReadMultipleFiles { paths }
                 if !paths.is_empty() && paths.len() <= 16 && paths.iter().all(|p| valid(p)) => {}
             Operation::GetFileInfo { path } if path == "." || crate::filesystem::valid_directory_path(path) => {}
+            Operation::GetRepoBrief { path, max_depth }
+                if (path == "." || crate::filesystem::valid_directory_path(path))
+                    && max_depth.is_none_or(|d| (1..=3).contains(&d)) => {}
             Operation::ListDirectory { path, depth }
                 if (path == "." || crate::filesystem::valid_directory_path(path))
                     && depth.is_none_or(|d| (1..=crate::filesystem::MAX_LIST_DEPTH).contains(&d)) => {}
@@ -255,6 +263,9 @@ pub(crate) fn execute_operation(operation: &Operation, workspace: &Workspace) ->
             .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
         Operation::GetFileInfo { path } => workspace
             .file_info(path)
+            .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
+        Operation::GetRepoBrief { path, max_depth } => workspace
+            .repo_brief(path, max_depth.unwrap_or(2))
             .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
         Operation::ListDirectory { path, depth } => workspace
             .list_directory_with_depth(path, depth.unwrap_or(1))

@@ -104,6 +104,37 @@ impl MutationOffer {
                 422,
             );
         }
+        if let Operation::ApplyBatchEdits { edits } = &self.operation {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Entry {
+                path: String,
+                bytes: usize,
+                revision: String,
+            }
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct BatchReceipt {
+                edits: Vec<Entry>,
+                count: usize,
+            }
+            let meta: BatchReceipt = serde_json::from_str(&receipt.stdout).map_err(|_| laravel::abort(422))?;
+            let expected_paths: std::collections::HashSet<&str> = edits.iter().map(|e| e.path.as_str()).collect();
+            return laravel::abort_unless(
+                meta.count == edits.len()
+                    && !meta.edits.is_empty()
+                    && meta.edits.len() <= expected_paths.len()
+                    && meta.edits.iter().all(|e| {
+                        expected_paths.contains(e.path.as_str())
+                            && e.bytes <= 1048576
+                            && e.revision.len() == 64
+                            && e.revision
+                                .bytes()
+                                .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+                    }),
+                422,
+            );
+        }
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Metadata {

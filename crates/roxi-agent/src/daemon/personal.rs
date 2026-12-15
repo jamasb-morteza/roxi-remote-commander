@@ -351,7 +351,7 @@ fn apply_workspace_mutation(root: &Path, op: &Mutation) -> Result<String> {
         Mutation::CreateDirectory {
             recursive: Some(true),
             ..
-        }
+        } | Mutation::ApplyBatchEdits { .. }
     ) {
         let receipt = op.apply_guarded(&ws_root, None, |_| Ok(()))?;
         return serde_json::to_string(&receipt).map_err(|_| Error::Invalid);
@@ -455,10 +455,13 @@ async fn execute_process(
         output_limit_bytes,
         ..
     } = &offer.operation;
-    let Some(shell_cmd) = offer.operation.shell_command() else {
-        return Ok(());
-    };
-    if !policy.allow_owner_shell {
+    let shell_cmd = offer.operation.shell_command().map(ToOwned::to_owned);
+    let verify_spec = offer.operation.verify().cloned();
+    if shell_cmd.is_some() {
+        if !policy.allow_owner_shell {
+            return Ok(());
+        }
+    } else if verify_spec.is_none() {
         return Ok(());
     }
 
@@ -479,11 +482,16 @@ async fn execute_process(
 
     let root = local_root.to_path_buf();
     let cwd_owned = cwd.clone();
-    let cmd_owned = shell_cmd.to_owned();
     let rt = *runtime_ms;
     let out_lim = *output_limit_bytes;
     let mut runner = tokio::spawn(async move {
-        owner_shell::run(&root, &cwd_owned, &cmd_owned, rt, out_lim, cancel_rx, Some(chunk_tx)).await
+        if let Some(cmd_owned) = shell_cmd {
+            owner_shell::run(&root, &cwd_owned, &cmd_owned, rt, out_lim, cancel_rx, Some(chunk_tx)).await
+        } else if let Some(spec) = verify_spec {
+            crate::process::verify::run(&root, &cwd_owned, &spec, rt, out_lim, cancel_rx, Some(chunk_tx)).await
+        } else {
+            Err(Error::Invalid)
+        }
     });
 
     let mut out_cursor = 0u32;

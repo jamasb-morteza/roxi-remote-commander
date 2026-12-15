@@ -2,8 +2,8 @@ mod workspace;
 pub use workspace::*;
 
 mod mutation;
-pub use mutation::Mutation;
 pub(crate) use mutation::MutationReceipt;
+pub use mutation::{BatchEditReceipt, BatchEditSpec, Mutation};
 
 pub(crate) mod staging;
 

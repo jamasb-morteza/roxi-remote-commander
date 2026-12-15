@@ -8,6 +8,16 @@ pub struct CreateIntent {
     pub operation: Operation,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchEditSpec {
+    pub path: String,
+    pub expected_revision: String,
+    pub old_text: String,
+    pub new_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_replacements: Option<u32>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Operation {
     StartProcess {
@@ -19,6 +29,8 @@ pub enum Operation {
         executable: Option<super::process::ExecutableSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         shell_command: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verify: Option<super::process::VerifySpec>,
     },
     ListDirectory {
         path: String,
@@ -46,6 +58,11 @@ pub enum Operation {
     },
     GetFileInfo {
         path: String,
+    },
+    GetRepoBrief {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_depth: Option<u8>,
     },
     SearchFiles {
         paths: Vec<String>,
@@ -76,12 +93,19 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_replacements: Option<u32>,
     },
+    ApplyBatchEdits {
+        edits: Vec<BatchEditSpec>,
+    },
 }
 impl Operation {
     pub fn is_mutation(&self) -> bool {
         matches!(
             self,
-            Self::WriteFile { .. } | Self::EditFile { .. } | Self::CreateDirectory { .. } | Self::Move { .. }
+            Self::WriteFile { .. }
+                | Self::EditFile { .. }
+                | Self::ApplyBatchEdits { .. }
+                | Self::CreateDirectory { .. }
+                | Self::Move { .. }
         )
     }
     pub fn is_process(&self) -> bool {
@@ -93,6 +117,7 @@ impl Operation {
             Self::ReadFile { .. }
                 | Self::ReadMultipleFiles { .. }
                 | Self::GetFileInfo { .. }
+                | Self::GetRepoBrief { .. }
                 | Self::SearchFiles { .. }
                 | Self::ListDirectory { .. }
         )
@@ -115,10 +140,12 @@ impl Operation {
                 output_limit_bytes,
                 executable,
                 shell_command,
+                verify,
             } => {
                 if *recipe == super::process::ProcessRecipe::WorkspaceExecutableV1 {
                     return laravel::abort_unless(
                         shell_command.is_none()
+                            && verify.is_none()
                             && cwd == "."
                             && (1000..=30000).contains(runtime_ms)
                             && runtime_ms % 1000 == 0
@@ -130,6 +157,7 @@ impl Operation {
                 if *recipe == super::process::ProcessRecipe::OwnerShellV1 {
                     return laravel::abort_unless(
                         executable.is_none()
+                            && verify.is_none()
                             && (cwd == "." || directory_path(cwd))
                             && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
@@ -139,7 +167,18 @@ impl Operation {
                         422,
                     );
                 }
-                laravel::abort_unless(executable.is_none() && shell_command.is_none(), 422)?;
+                if *recipe == super::process::ProcessRecipe::VerifyV1 {
+                    return laravel::abort_unless(
+                        executable.is_none()
+                            && shell_command.is_none()
+                            && (cwd == "." || directory_path(cwd))
+                            && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
+                            && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
+                            && verify.as_ref().is_some_and(super::process::VerifySpec::valid),
+                        422,
+                    );
+                }
+                laravel::abort_unless(executable.is_none() && shell_command.is_none() && verify.is_none(), 422)?;
                 super::process::validate_request(cwd, *runtime_ms, *output_limit_bytes)?;
                 laravel::abort_unless(
                     *recipe != super::process::ProcessRecipe::WorkspaceManifestCheckV1
@@ -190,6 +229,20 @@ impl Operation {
                     && expected_replacements.is_none_or(|n| (1..=100).contains(&n)),
                 422,
             ),
+            Self::ApplyBatchEdits { edits } => laravel::abort_unless(
+                !edits.is_empty()
+                    && edits.len() <= 16
+                    && edits.iter().all(|e| {
+                        valid(&e.path)
+                            && revision(&e.expected_revision)
+                            && !e.old_text.is_empty()
+                            && e.old_text != e.new_text
+                            && e.old_text.len() <= 16384
+                            && e.new_text.len() <= 16384
+                            && e.expected_replacements.is_none_or(|n| (1..=100).contains(&n))
+                    }),
+                422,
+            ),
             Self::ReadFile { path, offset, length } => laravel::abort_unless(
                 valid(path)
                     && offset.is_none_or(|v| (-100_000..=1_000_000).contains(&v))
@@ -201,6 +254,10 @@ impl Operation {
                 422,
             ),
             Self::GetFileInfo { path } => laravel::abort_unless(path == "." || directory_path(path), 422),
+            Self::GetRepoBrief { path, max_depth } => laravel::abort_unless(
+                (path == "." || directory_path(path)) && max_depth.is_none_or(|d| (1..=3).contains(&d)),
+                422,
+            ),
             Self::SearchFiles {
                 paths,
                 query,

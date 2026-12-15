@@ -81,6 +81,26 @@ pub struct FileInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
 }
+#[derive(Debug, Serialize)]
+pub struct GitBrief {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub head_commit: Option<String>,
+    pub detached: bool,
+}
+#[derive(Debug, Serialize)]
+pub struct RepoBrief {
+    pub path: String,
+    pub stack: Vec<String>,
+    pub manifests: Vec<String>,
+    pub tree: Vec<String>,
+    pub tree_truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub git: Option<GitBrief>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub readme_excerpt: Option<String>,
+}
 #[derive(Debug, Default, Clone)]
 pub struct SearchOptions<'a> {
     pub search_type: Option<&'a str>,
@@ -553,6 +573,201 @@ impl Workspace {
             line_count,
             revision,
         })
+    }
+
+    /// Single-call workspace overview: detected tech stack, manifests, compact
+    /// directory tree (depth 1..=3, skipping build/vendor dirs), README excerpt,
+    /// and `.git/HEAD` branch/commit metadata without running a shell.
+    pub fn repo_brief(&self, path: &str, max_depth: u8) -> Result<RepoBrief> {
+        const MAX_TREE_ENTRIES: usize = 120;
+        const MAX_README_BYTES: usize = 1024;
+        if !(1..=3).contains(&max_depth) || (path != "." && !super::directory::valid_path(path)) {
+            return Err(Error::Invalid);
+        }
+        let dir = self.open_directory(path)?;
+        let scoped = Workspace::from_pinned_fd(dir.try_clone()?.into())?;
+
+        // Detect stack & manifests from top-level entries
+        let top = scoped.list_directory(".")?;
+        let mut manifests = Vec::new();
+        let mut stack = Vec::new();
+        let mut push_stack = |label: &str| {
+            if !stack.iter().any(|s: &String| s == label) {
+                stack.push(label.to_owned());
+            }
+        };
+        for entry in &top.entries {
+            match entry.name.as_str() {
+                "Cargo.toml" => {
+                    manifests.push("Cargo.toml".into());
+                    push_stack("rust");
+                }
+                "package.json" => {
+                    manifests.push("package.json".into());
+                    push_stack("node");
+                }
+                "tsconfig.json" => {
+                    manifests.push("tsconfig.json".into());
+                    push_stack("typescript");
+                }
+                "pyproject.toml" | "requirements.txt" | "setup.py" => {
+                    manifests.push(entry.name.clone());
+                    push_stack("python");
+                }
+                "go.mod" => {
+                    manifests.push("go.mod".into());
+                    push_stack("go");
+                }
+                "composer.json" => {
+                    manifests.push("composer.json".into());
+                    push_stack("php");
+                }
+                "Dockerfile" | "docker-compose.yml" | "docker-compose.yaml" | "compose.yml" => {
+                    manifests.push(entry.name.clone());
+                    push_stack("docker");
+                }
+                "Makefile" | "justfile" | "CMakeLists.txt" => {
+                    manifests.push(entry.name.clone());
+                }
+                _ => {}
+            }
+        }
+
+        // Compact tree skipping noisy directories
+        let mut tree = Vec::new();
+        let mut tree_truncated = false;
+        let mut visited = 0usize;
+        scoped.collect_brief_tree(
+            &dir,
+            "",
+            1,
+            max_depth,
+            MAX_TREE_ENTRIES,
+            &mut visited,
+            &mut tree,
+            &mut tree_truncated,
+        )?;
+
+        // Git HEAD inspection (read-only, no subprocess)
+        let git = scoped.read(".git/HEAD").ok().map(|head| {
+            let trimmed = head.content.trim();
+            if let Some(ref_path) = trimmed.strip_prefix("ref: ") {
+                let branch = ref_path.strip_prefix("refs/heads/").unwrap_or(ref_path).to_owned();
+                let commit_path = format!(".git/{ref_path}");
+                let head_commit = scoped
+                    .read(&commit_path)
+                    .ok()
+                    .map(|c| c.content.trim().chars().take(12).collect::<String>())
+                    .filter(|s| !s.is_empty());
+                GitBrief {
+                    branch: Some(branch),
+                    head_commit,
+                    detached: false,
+                }
+            } else {
+                GitBrief {
+                    branch: None,
+                    head_commit: Some(trimmed.chars().take(12).collect()),
+                    detached: true,
+                }
+            }
+        });
+
+        // README excerpt (first 15 lines, capped at MAX_README_BYTES)
+        let mut readme_excerpt = None;
+        for candidate in ["README.md", "readme.md", "README.txt", "README"] {
+            if let Ok(page) = scoped.read_range(candidate, Some(0), Some(15)) {
+                let mut end = page.content.len().min(MAX_README_BYTES);
+                while end > 0 && !page.content.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let excerpt = page.content[..end].trim().to_owned();
+                if !excerpt.is_empty() {
+                    readme_excerpt = Some(excerpt);
+                }
+                break;
+            }
+        }
+
+        Ok(RepoBrief {
+            path: path.into(),
+            stack,
+            manifests,
+            tree,
+            tree_truncated,
+            git,
+            readme_excerpt,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_brief_tree(
+        &self,
+        dir: &File,
+        prefix: &str,
+        current_depth: u8,
+        max_depth: u8,
+        max_entries: usize,
+        visited: &mut usize,
+        out: &mut Vec<String>,
+        truncated: &mut bool,
+    ) -> Result<()> {
+        let mut names = Vec::new();
+        for item in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+            let item = item?;
+            let Ok(name) = item.file_name().into_string() else {
+                continue;
+            };
+            if !super::directory::valid_path(&name)
+                || name.contains('/')
+                || matches!(
+                    name.as_str(),
+                    ".git" | "node_modules" | "target" | "dist" | "build" | ".venv" | "__pycache__" | "vendor"
+                )
+            {
+                continue;
+            }
+            names.push(name);
+        }
+        names.sort();
+        for name in names {
+            if *visited >= max_entries {
+                *truncated = true;
+                return Ok(());
+            }
+            let entry = match self.open_directory_entry(dir, &name) {
+                Ok(f) => f,
+                Err(_) => continue,
+            };
+            let m = entry.metadata()?;
+            let relative = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if m.is_dir() {
+                *visited += 1;
+                out.push(format!("{relative}/"));
+                if current_depth < max_depth {
+                    if let Ok(sub) = self.open_relative_directory(dir, &name) {
+                        self.collect_brief_tree(
+                            &sub,
+                            &relative,
+                            current_depth + 1,
+                            max_depth,
+                            max_entries,
+                            visited,
+                            out,
+                            truncated,
+                        )?;
+                    }
+                }
+            } else if m.is_file() && m.nlink() == 1 {
+                *visited += 1;
+                out.push(relative);
+            }
+        }
+        Ok(())
     }
     /// Bounded literal search over explicitly listed files; no recursive walk or external commands.
     pub fn search(&self, paths: &[String], query: &str) -> Result<SearchResult> {

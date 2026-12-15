@@ -27,6 +27,21 @@ struct StartInput {
     output_limit_bytes: u32,
     executable: Option<crate::domains::jobs::dto::process::ExecutableSpec>,
     shell_command: Option<String>,
+    verify: Option<crate::domains::jobs::dto::process::VerifySpec>,
+}
+#[cfg(feature = "local-mcp-oauth")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VerifyInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    cwd: Option<String>,
+    kind: Option<String>,
+    target: Option<String>,
+    runtime_ms: Option<u32>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -111,11 +126,75 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             "workspace_probe_dual_v1",
             "workspace_manifest_check_v1",
             "workspace_executable_v1",
-            "owner_shell_v1"
+            "owner_shell_v1",
+            "verify_v1"
         ])
     } else {
         json!(["workspace_probe_v1"])
     };
+    #[cfg(feature = "local-mcp-oauth")]
+    if local_enabled {
+        ::mcp::register(
+            ::mcp::Tool::new(
+                "run_verify",
+                "Run a structured cross-platform project verifier (auto, cargo_check, cargo_test, tsc, npm_test, pytest, go_test) and return a compact JSON summary with parsed errors/diagnostics instead of raw build logs. Poll get_job_result or read_process_output.",
+            )
+            .text("organization_id", "Organization UUID")
+            .text("project", "Project UUID or exact unique name")
+            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("workspace", "Granted workspace UUID or exact name")
+            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .optional_text("cwd", "Workspace-relative directory (default: '.')")
+            .argument(
+                "kind",
+                json!({"type":"string","enum":["auto","cargo_check","cargo_test","tsc","npm_test","pytest","go_test"],"description":"Verifier kind (default: 'auto' detects stack from workspace manifests)"}),
+                false,
+            )
+            .optional_text("target", "Optional test filter or target name (no shell metacharacters)")
+            .argument(
+                "runtime_ms",
+                json!({"type":"integer","minimum":100,"maximum":60000,"description":"Timeout in milliseconds (default: 45000)"}),
+                false,
+            )
+            .requires("process.request")
+            .meta(crate::mcp::oauth_http::tool_metadata("process.request"))
+            .only_adds()
+            .idempotent()
+            .closed_world()
+            .handle_with(|i: VerifyInput| async move {
+                scoped("process.request", async |p| {
+                    let actor = scope(&p, &i.organization_id)?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
+                    create_project_intent::execute_with_origin(
+                        actor,
+                        &p.organization_id,
+                        &i.project,
+                        TargetSelector {
+                            machine: i.machine,
+                            workspace: i.workspace,
+                        },
+                        i.request_id,
+                        Operation::StartProcess {
+                            recipe: ProcessRecipe::VerifyV1,
+                            cwd: i.cwd.unwrap_or_else(|| ".".into()),
+                            runtime_ms: i.runtime_ms.unwrap_or(45_000),
+                            output_limit_bytes: crate::domains::jobs::dto::process::MAX_OUTPUT_BYTES,
+                            executable: None,
+                            shell_command: None,
+                            verify: Some(crate::domains::jobs::dto::process::VerifySpec {
+                                kind: i.kind.unwrap_or_else(|| "auto".into()),
+                                target: i.target,
+                            }),
+                        },
+                        Some(&origin),
+                    )
+                    .await
+                })
+                .await
+            }),
+        );
+    }
     ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed workspace recipe (probe, JSON manifest validation or isolated executable/argv). Returns a pending job; only an explicitly enabled native test Runner with local consent can execute it. The executable recipe requires exact local image and argv approval; no host shell or stdin.")
         .text("organization_id","Organization UUID")
         .text("project","Project UUID or exact unique name")
@@ -128,6 +207,7 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":32768,"description":"Combined stdout/stderr byte budget. Manifest check requires at least 128 bytes."}),true)
         .argument("executable",json!({"type":"object","additionalProperties":false,"required":["image","entry","argv"],"properties":{"image":{"type":"string","description":"Pinned local sha256 image ID"},"entry":{"type":"string","description":"Absolute executable path in approved image"},"argv":{"type":"array","maxItems":64,"items":{"type":"string"}}}}),false)
         .optional_text("shell_command","Shell command for owner_shell_v1 (requires explicit local allow_owner_shell policy)")
+        .argument("verify",json!({"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"type":"string","enum":["auto","cargo_check","cargo_test","tsc","npm_test","pytest","go_test"]},"target":{"type":"string"}}}),false)
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).only_adds().idempotent().closed_world()
         .handle_with(|i:StartInput|async move{
             scoped("process.request",async |p|{
@@ -137,13 +217,13 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                     let origin=crate::domains::identity::actions::local_mcp::process_origin(actor,&p.organization_id).await?;
                     return create_project_intent::execute_with_origin(actor,&p.organization_id,&i.project,
                         TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command},
+                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify},
                         Some(&origin)).await;
                 }
                 laravel::abort_unless(i.recipe==ProcessRecipe::WorkspaceProbeV1,403)?;
                 create_project_intent::execute(actor,&p.organization_id,&i.project,
                     TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command}).await
+                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify}).await
             }).await
         }));
     ::mcp::register(::mcp::Tool::new("read_process_output", "Read a bounded UTF-8 page from your own observed process output or final receipt. Follow next_cursor on the same stream. A live or partial observed prefix does not prove process completion. No arbitrary terminal access.")

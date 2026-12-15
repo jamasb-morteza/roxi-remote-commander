@@ -55,6 +55,16 @@ struct MoveInput {
     path: String,
     destination: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BatchEditInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    edits: Vec<crate::domains::jobs::dto::intent::BatchEditSpec>,
+}
 fn base(name: &str, description: &str) -> ::mcp::Tool {
     ::mcp::Tool::new(name, description)
         .text("organization_id", "Organization UUID from list_projects")
@@ -124,4 +134,59 @@ pub(super) fn register_tools() {
                     Operation::EditFile{path:i.path,expected_revision:i.expected_revision,old_text:i.old_text,new_text:i.new_text,expected_replacements:i.expected_replacements}).await
             }).await
         }));
+    ::mcp::register(
+        ::mcp::Tool::new(
+            "apply_batch_edits",
+            "Submit up to 16 revision-guarded exact literal edits across one or more files in a single job. All edits and file revisions are pre-validated before any file is written. Execution requires explicit local consent and the isolated managed lane.",
+        )
+        .text("organization_id", "Organization UUID from list_projects")
+        .text("project", "Project UUID or exact unique name")
+        .text("machine", "Alias, role:<role>, or id:<UUID>")
+        .optional_text("workspace", "Granted workspace UUID or exact unique name")
+        .text("request_id", "Client-generated UUID; reuse only for identical operation")
+        .argument(
+            "edits",
+            serde_json::json!({
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "description": "Ordered list of revision-guarded edits (multiple edits to the same file share its initial expected_revision and apply sequentially)",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["path", "expected_revision", "old_text", "new_text"],
+                    "properties": {
+                        "path": {"type": "string"},
+                        "expected_revision": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"},
+                        "expected_replacements": {"type": "integer", "minimum": 1, "maximum": 100}
+                    }
+                }
+            }),
+            true,
+        )
+        .requires("files.write")
+        .meta(crate::mcp::oauth_http::tool_metadata("files.write"))
+        .destructive()
+        .idempotent()
+        .closed_world()
+        .handle_with(|i: BatchEditInput| async move {
+            scoped("files.write", async |p| {
+                create_project_intent::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project,
+                    TargetSelector {
+                        machine: i.machine,
+                        workspace: i.workspace,
+                    },
+                    i.request_id,
+                    Operation::ApplyBatchEdits { edits: i.edits },
+                )
+                .await
+            })
+            .await
+        }),
+    );
 }

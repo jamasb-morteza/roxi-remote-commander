@@ -747,8 +747,148 @@ async fn personal_daemon_auto_executes_read_write_edit_and_owner_shell_over_mcp(
     assert_eq!(search_content_payload["hits"][0]["line"], 3);
     assert_eq!(search_content_payload["has_more"], false);
 
-    // 2. owner_shell_v1 execution
+    // 1d. get_repo_brief + apply_batch_edits
+    std::fs::create_dir_all(canonical_ws.join("mini_crate/src")).unwrap();
+    std::fs::set_permissions(canonical_ws.join("mini_crate"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(
+        canonical_ws.join("mini_crate/src"),
+        std::fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+    std::fs::write(
+        canonical_ws.join("mini_crate/Cargo.toml"),
+        "[package]\nname = \"mini_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        canonical_ws.join("mini_crate/Cargo.toml"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(
+        canonical_ws.join("mini_crate/src/lib.rs"),
+        "pub fn answer() -> u32 { \"wrong\" }\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        canonical_ws.join("mini_crate/src/lib.rs"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    std::fs::write(canonical_ws.join("mini_crate/README.md"), "# Mini Crate\nTest crate.\n").unwrap();
+
+    let brief_submit = mcp_call(
+        "get_repo_brief",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "mini_crate",
+            "max_depth": 2
+        }),
+    )
+    .await;
+    let brief_done = wait_job(brief_submit["intent"]["id"].as_str().expect("brief job id")).await;
+    assert_eq!(
+        brief_done["status"]["state"], "succeeded",
+        "repo brief failed: {brief_done}"
+    );
+    let brief_payload: Value = serde_json::from_str(brief_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert!(brief_payload["stack"].as_array().unwrap().iter().any(|v| v == "rust"));
+    assert!(brief_payload["readme_excerpt"].as_str().unwrap().contains("Mini Crate"));
+
+    let lib_info_submit = mcp_call(
+        "get_file_info",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "mini_crate/src/lib.rs"
+        }),
+    )
+    .await;
+    let lib_info_done = wait_job(lib_info_submit["intent"]["id"].as_str().expect("lib info id")).await;
+    let lib_info_payload: Value = serde_json::from_str(lib_info_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    let lib_rev = lib_info_payload["revision"].as_str().unwrap().to_owned();
+
+    // 2. owner_shell_v1 + run_verify (failing -> apply_batch_edits fix -> passing)
     manage_grant::set(user.id, &org, &project, &binding_id, &user.id.to_string(), "execute").await?;
+
+    let verify_fail_submit = mcp_call(
+        "run_verify",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "cwd": "mini_crate",
+            "kind": "auto",
+            "runtime_ms": 30000
+        }),
+    )
+    .await;
+    let verify_fail_done = wait_job(verify_fail_submit["intent"]["id"].as_str().expect("verify fail id")).await;
+    assert_eq!(verify_fail_done["status"]["state"], "failed");
+    let verify_fail_report: Value =
+        serde_json::from_str(verify_fail_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(verify_fail_report["ok"], false);
+    assert_eq!(verify_fail_report["kind"], "cargo_check");
+    assert_eq!(verify_fail_report["errors"][0]["code"], "E0308");
+
+    manage_grant::set(user.id, &org, &project, &binding_id, &user.id.to_string(), "write").await?;
+    let batch_submit = mcp_call(
+        "apply_batch_edits",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "edits": [
+                {
+                    "path": "mini_crate/src/lib.rs",
+                    "expected_revision": lib_rev,
+                    "old_text": "\"wrong\"",
+                    "new_text": "42"
+                }
+            ]
+        }),
+    )
+    .await;
+    let batch_done = wait_job(batch_submit["intent"]["id"].as_str().expect("batch job id")).await;
+    assert_eq!(
+        batch_done["status"]["state"], "succeeded",
+        "batch edit failed: {batch_done}"
+    );
+
+    manage_grant::set(user.id, &org, &project, &binding_id, &user.id.to_string(), "execute").await?;
+    let verify_ok_submit = mcp_call(
+        "run_verify",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "cwd": "mini_crate",
+            "kind": "cargo_check",
+            "runtime_ms": 30000
+        }),
+    )
+    .await;
+    let verify_ok_done = wait_job(verify_ok_submit["intent"]["id"].as_str().expect("verify ok id")).await;
+    assert_eq!(
+        verify_ok_done["status"]["state"], "succeeded",
+        "verify ok failed: {verify_ok_done}"
+    );
+    let verify_ok_report: Value = serde_json::from_str(verify_ok_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(verify_ok_report["ok"], true);
+    assert!(verify_ok_report["errors"].as_array().unwrap().is_empty());
 
     let p_submit = mcp_call(
         "start_process",

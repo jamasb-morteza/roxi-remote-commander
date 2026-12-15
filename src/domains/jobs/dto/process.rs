@@ -11,6 +11,31 @@ pub enum ProcessRecipe {
     WorkspaceManifestCheckV1,
     WorkspaceExecutableV1,
     OwnerShellV1,
+    VerifyV1,
+}
+
+/// Structured cross-platform verifier contract for `run_verify` (`verify_v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifySpec {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+impl VerifySpec {
+    pub fn valid(&self) -> bool {
+        matches!(
+            self.kind.as_str(),
+            "auto" | "cargo_check" | "cargo_test" | "tsc" | "npm_test" | "pytest" | "go_test"
+        ) && self.target.as_deref().is_none_or(|t| {
+            !t.is_empty()
+                && t.len() <= 128
+                && !t.starts_with('-')
+                && t.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@'))
+                && !t.contains("..")
+        })
+    }
 }
 
 /// Exact local image and executable contract; no shell expansion or host env.

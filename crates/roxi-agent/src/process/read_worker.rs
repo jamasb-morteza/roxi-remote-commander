@@ -381,7 +381,7 @@ pub fn child(parent: u32, unit: &str) -> Result<()> {
     }
     let landlock_abi = if matches!(
         &input.operation,
-        Operation::ListDirectory { .. } | Operation::SearchFiles { .. }
+        Operation::ListDirectory { .. } | Operation::SearchFiles { .. } | Operation::GetRepoBrief { .. }
     ) {
         confinement::apply_listing(root.pinned_fd())?
     } else {
