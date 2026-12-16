@@ -30,6 +30,8 @@ pub struct GrantSummary {
     pub binding_id: String,
     pub user_id: String,
     pub capability: String,
+    #[db(json)]
+    pub capabilities: Vec<String>,
 }
 #[derive(Serialize)]
 pub struct ProjectDetail {

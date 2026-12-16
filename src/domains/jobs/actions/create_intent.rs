@@ -52,7 +52,8 @@ pub(crate) async fn execute_with_target(
         laravel::abort_unless(
             crate::config::alpha_web::operations_enabled()
                 && target.is_some_and(|t| {
-                    t.workspace.requested_capability == "execute"
+                    (t.workspace.requested_capability == "execute"
+                        || t.workspace.requested_capabilities.iter().any(|c| c == "execute"))
                         && matches!(t.environment.as_deref(), Some("development" | "testing"))
                 }),
             404,
@@ -75,7 +76,8 @@ pub(crate) async fn execute_with_target(
         laravel::abort_unless(
             crate::config::alpha_web::operations_enabled()
                 && target.is_some_and(|t| {
-                    t.workspace.requested_capability == "write"
+                    (t.workspace.requested_capability == "write"
+                        || t.workspace.requested_capabilities.iter().any(|c| c == "write"))
                         && matches!(t.environment.as_deref(), Some("development" | "testing"))
                 }),
             404,
@@ -91,7 +93,7 @@ pub(crate) async fn execute_with_target(
     let request = &request.to_string();
     db::transaction(async |tx|{
   // Serialize all submissions to a binding. Read grants and membership are explicit, not inferred from ownership.
-  let device=db::query!(tx,"SELECT b.device_id::text FROM workspace_device_bindings b JOIN workspace_grants g ON g.binding_id=b.id AND g.organization_id=b.organization_id AND g.project_id=b.project_id JOIN project_memberships m ON m.project_id=b.project_id AND m.organization_id=b.organization_id AND m.user_id=g.user_id JOIN users u ON u.id=g.user_id JOIN devices d ON d.id=b.device_id AND d.organization_id=b.organization_id WHERE b.id=CAST({binding} AS uuid) AND b.organization_id=CAST({org} AS uuid) AND b.project_id=CAST({project} AS uuid) AND b.state='pending' AND g.user_id={actor} AND u.email_verified_at IS NOT NULL AND d.revoked_at IS NULL AND (NOT {mutation} OR (g.capability='write' AND m.role IN ('owner','developer'))) AND (NOT {process} OR (g.capability='execute' AND m.role IN ('owner','developer'))) FOR UPDATE OF b FOR SHARE OF g,m,u,d").scalar::<String>().await?.or_abort(404)?;
+  let device=db::query!(tx,"SELECT b.device_id::text FROM workspace_device_bindings b JOIN workspace_grants g ON g.binding_id=b.id AND g.organization_id=b.organization_id AND g.project_id=b.project_id JOIN project_memberships m ON m.project_id=b.project_id AND m.organization_id=b.organization_id AND m.user_id=g.user_id JOIN users u ON u.id=g.user_id JOIN devices d ON d.id=b.device_id AND d.organization_id=b.organization_id WHERE b.id=CAST({binding} AS uuid) AND b.organization_id=CAST({org} AS uuid) AND b.project_id=CAST({project} AS uuid) AND b.state='pending' AND g.user_id={actor} AND u.email_verified_at IS NOT NULL AND d.revoked_at IS NULL AND (NOT {mutation} OR ((g.capabilities @> jsonb_build_array('write') OR g.capability='write') AND m.role IN ('owner','developer'))) AND (NOT {process} OR ((g.capabilities @> jsonb_build_array('execute') OR g.capability='execute') AND m.role IN ('owner','developer'))) FOR UPDATE OF b FOR SHARE OF g,m,u,d").scalar::<String>().await?.or_abort(404)?;
   if let Some(target)=target {laravel::abort_unless(target.device_id==device && target.workspace.binding_id==*binding && target.organization_id==org && target.project_id==project,409)?;}
   if process {
     // Recheck the live machine environment under a shared lock; the

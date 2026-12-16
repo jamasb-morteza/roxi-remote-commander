@@ -63,7 +63,7 @@ type Member = { user_id: string; name: string; role: string };
 type Workspace = { id: string; name: string };
 type Device = { id: string; display_name: string; revoked: boolean };
 type Binding = { id: string; workspace_id: string; device_name: string; requested_root: string; state: string };
-type Grant = { binding_id: string; user_id: string; capability: string };
+type Grant = { binding_id: string; user_id: string; capability: string; capabilities?: string[] };
 type MachineMetadata = {
     device_id: string;
     display_name: string;
@@ -81,6 +81,7 @@ type ProjectContext = {
             workspace_name: string;
             requested_root: string;
             requested_capability: string;
+            requested_capabilities?: string[];
         }[];
     })[];
     local_approval_required: boolean;
@@ -96,23 +97,171 @@ type ConfirmState = {
     onConfirm: () => void;
 } | null;
 
-const capabilityInfo: Record<string, { label: string; short: string; description: string }> = {
+type CapabilityKey = 'read' | 'write' | 'execute';
+
+const capabilityInfo: Record<CapabilityKey, { label: string; short: string; description: string }> = {
     read: {
-        label: 'Read only',
-        short: 'Read only',
-        description: 'View and search files safely without making changes.',
+        label: 'Read',
+        short: 'Read',
+        description: 'View, inspect, and search files safely inside this folder.',
     },
     write: {
-        label: 'Read & Edit files',
-        short: 'Read & Edit',
-        description: 'View, create, and edit files inside this folder.',
+        label: 'Edit',
+        short: 'Edit',
+        description: 'Create, edit, and organize files atomically inside this folder.',
     },
     execute: {
-        label: 'Read & Run commands',
-        short: 'Read & Shell',
-        description: 'View files and run terminal commands inside this folder.',
+        label: 'Execute',
+        short: 'Execute',
+        description: 'Run terminal commands, verifiers, and git actions inside this folder.',
     },
 };
+
+function normalizeCapabilitySelection(
+    selected: CapabilityKey[],
+    options: { allowWrite: boolean; allowExecute: boolean },
+): CapabilityKey[] {
+    let hasRead = selected.includes('read');
+    let hasWrite = options.allowWrite && selected.includes('write');
+    let hasExecute = options.allowExecute && selected.includes('execute');
+
+    if (!hasRead && !hasWrite && !hasExecute) {
+        hasRead = true;
+    }
+    if (hasWrite || hasExecute) {
+        hasRead = true;
+    }
+
+    const out: CapabilityKey[] = [];
+    if (hasRead) out.push('read');
+    if (hasWrite) out.push('write');
+    if (hasExecute) out.push('execute');
+    return out;
+}
+
+function grantCapabilitiesList(g: Grant): CapabilityKey[] {
+    const source = g.capabilities && g.capabilities.length > 0 ? g.capabilities : [g.capability];
+    const out: CapabilityKey[] = [];
+    for (const item of source) {
+        if ((item === 'read' || item === 'write' || item === 'execute') && !out.includes(item)) {
+            out.push(item);
+        }
+    }
+    return out.length > 0 ? out : ['read'];
+}
+
+function CapabilityChoiceCards({
+    selected,
+    onChange,
+    operationsEnabled,
+    isViewer = false,
+}: {
+    selected: CapabilityKey[];
+    onChange: (next: CapabilityKey[]) => void;
+    operationsEnabled: boolean;
+    isViewer?: boolean;
+}) {
+    const allowWrite = !isViewer && operationsEnabled;
+    const allowExecute = !isViewer;
+
+    const toggleCapability = (key: CapabilityKey) => {
+        if (key === 'write' && !allowWrite) return;
+        if (key === 'execute' && !allowExecute) return;
+
+        const current = normalizeCapabilitySelection(selected, { allowWrite, allowExecute });
+        const exists = current.includes(key);
+        let next: CapabilityKey[];
+
+        if (exists) {
+            next = current.filter((item) => item !== key);
+            if (next.length === 0) {
+                next = ['read'];
+            }
+        } else {
+            next = [...current, key];
+        }
+
+        onChange(normalizeCapabilitySelection(next, { allowWrite, allowExecute }));
+    };
+
+    const normalized = normalizeCapabilitySelection(selected, { allowWrite, allowExecute });
+
+    const cards: { key: CapabilityKey; icon: typeof Eye; disabled: boolean; hint?: string }[] = [
+        { key: 'read', icon: Eye, disabled: false },
+        {
+            key: 'write',
+            icon: FileEdit,
+            disabled: !allowWrite,
+            hint: isViewer
+                ? 'Viewers can only read files.'
+                : !operationsEnabled
+                  ? 'Enable personal operations to allow editing.'
+                  : undefined,
+        },
+        {
+            key: 'execute',
+            icon: Terminal,
+            disabled: !allowExecute,
+            hint: isViewer ? 'Viewers cannot run commands.' : undefined,
+        },
+    ];
+
+    return (
+        <div className="grid gap-2.5 sm:grid-cols-3" role="group" aria-label="Permissions">
+            {cards.map(({ key, icon: Icon, disabled, hint }) => {
+                const isSelected = normalized.includes(key);
+                const info = capabilityInfo[key];
+                return (
+                    <button
+                        key={key}
+                        type="button"
+                        role="checkbox"
+                        aria-checked={isSelected}
+                        disabled={disabled}
+                        onClick={() => toggleCapability(key)}
+                        className={cn(
+                            'relative flex flex-col justify-between rounded-xl border p-3.5 text-left transition-all',
+                            disabled && 'cursor-not-allowed opacity-50 bg-muted/30',
+                            !disabled &&
+                                (isSelected
+                                    ? 'border-primary bg-primary/[0.06] ring-1 ring-primary/30 shadow-2xs'
+                                    : 'bg-background hover:border-primary/40 hover:bg-muted/20'),
+                        )}
+                    >
+                        <div className="flex items-center justify-between gap-2">
+                            <span
+                                className={cn(
+                                    'flex size-8 items-center justify-center rounded-lg border',
+                                    isSelected
+                                        ? 'border-primary/30 bg-primary text-primary-foreground'
+                                        : 'bg-muted text-muted-foreground',
+                                )}
+                            >
+                                <Icon className="size-4" />
+                            </span>
+                            <span
+                                className={cn(
+                                    'flex size-5 items-center justify-center rounded-md border text-[11px] font-bold transition-colors',
+                                    isSelected
+                                        ? 'border-primary bg-primary text-primary-foreground'
+                                        : 'border-input bg-background text-transparent',
+                                )}
+                            >
+                                ✓
+                            </span>
+                        </div>
+                        <div className="mt-3 space-y-1">
+                            <div className="text-sm font-semibold">{info.label}</div>
+                            <p className="text-xs leading-relaxed text-muted-foreground">
+                                {hint ?? info.description}
+                            </p>
+                        </div>
+                    </button>
+                );
+            })}
+        </div>
+    );
+}
 
 function sanitizeAlias(name: string): string {
     const cleaned = name
@@ -402,11 +551,21 @@ export default function Project({
     const [confirmAction, setConfirmAction] = useState<ConfirmState>(null);
 
     const renameForm = useForm({ name: project.name });
-    const folderForm = useForm({
+    const defaultFolderCaps: CapabilityKey[] = operationsEnabled
+        ? ['read', 'write', 'execute']
+        : ['read', 'execute'];
+    const folderForm = useForm<{
+        name: string;
+        device_id: string;
+        requested_root: string;
+        capability: CapabilityKey;
+        capabilities: CapabilityKey[];
+    }>({
         name: '',
         device_id: activeDevices.length === 1 ? activeDevices[0].id : '',
         requested_root: '',
         capability: 'execute',
+        capabilities: defaultFolderCaps,
     });
     const [folderNameTouched, setFolderNameTouched] = useState(false);
 
@@ -415,9 +574,14 @@ export default function Project({
         requested_root: '',
     });
 
-    const grantForm = useForm({
+    const grantForm = useForm<{
+        user_id: string;
+        capability: CapabilityKey;
+        capabilities: CapabilityKey[];
+    }>({
         user_id: members.length === 1 ? members[0].user_id : '',
         capability: 'execute',
+        capabilities: defaultFolderCaps,
     });
 
     const memberForm = useForm({ user_id: '', role: 'developer' });
@@ -451,6 +615,7 @@ export default function Project({
             device_id: activeDevices.length === 1 ? activeDevices[0].id : '',
             requested_root: '',
             capability: 'execute',
+            capabilities: defaultFolderCaps,
         });
         folderForm.clearErrors();
         setAddFolderOpen(true);
@@ -697,10 +862,13 @@ export default function Project({
                                                                 </Badge>
                                                             ) : (
                                                                 bindingGrants.map((g) => (
-                                                                    <Badge key={g.user_id} variant="secondary">
-                                                                        {capabilityInfo[g.capability]?.short ??
-                                                                            g.capability}
-                                                                    </Badge>
+                                                                    <div key={g.user_id} className="flex flex-wrap items-center gap-1">
+                                                                        {grantCapabilitiesList(g).map((cap) => (
+                                                                            <Badge key={`${g.user_id}-${cap}`} variant="secondary">
+                                                                                {capabilityInfo[cap]?.short ?? cap}
+                                                                            </Badge>
+                                                                        ))}
+                                                                    </div>
                                                                 ))
                                                             )}
                                                         </div>
@@ -736,12 +904,14 @@ export default function Project({
                                                             <DropdownMenuContent align="end">
                                                                 <DropdownMenuItem
                                                                     onSelect={() => {
+                                                                        const singleMember = members.length === 1 ? members[0] : undefined;
                                                                         grantForm.setData({
-                                                                            user_id:
-                                                                                members.length === 1
-                                                                                    ? members[0].user_id
-                                                                                    : '',
+                                                                            user_id: singleMember?.user_id ?? '',
                                                                             capability: 'execute',
+                                                                            capabilities:
+                                                                                singleMember?.role === 'viewer'
+                                                                                    ? ['read']
+                                                                                    : defaultFolderCaps,
                                                                         });
                                                                         setAccessBinding({ binding: b, workspace: w });
                                                                     }}
@@ -893,10 +1063,16 @@ export default function Project({
                                                             {w.requested_root}
                                                         </code>
                                                     </div>
-                                                    <Badge variant="secondary" className="text-[11px]">
-                                                        {capabilityInfo[w.requested_capability]?.short ??
-                                                            w.requested_capability}
-                                                    </Badge>
+                                                    <div className="flex flex-wrap items-center gap-1">
+                                                        {(w.requested_capabilities && w.requested_capabilities.length > 0
+                                                            ? w.requested_capabilities
+                                                            : [w.requested_capability]
+                                                        ).map((cap) => (
+                                                            <Badge key={`${w.binding_id}-${cap}`} variant="secondary" className="text-[11px]">
+                                                                {capabilityInfo[cap as CapabilityKey]?.short ?? cap}
+                                                            </Badge>
+                                                        ))}
+                                                    </div>
                                                 </div>
                                             ))}
                                         </div>
@@ -1127,50 +1303,27 @@ export default function Project({
                         </div>
 
                         <div className="space-y-2">
-                            <Label>4. What can your AI assistant do here?</Label>
-                            <div className="space-y-2">
-                                {(
-                                    [
-                                        { key: 'read', icon: Eye, visible: true },
-                                        { key: 'write', icon: FileEdit, visible: operationsEnabled },
-                                        { key: 'execute', icon: Terminal, visible: true },
-                                    ] as const
-                                )
-                                    .filter((opt) => opt.visible)
-                                    .map((opt) => {
-                                        const Icon = opt.icon;
-                                        const info = capabilityInfo[opt.key];
-                                        const selected = folderForm.data.capability === opt.key;
-                                        return (
-                                            <button
-                                                key={opt.key}
-                                                type="button"
-                                                onClick={() => folderForm.setData('capability', opt.key)}
-                                                className={cn(
-                                                    'flex w-full items-start gap-3 rounded-lg border p-3 text-left transition-all',
-                                                    selected
-                                                        ? 'border-primary bg-primary/[0.04] ring-1 ring-primary/20'
-                                                        : 'bg-background hover:border-primary/40',
-                                                )}
-                                            >
-                                                <Icon
-                                                    className={cn(
-                                                        'mt-0.5 size-4 shrink-0',
-                                                        selected ? 'text-primary' : 'text-muted-foreground',
-                                                    )}
-                                                />
-                                                <div>
-                                                    <div className="text-sm font-medium">{info.label}</div>
-                                                    <div className="text-xs text-muted-foreground">
-                                                        {info.description}
-                                                    </div>
-                                                </div>
-                                            </button>
-                                        );
-                                    })}
-                            </div>
-                            {folderForm.errors.capability && (
-                                <p className="text-xs text-destructive">{folderForm.errors.capability}</p>
+                            <Label>4. Choose permissions (select one or more cards)</Label>
+                            <CapabilityChoiceCards
+                                selected={folderForm.data.capabilities}
+                                operationsEnabled={operationsEnabled}
+                                onChange={(next) => {
+                                    const primary: CapabilityKey = next.includes('execute')
+                                        ? 'execute'
+                                        : next.includes('write')
+                                          ? 'write'
+                                          : 'read';
+                                    folderForm.setData({
+                                        ...folderForm.data,
+                                        capabilities: next,
+                                        capability: primary,
+                                    });
+                                }}
+                            />
+                            {(folderForm.errors.capability || folderForm.errors.capabilities) && (
+                                <p className="text-xs text-destructive">
+                                    {folderForm.errors.capability || folderForm.errors.capabilities}
+                                </p>
                             )}
                         </div>
 
@@ -1220,8 +1373,12 @@ export default function Project({
                                                 <div className="text-sm font-medium">
                                                     {members.find((m) => m.user_id === g.user_id)?.name ?? g.user_id}
                                                 </div>
-                                                <div className="text-xs text-muted-foreground">
-                                                    {capabilityInfo[g.capability]?.label ?? g.capability}
+                                                <div className="mt-1 flex flex-wrap items-center gap-1">
+                                                    {grantCapabilitiesList(g).map((cap) => (
+                                                        <Badge key={`${g.user_id}-${cap}`} variant="secondary" className="text-[11px]">
+                                                            {capabilityInfo[cap]?.label ?? cap}
+                                                        </Badge>
+                                                    ))}
                                                 </div>
                                             </div>
                                             <Button
@@ -1269,10 +1426,23 @@ export default function Project({
                                     value={grantForm.data.user_id}
                                     onChange={(e) => {
                                         const nextMember = members.find((m) => m.user_id === e.target.value);
+                                        const nextCaps =
+                                            nextMember?.role === 'viewer'
+                                                ? (['read'] as CapabilityKey[])
+                                                : normalizeCapabilitySelection(grantForm.data.capabilities, {
+                                                      allowWrite: operationsEnabled,
+                                                      allowExecute: true,
+                                                  });
+                                        const primary: CapabilityKey = nextCaps.includes('execute')
+                                            ? 'execute'
+                                            : nextCaps.includes('write')
+                                              ? 'write'
+                                              : 'read';
                                         grantForm.setData({
+                                            ...grantForm.data,
                                             user_id: e.target.value,
-                                            capability:
-                                                nextMember?.role === 'viewer' ? 'read' : grantForm.data.capability,
+                                            capability: primary,
+                                            capabilities: nextCaps,
                                         });
                                     }}
                                 >
@@ -1283,23 +1453,30 @@ export default function Project({
                                         </option>
                                     ))}
                                 </select>
-                                <select
-                                    aria-label="Access level"
-                                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
-                                    value={selectedGrantMember?.role === 'viewer' ? 'read' : grantForm.data.capability}
-                                    onChange={(e) => grantForm.setData('capability', e.target.value)}
-                                >
-                                    <option value="read">Read only</option>
-                                    {selectedGrantMember?.role !== 'viewer' && operationsEnabled && (
-                                        <option value="write">Read &amp; Edit files</option>
-                                    )}
-                                    {selectedGrantMember?.role !== 'viewer' && (
-                                        <option value="execute">Read &amp; Run commands</option>
-                                    )}
-                                </select>
-                                {(grantForm.errors.user_id || grantForm.errors.capability) && (
+                                <CapabilityChoiceCards
+                                    selected={grantForm.data.capabilities}
+                                    operationsEnabled={operationsEnabled}
+                                    isViewer={selectedGrantMember?.role === 'viewer'}
+                                    onChange={(next) => {
+                                        const primary: CapabilityKey = next.includes('execute')
+                                            ? 'execute'
+                                            : next.includes('write')
+                                              ? 'write'
+                                              : 'read';
+                                        grantForm.setData({
+                                            ...grantForm.data,
+                                            capabilities: next,
+                                            capability: primary,
+                                        });
+                                    }}
+                                />
+                                {(grantForm.errors.user_id ||
+                                    grantForm.errors.capability ||
+                                    grantForm.errors.capabilities) && (
                                     <p className="text-xs text-destructive">
-                                        {grantForm.errors.user_id || grantForm.errors.capability}
+                                        {grantForm.errors.user_id ||
+                                            grantForm.errors.capability ||
+                                            grantForm.errors.capabilities}
                                     </p>
                                 )}
                                 <Button type="submit" size="sm" className="w-full" disabled={grantForm.processing}>

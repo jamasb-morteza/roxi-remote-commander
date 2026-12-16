@@ -25,8 +25,9 @@ pub struct BindingInput {
 pub struct GrantInput {
     #[validate(required, max_length(20))]
     pub user_id: String,
-    #[validate(required, one_of("read", "write", "execute"))]
-    pub capability: String,
+    #[validate(max_length(20))]
+    pub capability: Option<String>,
+    pub capabilities: Option<Vec<String>>,
 }
 #[laravel::input]
 #[validate(authenticated)]
@@ -37,6 +38,7 @@ pub struct QuickFolderInput {
     pub device_id: String,
     #[validate(required, max_length(4096))]
     pub requested_root: String,
-    #[validate(required, one_of("read", "write", "execute"))]
-    pub capability: String,
+    #[validate(max_length(20))]
+    pub capability: Option<String>,
+    pub capabilities: Option<Vec<String>>,
 }

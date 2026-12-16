@@ -61,13 +61,15 @@ struct BindingRow {
     workspace_name: String,
     requested_root: String,
     requested_capability: String,
+    #[db(json)]
+    requested_capabilities: Vec<String>,
 }
 
 pub async fn get(actor: u64, org: &str, selector: &str) -> laravel::Result<ProjectContext> {
     let project = find_project(actor, org, selector).await?;
     let id = &project.id;
     let rows:Vec<BindingRow>=db::query!("SELECT d.id::text AS device_id,d.display_name,c.alias,c.machine_role,c.environment,c.description,
-        b.id::text AS binding_id,w.id::text AS workspace_id,w.name AS workspace_name,b.requested_root,g.capability AS requested_capability
+        b.id::text AS binding_id,w.id::text AS workspace_id,w.name AS workspace_name,b.requested_root,g.capability AS requested_capability,g.capabilities AS requested_capabilities
         FROM workspace_device_bindings b JOIN devices d ON d.organization_id=b.organization_id AND d.id=b.device_id
         JOIN workspaces w ON w.organization_id=b.organization_id AND w.project_id=b.project_id AND w.id=b.workspace_id
         JOIN workspace_grants g ON g.organization_id=b.organization_id AND g.project_id=b.project_id AND g.binding_id=b.id
@@ -77,7 +79,7 @@ pub async fn get(actor: u64, org: &str, selector: &str) -> laravel::Result<Proje
         LEFT JOIN project_machine_context c ON c.organization_id=b.organization_id AND c.project_id=b.project_id AND c.device_id=b.device_id
         WHERE b.organization_id=CAST({org} AS uuid) AND b.project_id=CAST({id} AS uuid) AND g.user_id={actor}
         AND u.email_verified_at IS NOT NULL AND b.state='pending' AND d.revoked_at IS NULL AND p.revoked_at IS NULL
-        AND (g.capability='read' OR (g.capability IN ('execute','write') AND m.role IN ('owner','developer')))
+        AND (g.capabilities @> jsonb_build_array('read') OR ((g.capabilities @> jsonb_build_array('execute') OR g.capabilities @> jsonb_build_array('write')) AND m.role IN ('owner','developer')))
         ORDER BY d.id,w.name,w.id,b.id LIMIT 201").select_as().await?;
     if rows.len() > MAX_BINDINGS {
         return Err(laravel::abort_with(422, "project_context_limit_exceeded"));
@@ -94,12 +96,18 @@ pub async fn get(actor: u64, org: &str, selector: &str) -> laravel::Result<Proje
             online: false,
             workspaces: Vec::new(),
         });
+        let caps = if row.requested_capabilities.is_empty() {
+            vec![row.requested_capability.clone()]
+        } else {
+            row.requested_capabilities
+        };
         machine.workspaces.push(WorkspaceTarget {
             binding_id: row.binding_id,
             workspace_id: row.workspace_id,
             workspace_name: row.workspace_name,
             requested_root: row.requested_root,
             requested_capability: row.requested_capability,
+            requested_capabilities: caps,
         });
     }
     let mut machines: Vec<_> = grouped.into_values().collect();

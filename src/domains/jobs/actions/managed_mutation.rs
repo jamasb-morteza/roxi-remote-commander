@@ -28,9 +28,9 @@ async fn load(
         JOIN users u ON u.id=j.actor_id JOIN devices d ON d.id=j.device_id AND d.organization_id=j.organization_id
         JOIN project_machine_context mc ON mc.organization_id=j.organization_id AND mc.project_id=j.project_id AND mc.device_id=j.device_id
         WHERE j.id=CAST({id} AS uuid) AND j.organization_id=CAST({org} AS uuid) AND j.device_id=CAST({device} AS uuid)
-        AND b.state='pending' AND g.capability='write' AND m.role IN ('owner','developer') AND u.email_verified_at IS NOT NULL AND d.revoked_at IS NULL
+        AND b.state='pending' AND (g.capabilities @> jsonb_build_array('write') OR g.capability='write') AND m.role IN ('owner','developer') AND u.email_verified_at IS NOT NULL AND d.revoked_at IS NULL
         AND mc.environment IN ('development','testing') AND j.project_target->>'environment' IN ('development','testing')
-        AND j.project_target->'workspace'->>'requested_capability'='write'
+        AND (j.project_target->'workspace'->>'requested_capability'='write' OR COALESCE(j.project_target->'workspace'->'requested_capabilities', '[]'::jsonb) @> jsonb_build_array('write'))
         AND j.project_target->'workspace'->>'requested_root'=b.requested_root
         AND j.project_target->'workspace'->>'workspace_id'=b.workspace_id::text
         AND j.operation->>'kind' IN ('write_file','edit_file','apply_batch_edits','create_directory','move')

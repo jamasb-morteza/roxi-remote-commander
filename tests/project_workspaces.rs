@@ -1168,3 +1168,82 @@ async fn quick_folder_creates_workspace_binding_grant_and_default_machine_contex
     assert_eq!(show_project::execute(owner.id, &o, &project).await?.workspaces.len(), 1);
     Ok(())
 }
+
+#[laravel::test]
+async fn multiselect_grant_capabilities_support_combined_read_write_execute(_app: Application) -> laravel::Result<()> {
+    use app::domains::projects::actions::{project_context, quick_folder};
+    let owner = User::factory().create().await?;
+    let viewer = User::factory().create().await?;
+    let o = org(&owner, "MultiCap Org").await?;
+    member(&o, &viewer).await?;
+    let project = create_project::execute(owner.id, &o, "MultiCap Project").await?;
+    manage_member::set(owner.id, &o, &project, &viewer.id.to_string(), "viewer").await?;
+    let device_id = device(&o, &"ef".repeat(32)).await?;
+
+    let all_caps = vec!["read".to_string(), "write".to_string(), "execute".to_string()];
+    let binding_id = quick_folder::execute_with_capabilities(
+        owner.id,
+        &o,
+        &project,
+        "Full Access Repo",
+        &device_id,
+        "/home/user/projects/full",
+        None,
+        Some(&all_caps),
+    )
+    .await?;
+
+    let detail = show_project::execute(owner.id, &o, &project).await?;
+    assert_eq!(detail.grants.len(), 1);
+    assert_eq!(detail.grants[0].capability, "execute");
+    assert_eq!(detail.grants[0].capabilities, vec!["read", "write", "execute"]);
+
+    let ctx = project_context::get(owner.id, &o, &project).await?;
+    assert_eq!(ctx.machines.len(), 1);
+    assert_eq!(
+        ctx.machines[0].workspaces[0].requested_capabilities,
+        vec!["read", "write", "execute"]
+    );
+
+    // Update owner grant to Read + Edit only (no execute)
+    let rw_caps = vec!["write".to_string()];
+    manage_grant::set_capabilities(
+        owner.id,
+        &o,
+        &project,
+        &binding_id,
+        &owner.id.to_string(),
+        None,
+        Some(&rw_caps),
+    )
+    .await?;
+    let updated = show_project::execute(owner.id, &o, &project).await?;
+    assert_eq!(updated.grants[0].capability, "write");
+    assert_eq!(updated.grants[0].capabilities, vec!["read", "write"]);
+
+    // Viewer cannot receive write or execute capabilities, only read
+    assert!(
+        manage_grant::set_capabilities(
+            owner.id,
+            &o,
+            &project,
+            &binding_id,
+            &viewer.id.to_string(),
+            None,
+            Some(&all_caps),
+        )
+        .await
+        .is_err()
+    );
+    manage_grant::set_capabilities(
+        owner.id,
+        &o,
+        &project,
+        &binding_id,
+        &viewer.id.to_string(),
+        None,
+        Some(&vec!["read".to_string()]),
+    )
+    .await?;
+    Ok(())
+}

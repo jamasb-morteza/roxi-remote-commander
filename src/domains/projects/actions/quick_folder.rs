@@ -42,6 +42,29 @@ pub async fn execute(
     requested_root: &str,
     capability: &str,
 ) -> laravel::Result<String> {
+    execute_with_capabilities(
+        actor,
+        org,
+        project,
+        name,
+        device_id,
+        requested_root,
+        Some(capability),
+        None,
+    )
+    .await
+}
+
+pub async fn execute_with_capabilities(
+    actor: u64,
+    org: &str,
+    project: &str,
+    name: &str,
+    device_id: &str,
+    requested_root: &str,
+    capability: Option<&str>,
+    capabilities: Option<&[String]>,
+) -> laravel::Result<String> {
     for id in [org, project, device_id] {
         validate_id(id)?;
     }
@@ -56,10 +79,12 @@ pub async fn execute(
             || path.components().any(|c| matches!(c, Component::ParentDir)),
         422,
     )?;
-    laravel::abort_unless(matches!(capability, "read" | "write" | "execute"), 422)?;
-    if capability == "write" {
+    let caps = super::manage_grant::normalize_capabilities(capability, capabilities)?;
+    if caps.iter().any(|c| c == "write") {
         laravel::abort_unless(crate::config::alpha_web::operations_enabled(), 404)?;
     }
+    let primary = super::manage_grant::primary_capability(&caps).to_string();
+    let caps_json = serde_json::to_string(&caps).map_err(|_| laravel::abort(500))?;
 
     db::transaction(async |tx| {
         db::query!(
@@ -96,7 +121,7 @@ pub async fn execute(
 
         db::query!(
             tx,
-            "INSERT INTO workspace_grants(organization_id,project_id,binding_id,user_id,capability) VALUES (CAST({org} AS uuid),CAST({project} AS uuid),CAST({binding_id} AS uuid),{actor},{capability})"
+            "INSERT INTO workspace_grants(organization_id,project_id,binding_id,user_id,capability,capabilities) VALUES (CAST({org} AS uuid),CAST({project} AS uuid),CAST({binding_id} AS uuid),{actor},{primary},CAST({caps_json} AS jsonb))"
         )
         .insert()
         .await?;

@@ -32,10 +32,10 @@ pub async fn execute(
             JOIN project_machine_context mc ON mc.project_id=j.project_id AND mc.organization_id=j.organization_id AND mc.device_id=j.device_id
             WHERE j.id=CAST({id} AS uuid) AND j.organization_id=CAST({org} AS uuid) AND j.project_id=CAST({project} AS uuid)
             AND j.actor_id={actor} AND j.operation->>'kind'='start_process' AND (j.operation->>'recipe'='workspace_probe_hold_v1' OR (j.operation->>'recipe' IN ('workspace_manifest_check_v1','workspace_executable_v1','owner_shell_v1','verify_v1','git_ops_v1','patch_verify_v1','service_inspect_v1') AND {action}='stop'))
-            AND b.state='pending' AND g.capability='execute' AND m.role IN ('owner','developer') AND u.email_verified_at IS NOT NULL
+            AND b.state='pending' AND (g.capabilities @> jsonb_build_array('execute') OR g.capability='execute') AND m.role IN ('owner','developer') AND u.email_verified_at IS NOT NULL
             AND d.revoked_at IS NULL AND p.revoked_at IS NULL AND mc.environment IN ('development','testing')
             AND j.project_target->>'environment' IN ('development','testing')
-            AND j.project_target->'workspace'->>'requested_capability'='execute'
+            AND (j.project_target->'workspace'->>'requested_capability'='execute' OR COALESCE(j.project_target->'workspace'->'requested_capabilities', '[]'::jsonb) @> jsonb_build_array('execute'))
             AND j.project_target->'workspace'->>'requested_root'=b.requested_root
             AND j.project_target->'workspace'->>'workspace_id'=b.workspace_id::text
             FOR UPDATE OF j FOR SHARE OF b,g,m,om,u,mc").scalar::<String>().await?.or_abort(404)?;

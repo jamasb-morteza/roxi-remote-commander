@@ -41,11 +41,11 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str) -> laravel::Result<
               AND (
                 (j.operation->>'kind' IN ('read_file','read_multiple_files','get_file_info','get_repo_brief','get_code_outline','read_symbol','search_files','list_directory'))
                 OR (j.operation->>'kind' IN ('write_file','edit_file','apply_batch_edits','create_directory','move')
-                    AND g.capability='write' AND m.role IN ('owner','developer')
+                    AND (g.capabilities @> jsonb_build_array('write') OR g.capability='write') AND m.role IN ('owner','developer')
                     AND mc.environment IN ('development','testing')
                     AND j.project_target->>'environment' IN ('development','testing'))
                 OR (j.operation->>'kind'='start_process'
-                    AND g.capability='execute' AND m.role IN ('owner','developer')
+                    AND (g.capabilities @> jsonb_build_array('execute') OR g.capability='execute') AND m.role IN ('owner','developer')
                     AND mc.environment IN ('development','testing')
                     AND j.project_target->>'environment' IN ('development','testing')
                     AND j.process_oauth_binding_id IS NOT NULL

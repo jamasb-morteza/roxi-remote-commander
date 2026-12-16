@@ -26,6 +26,8 @@ pub struct WorkspaceTarget {
     pub workspace_name: String,
     pub requested_root: String,
     pub requested_capability: String,
+    #[serde(default)]
+    pub requested_capabilities: Vec<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct ProjectMachine {

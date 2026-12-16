@@ -93,14 +93,15 @@ pub async fn add_folder(
     Params((org, id)): Params<(String, String)>,
     Valid(input): Valid<QuickFolderInput>,
 ) -> laravel::Result<Redirect> {
-    quick_folder::execute(
+    quick_folder::execute_with_capabilities(
         user.id,
         &org,
         &id,
         &input.name,
         &input.device_id,
         &input.requested_root,
-        &input.capability,
+        input.capability.as_deref(),
+        input.capabilities.as_deref(),
     )
     .await?;
     Ok(back(&org, &id))
@@ -125,7 +126,16 @@ pub async fn grant(
     Params((org, id, binding)): Params<(String, String, String)>,
     Valid(input): Valid<GrantInput>,
 ) -> laravel::Result<Redirect> {
-    manage_grant::set(user.id, &org, &id, &binding, &input.user_id, &input.capability).await?;
+    manage_grant::set_capabilities(
+        user.id,
+        &org,
+        &id,
+        &binding,
+        &input.user_id,
+        input.capability.as_deref(),
+        input.capabilities.as_deref(),
+    )
+    .await?;
     Ok(back(&org, &id))
 }
 pub async fn remove_grant(

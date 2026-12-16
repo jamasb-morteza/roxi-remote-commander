@@ -66,8 +66,8 @@ async fn load(
         AND (NOT {process_only} OR (j.operation->>'kind'='start_process' AND p.id IS NOT NULL))
         AND (NOT {exclude_process} OR j.operation->>'kind' IS DISTINCT FROM 'start_process')
         AND j.project_target IS NOT NULL AND u.email_verified_at IS NOT NULL AND b.state='pending' AND d.revoked_at IS NULL AND p.revoked_at IS NULL
-        AND (g.capability='read' OR (g.capability IN ('execute','write') AND m.role IN ('owner','developer'))) AND (j.operation->>'kind' IS DISTINCT FROM 'start_process' OR
-        (g.capability='execute' AND m.role IN ('owner','developer')))").select_one_as().await?.or_abort(404)
+        AND (g.capabilities @> jsonb_build_array('read') OR g.capability='read' OR ((g.capabilities @> jsonb_build_array('execute') OR g.capabilities @> jsonb_build_array('write') OR g.capability IN ('execute','write')) AND m.role IN ('owner','developer'))) AND (j.operation->>'kind' IS DISTINCT FROM 'start_process' OR
+        ((g.capabilities @> jsonb_build_array('execute') OR g.capability='execute') AND m.role IN ('owner','developer')))").select_one_as().await?.or_abort(404)
 }
 
 #[derive(Debug, Serialize)]

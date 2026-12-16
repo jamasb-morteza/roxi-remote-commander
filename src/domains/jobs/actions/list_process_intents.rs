@@ -23,7 +23,7 @@ pub async fn execute(actor: u64, org: &str, project_id: &str) -> laravel::Result
         JOIN devices d ON d.id=j.device_id AND d.organization_id=j.organization_id
         JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id
         WHERE j.organization_id=CAST({org} AS uuid) AND j.project_id=CAST({project_id} AS uuid)
-        AND j.actor_id={actor} AND j.operation->>'kind'='start_process' AND g.capability='execute'
+        AND j.actor_id={actor} AND j.operation->>'kind'='start_process' AND (g.capabilities @> jsonb_build_array('execute') OR g.capability='execute')
         AND m.role IN ('owner','developer') AND u.email_verified_at IS NOT NULL AND b.state='pending'
         AND d.revoked_at IS NULL AND p.revoked_at IS NULL
         ORDER BY j.created_at DESC,j.id DESC LIMIT 100").select_as().await?)
