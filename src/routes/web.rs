@@ -136,6 +136,12 @@ pub fn routes(route: &mut Router) {
             .post("/organizations/{org}/projects/{project}/rename", projects::rename)
             .middleware(Throttle::per_minute(30).bucket("project-write"));
         route
+            .post("/organizations/{org}/projects/{project}/transfer", projects::transfer)
+            .middleware(Throttle::per_minute(20).bucket("project-write"));
+        route
+            .post("/organizations/{org}/projects/{project}/delete", projects::destroy)
+            .middleware(Throttle::per_minute(20).bucket("project-write"));
+        route
             .post(
                 "/organizations/{org}/projects/{project}/machines",
                 projects::machine_context,

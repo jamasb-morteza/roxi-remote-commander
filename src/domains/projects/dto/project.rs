@@ -6,6 +6,12 @@ pub struct CreateNamedResource {
 }
 #[laravel::input]
 #[validate(authenticated)]
+pub struct TransferProjectInput {
+    #[validate(required, max_length(36))]
+    pub target_organization_id: String,
+}
+#[laravel::input]
+#[validate(authenticated)]
 pub struct ProjectMemberInput {
     #[validate(required, max_length(20))]
     pub user_id: String,

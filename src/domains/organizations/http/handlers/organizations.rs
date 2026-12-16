@@ -37,8 +37,13 @@ pub async fn show(user: Authenticated<User>, Params(id): Params<String>) -> lara
     let can_manage = user.email_verified_at.is_some()
         && crate::domains::organizations::policies::membership::Role::from_db(&organization.role)
             .is_some_and(|role| role.manages_devices());
+    let transfer_organizations = list_organizations::execute(user.id)
+        .await?
+        .into_iter()
+        .filter(|o| o.id != id && matches!(o.role.as_str(), "owner" | "admin"))
+        .collect::<Vec<_>>();
     Ok(inertia::render(
         "Organization",
-        props! { organization => organization, devices => devices, canManage => can_manage, members => members, canManageMembers => can_manage_members, projects => projects, profiles => profiles, verified => verified },
+        props! { organization => organization, devices => devices, canManage => can_manage, members => members, canManageMembers => can_manage_members, projects => projects, transferOrganizations => transfer_organizations, profiles => profiles, verified => verified },
     ))
 }

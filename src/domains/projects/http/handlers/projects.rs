@@ -1,15 +1,18 @@
 use crate::{
     domains::{
         devices::actions::list_devices,
-        organizations::actions::list_members,
+        organizations::actions::{list_members, list_organizations},
         projects::{
             actions::{
-                create_project, create_workspace, manage_binding, manage_grant, manage_member, quick_folder,
-                rename_project, show_project,
+                create_project, create_workspace, delete_project, manage_binding, manage_grant, manage_member,
+                quick_folder, rename_project, show_project, transfer_project,
             },
             dto::{
                 context::MachineContextInput,
-                project::{BindingInput, CreateNamedResource, GrantInput, ProjectMemberInput, QuickFolderInput},
+                project::{
+                    BindingInput, CreateNamedResource, GrantInput, ProjectMemberInput, QuickFolderInput,
+                    TransferProjectInput,
+                },
             },
         },
     },
@@ -39,6 +42,24 @@ pub async fn rename(
     rename_project::execute(user.id, &org, &id, &input.name).await?;
     Ok(back(&org, &id))
 }
+pub async fn transfer(
+    user: Authenticated<User>,
+    Params((org, id)): Params<(String, String)>,
+    Valid(input): Valid<TransferProjectInput>,
+) -> laravel::Result<Redirect> {
+    transfer_project::execute(user.id, &org, &id, &input.target_organization_id).await?;
+    Ok(Redirect::to(format!(
+        "/organizations/{}/projects/{id}",
+        input.target_organization_id
+    )))
+}
+pub async fn destroy(
+    user: Authenticated<User>,
+    Params((org, id)): Params<(String, String)>,
+) -> laravel::Result<Redirect> {
+    delete_project::execute(user.id, &org, &id).await?;
+    Ok(Redirect::to(format!("/organizations/{org}")))
+}
 pub async fn show(user: Authenticated<User>, Params((org, id)): Params<(String, String)>) -> laravel::Result<Page> {
     let detail = show_project::execute(user.id, &org, &id).await?;
     let can_manage = user.email_verified_at.is_some() && detail.project.role == "owner";
@@ -55,6 +76,15 @@ pub async fn show(user: Authenticated<User>, Params((org, id)): Params<(String, 
     } else {
         vec![]
     };
+    let transfer_organizations = if can_manage {
+        list_organizations::execute(user.id)
+            .await?
+            .into_iter()
+            .filter(|o| o.id != org && matches!(o.role.as_str(), "owner" | "admin"))
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
     let context = if user.email_verified_at.is_some() {
         Some(crate::domains::projects::actions::project_context::get(user.id, &org, &id).await?)
     } else {
@@ -62,7 +92,7 @@ pub async fn show(user: Authenticated<User>, Params((org, id)): Params<(String, 
     };
     Ok(inertia::render(
         "Project",
-        props! { organizationId => org, detail => detail, canManage => can_manage, eligibleMembers => eligible_members, devices => devices, machines => machines, projectContext => context, operationsEnabled => crate::config::alpha_web::operations_enabled() },
+        props! { organizationId => org, detail => detail, canManage => can_manage, eligibleMembers => eligible_members, devices => devices, machines => machines, transferOrganizations => transfer_organizations, projectContext => context, operationsEnabled => crate::config::alpha_web::operations_enabled() },
     ))
 }
 pub async fn set_member(

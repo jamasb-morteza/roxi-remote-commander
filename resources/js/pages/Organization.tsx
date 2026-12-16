@@ -3,6 +3,7 @@ import { Head, Link, router, useForm } from '@inertiajs/react';
 import { toast } from '@ui-sdk/react/toast';
 import {
     Activity,
+    ArrowLeftRight,
     ArrowRight,
     ChevronDown,
     Copy,
@@ -66,6 +67,7 @@ type Profile = {
 };
 type ProjectSummary = { id: string; name: string; role: string };
 type MemberSummary = { user_id: string; name: string; role: string };
+type TransferOrganization = { id: string; name: string; role: string };
 
 type TabKey = 'projects' | 'computers' | 'team';
 
@@ -83,6 +85,7 @@ export default function Organization({
     canManageMembers,
     members,
     projects,
+    transferOrganizations = [],
     profiles,
     verified,
     status,
@@ -93,6 +96,7 @@ export default function Organization({
     canManageMembers: boolean;
     members: MemberSummary[];
     projects: ProjectSummary[];
+    transferOrganizations?: TransferOrganization[];
     profiles: Profile[];
     verified: boolean;
     status?: string;
@@ -102,6 +106,8 @@ export default function Organization({
     const [connectSheetOpen, setConnectSheetOpen] = useState(false);
     const [inviteOpen, setInviteOpen] = useState(false);
     const [renamingProject, setRenamingProject] = useState<ProjectSummary | null>(null);
+    const [transferringProject, setTransferringProject] = useState<ProjectSummary | null>(null);
+    const [deletingProject, setDeletingProject] = useState<ProjectSummary | null>(null);
     const [confirmAction, setConfirmAction] = useState<ConfirmState>(null);
     const [deviceLabel, setDeviceLabel] = useState('my-computer');
     const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -111,6 +117,9 @@ export default function Organization({
     const inviteForm = useForm({ email: '', role: 'member' });
     const projectForm = useForm({ name: '' });
     const renameForm = useForm({ name: '' });
+    const transferForm = useForm({
+        target_organization_id: transferOrganizations.length === 1 ? transferOrganizations[0].id : '',
+    });
 
     const legacyDevices = devices.filter((device) => !profiles.some((profile) => profile.device_id === device.id));
     const installations = [...new Set(profiles.map((profile) => profile.installation_id))];
@@ -142,6 +151,15 @@ export default function Organization({
         setRenamingProject(project);
         renameForm.setData('name', project.name);
         renameForm.clearErrors();
+    };
+
+    const openTransferDialog = (project: ProjectSummary) => {
+        setTransferringProject(project);
+        transferForm.setData(
+            'target_organization_id',
+            transferOrganizations.length === 1 ? transferOrganizations[0].id : '',
+        );
+        transferForm.clearErrors();
     };
 
     return (
@@ -284,12 +302,30 @@ export default function Organization({
                                                             Rename project
                                                         </DropdownMenuItem>
                                                     )}
+                                                    {project.role === 'owner' && transferOrganizations.length > 0 && (
+                                                        <DropdownMenuItem onSelect={() => openTransferDialog(project)}>
+                                                            <ArrowLeftRight className="size-4" />
+                                                            Transfer to organization
+                                                        </DropdownMenuItem>
+                                                    )}
                                                     <DropdownMenuItem
                                                         onSelect={() => void copyText(project.id, 'Project ID')}
                                                     >
                                                         <Copy className="size-4" />
                                                         Copy project ID
                                                     </DropdownMenuItem>
+                                                    {project.role === 'owner' && (
+                                                        <>
+                                                            <DropdownMenuSeparator />
+                                                            <DropdownMenuItem
+                                                                variant="destructive"
+                                                                onSelect={() => setDeletingProject(project)}
+                                                            >
+                                                                <Trash2 className="size-4" />
+                                                                Delete project
+                                                            </DropdownMenuItem>
+                                                        </>
+                                                    )}
                                                 </DropdownMenuContent>
                                             </DropdownMenu>
                                         </div>
@@ -1051,6 +1087,118 @@ export default function Organization({
                     </SheetFooter>
                 </SheetContent>
             </Sheet>
+
+            {/* DIALOG: Transfer Project */}
+            <Dialog open={transferringProject !== null} onOpenChange={(open) => !open && setTransferringProject(null)}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle className="flex items-center gap-2">
+                            <ArrowLeftRight className="size-4 text-primary" />
+                            Transfer {transferringProject?.name}
+                        </DialogTitle>
+                        <DialogDescription>
+                            Move this project, its folders, bindings, grants, and machine settings to another
+                            organization where you are an owner or admin.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <form
+                        className="space-y-4"
+                        onSubmit={(e) => {
+                            e.preventDefault();
+                            if (!transferringProject) return;
+                            const targetOrg = transferForm.data.target_organization_id;
+                            const pid = transferringProject.id;
+                            transferForm.post(base + '/projects/' + pid + '/transfer', {
+                                onSuccess: () => {
+                                    setTransferringProject(null);
+                                    toast.success('Project transferred');
+                                    router.visit(`/organizations/${targetOrg}/projects/${pid}`);
+                                },
+                            });
+                        }}
+                    >
+                        <div className="space-y-1.5">
+                            <Label htmlFor="org-transfer-target">Destination organization</Label>
+                            <select
+                                id="org-transfer-target"
+                                required
+                                className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                                value={transferForm.data.target_organization_id}
+                                onChange={(e) => transferForm.setData('target_organization_id', e.target.value)}
+                            >
+                                <option value="">Select destination organization…</option>
+                                {transferOrganizations.map((org) => (
+                                    <option key={org.id} value={org.id}>
+                                        {org.name} ({org.role})
+                                    </option>
+                                ))}
+                            </select>
+                            {transferForm.errors.target_organization_id && (
+                                <p className="text-xs text-destructive">
+                                    {transferForm.errors.target_organization_id}
+                                </p>
+                            )}
+                            <p className="text-xs text-muted-foreground">
+                                Projects with recorded job history cannot be transferred; any other project members and
+                                bound devices must be present in the destination organization.
+                            </p>
+                        </div>
+                        <DialogFooter>
+                            <Button type="button" variant="outline" onClick={() => setTransferringProject(null)}>
+                                Cancel
+                            </Button>
+                            <Button
+                                type="submit"
+                                disabled={transferForm.processing || !transferForm.data.target_organization_id}
+                            >
+                                {transferForm.processing ? 'Transferring…' : 'Transfer project'}
+                            </Button>
+                        </DialogFooter>
+                    </form>
+                </DialogContent>
+            </Dialog>
+
+            {/* DIALOG: Delete Project */}
+            <Dialog open={deletingProject !== null} onOpenChange={(open) => !open && setDeletingProject(null)}>
+                <DialogContent>
+                    <DialogHeader>
+                        <DialogTitle className="text-destructive">Delete {deletingProject?.name}?</DialogTitle>
+                        <DialogDescription>
+                            This permanently removes the project and its configured folders and grants from this
+                            organization. Local files on your computers are never deleted.
+                        </DialogDescription>
+                    </DialogHeader>
+                    <DialogFooter>
+                        <Button type="button" variant="outline" onClick={() => setDeletingProject(null)}>
+                            Cancel
+                        </Button>
+                        <Button
+                            type="button"
+                            variant="destructive"
+                            onClick={() => {
+                                if (!deletingProject) return;
+                                const pid = deletingProject.id;
+                                router.post(
+                                    base + '/projects/' + pid + '/delete',
+                                    {},
+                                    {
+                                        preserveScroll: true,
+                                        onSuccess: () => {
+                                            setDeletingProject(null);
+                                            toast.success('Project deleted');
+                                        },
+                                        onError: () => {
+                                            toast.error('Could not delete project (check if jobs exist).');
+                                        },
+                                    },
+                                );
+                            }}
+                        >
+                            Delete project
+                        </Button>
+                    </DialogFooter>
+                </DialogContent>
+            </Dialog>
 
             {/* DIALOG: Confirmation */}
             <Dialog open={confirmAction !== null} onOpenChange={(open) => !open && setConfirmAction(null)}>

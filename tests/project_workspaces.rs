@@ -1247,3 +1247,58 @@ async fn multiselect_grant_capabilities_support_combined_read_write_execute(_app
     .await?;
     Ok(())
 }
+
+#[laravel::test]
+async fn project_owner_can_transfer_and_delete_project_and_non_owners_are_denied(
+    app: Application,
+) -> laravel::Result<()> {
+    use app::domains::projects::actions::{delete_project, transfer_project};
+
+    let owner = User::factory().create().await?;
+    let developer = User::factory().create().await?;
+    let outsider = User::factory().create().await?;
+    let src_org = org(&owner, "Source Org").await?;
+    let dst_org = org(&owner, "Destination Org").await?;
+    let other_org = org(&outsider, "Outsider Org").await?;
+    member(&src_org, &developer).await?;
+
+    let project_id = create_project::execute(owner.id, &src_org, "Movable Project").await?;
+    let ws_id = create_workspace::execute(owner.id, &src_org, &project_id, "Main Folder").await?;
+    let src_dev = device(&src_org, &"55".repeat(32)).await?;
+    let _dst_dev = device(&dst_org, &"56".repeat(32)).await?;
+    let binding_id = manage_binding::create(owner.id, &src_org, &project_id, &ws_id, &src_dev, "/opt/movable").await?;
+    manage_grant::set(owner.id, &src_org, &project_id, &binding_id, &owner.id.to_string(), "read").await?;
+
+    // Non-owner and transfer to unauthorized org are rejected.
+    member(&src_org, &developer).await?;
+    manage_member::set(owner.id, &src_org, &project_id, &developer.id.to_string(), "developer").await?;
+    assert!(transfer_project::execute(developer.id, &src_org, &project_id, &dst_org).await.is_err());
+    assert!(transfer_project::execute(owner.id, &src_org, &project_id, &other_org).await.is_err());
+    // Remove non-owner project member so project is solo-owned before moving across orgs.
+    manage_member::remove(owner.id, &src_org, &project_id, &developer.id.to_string()).await?;
+
+    // HTTP transfer route works for verified owner and moves project + workspace + binding.
+    app.post(format!("/organizations/{src_org}/projects/{project_id}/transfer"))
+        .acting_as(&owner)
+        .form([("target_organization_id", dst_org.as_str())])
+        .await
+        .assert_redirect();
+    assert!(show_project::execute(owner.id, &src_org, &project_id).await.is_err());
+    let moved = show_project::execute(owner.id, &dst_org, &project_id).await?;
+    assert_eq!(moved.project.name, "Movable Project");
+    assert_eq!(moved.workspaces.len(), 1);
+    assert_eq!(moved.bindings.len(), 1);
+    assert_eq!(moved.bindings[0].id, binding_id);
+
+    // Non-owner cannot delete; verified owner can delete via HTTP route.
+    app.post(format!("/organizations/{dst_org}/projects/{project_id}/delete"))
+        .acting_as(&developer)
+        .await
+        .assert_status(404);
+    app.post(format!("/organizations/{dst_org}/projects/{project_id}/delete"))
+        .acting_as(&owner)
+        .await
+        .assert_redirect();
+    assert!(delete_project::execute(owner.id, &dst_org, &project_id).await.is_err());
+    Ok(())
+}
