@@ -1114,6 +1114,9 @@ export default function Organization({
                                     toast.success('Project transferred');
                                     router.visit(`/organizations/${targetOrg}/projects/${pid}`);
                                 },
+                                onError: () => {
+                                    toast.error('Could not transfer project. Make sure no active jobs are running.');
+                                },
                             });
                         }}
                     >
@@ -1139,8 +1142,9 @@ export default function Organization({
                                 </p>
                             )}
                             <p className="text-xs text-muted-foreground">
-                                Projects with recorded job history cannot be transferred; any other project members and
-                                bound devices must be present in the destination organization.
+                                Folders stay intact with the same project ID. Computers not enrolled in the destination
+                                organization will be detached so you can link them there. Active in-progress jobs must
+                                finish or be cancelled first.
                             </p>
                         </div>
                         <DialogFooter>

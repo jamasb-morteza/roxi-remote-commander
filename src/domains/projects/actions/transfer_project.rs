@@ -1,8 +1,6 @@
-use crate::domains::projects::{
-    actions::manage_machine::valid_label,
-    policies::project::validate_id,
-};
+use crate::domains::projects::{actions::manage_machine::valid_label, policies::project::validate_id};
 use laravel::{db, prelude::*};
+use std::collections::HashSet;
 
 fn sanitize_alias(display_name: &str) -> String {
     let mut out = String::new();
@@ -57,25 +55,31 @@ pub async fn execute(actor: u64, source_org: &str, project: &str, target_org: &s
         .await?
         .or_abort(404)?;
 
-        let has_intents = db::query!(
+        let (project_name, project_created_at): (String, String) = db::query!(
             tx,
-            "SELECT EXISTS(SELECT 1 FROM remote_job_intents WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid))"
+            "SELECT name, created_at::text FROM projects WHERE organization_id=CAST({source_org} AS uuid) AND id=CAST({project} AS uuid) FOR UPDATE"
         )
-        .scalar::<bool>()
+        .select_as::<(String, String)>()
         .await?
-        .unwrap_or(false);
-        laravel::abort_if(has_intents, 409)?;
-
-        let project_name = db::query!(
-            tx,
-            "SELECT name FROM projects WHERE organization_id=CAST({source_org} AS uuid) AND id=CAST({project} AS uuid) FOR UPDATE"
-        )
-        .scalar::<String>()
-        .await?
+        .into_iter()
+        .next()
         .or_abort(404)?;
 
-        // Reconcile project_memberships with target organization memberships first.
-        // Actor becomes project owner in target org; any other member must also belong to target org.
+        // Lock existing intents and block transfer only while active/in-flight jobs exist.
+        let intent_states: Vec<String> = db::query!(
+            tx,
+            "SELECT state FROM remote_job_intents WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid) FOR UPDATE"
+        )
+        .select_as::<String>()
+        .await?;
+        if intent_states
+            .iter()
+            .any(|state| matches!(state.as_str(), "pending_approval" | "claimed"))
+        {
+            return Err(laravel::abort_with(409, "active_jobs_in_progress"));
+        }
+
+        // Preserve non-owner project members who also belong to the destination organization.
         let non_owner_members: Vec<(i64, String)> = db::query!(
             tx,
             "SELECT m.user_id, m.role FROM project_memberships m WHERE m.organization_id=CAST({source_org} AS uuid) AND m.project_id=CAST({project} AS uuid) AND m.user_id <> {actor}"
@@ -83,7 +87,8 @@ pub async fn execute(actor: u64, source_org: &str, project: &str, target_org: &s
         .select_as::<(i64, String)>()
         .await?;
 
-        for (member_user_id, _role) in &non_owner_members {
+        let mut kept_members: Vec<(i64, String)> = Vec::new();
+        for (member_user_id, role) in non_owner_members {
             let in_target = db::query!(
                 tx,
                 "SELECT EXISTS(SELECT 1 FROM organization_memberships WHERE organization_id=CAST({target_org} AS uuid) AND user_id={member_user_id})"
@@ -91,145 +96,116 @@ pub async fn execute(actor: u64, source_org: &str, project: &str, target_org: &s
             .scalar::<bool>()
             .await?
             .unwrap_or(false);
-            laravel::abort_unless(in_target, 409)?;
+            if in_target {
+                let effective_role = if role == "owner" { "developer".to_string() } else { role };
+                kept_members.push((member_user_id, effective_role));
+            }
         }
+        let mut kept_user_ids: HashSet<i64> = kept_members.iter().map(|(uid, _)| *uid).collect();
+        kept_user_ids.insert(actor as i64);
 
-        // Check that every bound device exists in target org (or can be matched by public_key_fingerprint).
-        let bound_devices: Vec<(String, String, String)> = db::query!(
+        // Snapshot workspaces before removing the source-organization project rows.
+        let workspaces: Vec<(String, String, String)> = db::query!(
             tx,
-            "SELECT DISTINCT b.device_id::text AS device_id, d.display_name, d.public_key_fingerprint FROM workspace_device_bindings b JOIN devices d ON d.id=b.device_id AND d.organization_id=b.organization_id WHERE b.organization_id=CAST({source_org} AS uuid) AND b.project_id=CAST({project} AS uuid)"
+            "SELECT id::text, name, created_at::text FROM workspaces WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid) ORDER BY created_at, id"
         )
         .select_as::<(String, String, String)>()
         .await?;
 
-        let mut device_map: Vec<(String, String, String)> = Vec::with_capacity(bound_devices.len());
-        for (old_dev_id, display_name, fp) in bound_devices {
-            let same_org_dev = db::query!(
+        // Match bound devices in the destination organization when available; unmatched source-org
+        // devices are detached cleanly so workspaces remain intact and ready to re-link.
+        let bound_devices: Vec<(String, String)> = db::query!(
+            tx,
+            "SELECT DISTINCT b.device_id::text AS device_id, d.public_key_fingerprint FROM workspace_device_bindings b JOIN devices d ON d.id=b.device_id AND d.organization_id=b.organization_id WHERE b.organization_id=CAST({source_org} AS uuid) AND b.project_id=CAST({project} AS uuid)"
+        )
+        .select_as::<(String, String)>()
+        .await?;
+
+        let mut device_map: Vec<(String, String)> = Vec::new();
+        for (old_dev_id, fp) in bound_devices {
+            let target_dev = db::query!(
                 tx,
-                "SELECT id::text FROM devices WHERE organization_id=CAST({target_org} AS uuid) AND id=CAST({old_dev_id} AS uuid)"
+                "SELECT id::text FROM devices WHERE organization_id=CAST({target_org} AS uuid) AND (id=CAST({old_dev_id} AS uuid) OR (public_key_fingerprint={fp} AND revoked_at IS NULL)) ORDER BY (id=CAST({old_dev_id} AS uuid)) DESC LIMIT 1"
             )
             .scalar::<String>()
             .await?;
-            let new_dev_id = if let Some(found) = same_org_dev {
-                found
-            } else {
-                db::query!(
-                    tx,
-                    "SELECT id::text FROM devices WHERE organization_id=CAST({target_org} AS uuid) AND public_key_fingerprint={fp} AND revoked_at IS NULL LIMIT 1"
-                )
-                .scalar::<String>()
-                .await?
-                .or_abort(409)?
-            };
-            device_map.push((old_dev_id, new_dev_id, display_name));
+            if let Some(new_dev_id) = target_dev {
+                device_map.push((old_dev_id, new_dev_id));
+            }
         }
-
-        let map_device = |old_id: &str| -> laravel::Result<String> {
+        let map_device = |old_id: &str| -> Option<String> {
             device_map
                 .iter()
-                .find(|(o, _, _)| o == old_id)
-                .map(|(_, n, _)| n.clone())
-                .ok_or_else(|| laravel::abort(409))
+                .find(|(o, _)| o == old_id)
+                .map(|(_, n)| n.clone())
         };
 
-        // Insert transferred project row with the same project UUID so external references remain valid.
-        let inserted = db::query!(
+        let source_bindings: Vec<(String, String, String, String, String, String)> = db::query!(
             tx,
-            "INSERT INTO projects(id, organization_id, name) VALUES(CAST({project} AS uuid), CAST({target_org} AS uuid), {project_name}) ON CONFLICT DO NOTHING"
+            "SELECT id::text, workspace_id::text, device_id::text, requested_root, state, created_at::text FROM workspace_device_bindings WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid) ORDER BY created_at, id"
         )
-        .update()
-        .await?;
-        laravel::abort_unless(inserted == 1, 409)?;
-
-        // Owner membership in target org
-        db::query!(
-            tx,
-            "INSERT INTO project_memberships(organization_id, project_id, user_id, role) VALUES(CAST({target_org} AS uuid), CAST({project} AS uuid), {actor}, 'owner')"
-        )
-        .insert()
+        .select_as::<(String, String, String, String, String, String)>()
         .await?;
 
-        for (member_user_id, role) in non_owner_members {
-            let effective_role = if role == "owner" { "developer".to_string() } else { role };
-            db::query!(
-                tx,
-                "INSERT INTO project_memberships(organization_id, project_id, user_id, role) VALUES(CAST({target_org} AS uuid), CAST({project} AS uuid), {member_user_id}, {effective_role})"
-            )
-            .insert()
-            .await?;
+        let mut kept_bindings: Vec<(String, String, String, String, String, String)> = Vec::new();
+        let mut kept_binding_ids: HashSet<String> = HashSet::new();
+        let mut seen_pending_ws_dev: HashSet<(String, String)> = HashSet::new();
+        for (binding_id, workspace_id, old_device_id, requested_root, state, created_at) in source_bindings {
+            if let Some(new_device_id) = map_device(&old_device_id) {
+                if state == "pending" && !seen_pending_ws_dev.insert((workspace_id.clone(), new_device_id.clone())) {
+                    continue;
+                }
+                kept_binding_ids.insert(binding_id.clone());
+                kept_bindings.push((binding_id, workspace_id, new_device_id, requested_root, state, created_at));
+            }
         }
 
-        // Move workspaces keeping workspace UUIDs
-        db::query!(
+        let source_grants: Vec<(String, i64, String, String)> = db::query!(
             tx,
-            "INSERT INTO workspaces(id, organization_id, project_id, name, created_at) SELECT id, CAST({target_org} AS uuid), project_id, name, created_at FROM workspaces WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid)"
+            "SELECT binding_id::text, user_id, capability, capabilities::text FROM workspace_grants WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid)"
         )
-        .insert()
+        .select_as::<(String, i64, String, String)>()
         .await?;
+        let kept_grants: Vec<(String, i64, String, String)> = source_grants
+            .into_iter()
+            .filter(|(binding_id, user_id, _, _)| {
+                kept_binding_ids.contains(binding_id) && kept_user_ids.contains(user_id)
+            })
+            .collect();
 
-        // Move bindings keeping binding UUIDs and mapping device_id to target org device
-        let source_bindings: Vec<(String, String, String, String, String)> = db::query!(
+        let source_contexts: Vec<(String, String, String, String, String)> = db::query!(
             tx,
-            "SELECT id::text AS id, workspace_id::text AS workspace_id, device_id::text AS device_id, requested_root, state FROM workspace_device_bindings WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid)"
+            "SELECT device_id::text, alias, machine_role, environment, description FROM project_machine_context WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid)"
         )
         .select_as::<(String, String, String, String, String)>()
         .await?;
-
-        for (binding_id, workspace_id, old_device_id, requested_root, state) in source_bindings {
-            let new_device_id = map_device(&old_device_id)?;
-            db::query!(
-                tx,
-                "INSERT INTO workspace_device_bindings(id, organization_id, project_id, workspace_id, device_id, requested_root, state) VALUES(CAST({binding_id} AS uuid), CAST({target_org} AS uuid), CAST({project} AS uuid), CAST({workspace_id} AS uuid), CAST({new_device_id} AS uuid), {requested_root}, {state})"
-            )
-            .insert()
-            .await?;
-        }
-
-        // Move grants
-        db::query!(
-            tx,
-            "INSERT INTO workspace_grants(organization_id, project_id, binding_id, user_id, capability, capabilities) SELECT CAST({target_org} AS uuid), project_id, binding_id, user_id, capability, capabilities FROM workspace_grants WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid)"
-        )
-        .insert()
-        .await?;
-
-        // Move machine context records mapped to target org devices
-        let source_contexts: Vec<(String, String, String, String, Option<String>)> = db::query!(
-            tx,
-            "SELECT device_id::text AS device_id, alias, machine_role, environment, description FROM project_machine_context WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid)"
-        )
-        .select_as::<(String, String, String, String, Option<String>)>()
-        .await?;
-
+        let mut kept_contexts: Vec<(String, String, String, String, String)> = Vec::new();
+        let mut seen_context_devices: HashSet<String> = HashSet::new();
         for (old_device_id, alias, machine_role, environment, description) in source_contexts {
-            let new_device_id = map_device(&old_device_id)?;
-            let mut chosen_alias = if valid_label(&alias) {
-                alias
-            } else {
-                sanitize_alias(&alias)
-            };
-            for suffix in 2..=99u32 {
-                let taken = db::query!(
-                    tx,
-                    "SELECT EXISTS(SELECT 1 FROM project_machine_context WHERE organization_id=CAST({target_org} AS uuid) AND project_id=CAST({project} AS uuid) AND alias={chosen_alias})"
-                )
-                .scalar::<bool>()
-                .await?
-                .unwrap_or(true);
-                if !taken {
-                    break;
-                }
-                chosen_alias = format!("{chosen_alias}-{suffix}");
+            if let Some(new_device_id) = map_device(&old_device_id)
+                && seen_context_devices.insert(new_device_id.clone())
+            {
+                kept_contexts.push((new_device_id, alias, machine_role, environment, description));
             }
-            db::query!(
-                tx,
-                "INSERT INTO project_machine_context(organization_id, project_id, device_id, alias, machine_role, environment, description) VALUES(CAST({target_org} AS uuid), CAST({project} AS uuid), CAST({new_device_id} AS uuid), {chosen_alias}, {machine_role}, {environment}, {description})"
-            )
-            .insert()
-            .await?;
         }
 
-        // Clean up source organization project & child rows cleanly (bindings/grants/context/memberships/workspaces/project)
+        // Remove source-organization rows first inside this atomic transaction so global UUID
+        // primary keys (projects.id, workspaces.id, workspace_device_bindings.id, memberships,
+        // grants) can be re-inserted cleanly under target_org without PK collisions.
+        if !intent_states.is_empty() {
+            db::query!(
+                tx,
+                "DELETE FROM remote_job_intent_events WHERE intent_id IN (SELECT id FROM remote_job_intents WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid))"
+            )
+            .update()
+            .await?;
+            db::query!(
+                tx,
+                "DELETE FROM remote_job_intents WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid)"
+            )
+            .update()
+            .await?;
+        }
         db::query!(
             tx,
             "DELETE FROM workspace_grants WHERE organization_id=CAST({source_org} AS uuid) AND project_id=CAST({project} AS uuid)"
@@ -267,6 +243,83 @@ pub async fn execute(actor: u64, source_org: &str, project: &str, target_org: &s
         .update()
         .await?;
         laravel::abort_unless(removed_old == 1, 500)?;
+
+        // Re-insert transferred project & preserved child rows under target_org with identical UUIDs.
+        let inserted = db::query!(
+            tx,
+            "INSERT INTO projects(id, organization_id, name, created_at) VALUES(CAST({project} AS uuid), CAST({target_org} AS uuid), {project_name}, CAST({project_created_at} AS timestamptz)) ON CONFLICT DO NOTHING"
+        )
+        .update()
+        .await?;
+        laravel::abort_unless(inserted == 1, 409)?;
+
+        db::query!(
+            tx,
+            "INSERT INTO project_memberships(organization_id, project_id, user_id, role) VALUES(CAST({target_org} AS uuid), CAST({project} AS uuid), {actor}, 'owner')"
+        )
+        .insert()
+        .await?;
+
+        for (member_user_id, effective_role) in kept_members {
+            db::query!(
+                tx,
+                "INSERT INTO project_memberships(organization_id, project_id, user_id, role) VALUES(CAST({target_org} AS uuid), CAST({project} AS uuid), {member_user_id}, {effective_role})"
+            )
+            .insert()
+            .await?;
+        }
+
+        for (workspace_id, name, created_at) in workspaces {
+            db::query!(
+                tx,
+                "INSERT INTO workspaces(id, organization_id, project_id, name, created_at) VALUES(CAST({workspace_id} AS uuid), CAST({target_org} AS uuid), CAST({project} AS uuid), {name}, CAST({created_at} AS timestamptz))"
+            )
+            .insert()
+            .await?;
+        }
+
+        for (binding_id, workspace_id, new_device_id, requested_root, state, created_at) in kept_bindings {
+            db::query!(
+                tx,
+                "INSERT INTO workspace_device_bindings(id, organization_id, project_id, workspace_id, device_id, requested_root, state, created_at) VALUES(CAST({binding_id} AS uuid), CAST({target_org} AS uuid), CAST({project} AS uuid), CAST({workspace_id} AS uuid), CAST({new_device_id} AS uuid), {requested_root}, {state}, CAST({created_at} AS timestamptz))"
+            )
+            .insert()
+            .await?;
+        }
+
+        for (binding_id, user_id, capability, capabilities_json) in kept_grants {
+            db::query!(
+                tx,
+                "INSERT INTO workspace_grants(organization_id, project_id, binding_id, user_id, capability, capabilities) VALUES(CAST({target_org} AS uuid), CAST({project} AS uuid), CAST({binding_id} AS uuid), {user_id}, {capability}, CAST({capabilities_json} AS jsonb))"
+            )
+            .insert()
+            .await?;
+        }
+
+        let mut used_aliases: HashSet<String> = HashSet::new();
+        for (new_device_id, alias, machine_role, environment, description) in kept_contexts {
+            let base_alias = if valid_label(&alias) {
+                alias
+            } else {
+                sanitize_alias(&alias)
+            };
+            let mut chosen_alias = base_alias.clone();
+            if !used_aliases.insert(chosen_alias.clone()) {
+                for suffix in 2..=99u32 {
+                    let candidate = format!("{base_alias}-{suffix}");
+                    if used_aliases.insert(candidate.clone()) {
+                        chosen_alias = candidate;
+                        break;
+                    }
+                }
+            }
+            db::query!(
+                tx,
+                "INSERT INTO project_machine_context(organization_id, project_id, device_id, alias, machine_role, environment, description) VALUES(CAST({target_org} AS uuid), CAST({project} AS uuid), CAST({new_device_id} AS uuid), {chosen_alias}, {machine_role}, {environment}, {description})"
+            )
+            .insert()
+            .await?;
+        }
 
         Ok(())
     })

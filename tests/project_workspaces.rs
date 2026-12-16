@@ -1256,28 +1256,80 @@ async fn project_owner_can_transfer_and_delete_project_and_non_owners_are_denied
 
     let owner = User::factory().create().await?;
     let developer = User::factory().create().await?;
+    let shared_dev = User::factory().create().await?;
     let outsider = User::factory().create().await?;
     let src_org = org(&owner, "Source Org").await?;
     let dst_org = org(&owner, "Destination Org").await?;
     let other_org = org(&outsider, "Outsider Org").await?;
     member(&src_org, &developer).await?;
+    member(&src_org, &shared_dev).await?;
+    member(&dst_org, &shared_dev).await?;
 
     let project_id = create_project::execute(owner.id, &src_org, "Movable Project").await?;
     let ws_id = create_workspace::execute(owner.id, &src_org, &project_id, "Main Folder").await?;
-    let src_dev = device(&src_org, &"55".repeat(32)).await?;
-    let _dst_dev = device(&dst_org, &"56".repeat(32)).await?;
-    let binding_id = manage_binding::create(owner.id, &src_org, &project_id, &ws_id, &src_dev, "/opt/movable").await?;
-    manage_grant::set(owner.id, &src_org, &project_id, &binding_id, &owner.id.to_string(), "read").await?;
+    let src_only_dev = device(&src_org, &"55".repeat(32)).await?;
+    let src_only_binding =
+        manage_binding::create(owner.id, &src_org, &project_id, &ws_id, &src_only_dev, "/opt/movable").await?;
+    manage_grant::set(
+        owner.id,
+        &src_org,
+        &project_id,
+        &src_only_binding,
+        &owner.id.to_string(),
+        "read",
+    )
+    .await?;
 
     // Non-owner and transfer to unauthorized org are rejected.
-    member(&src_org, &developer).await?;
     manage_member::set(owner.id, &src_org, &project_id, &developer.id.to_string(), "developer").await?;
-    assert!(transfer_project::execute(developer.id, &src_org, &project_id, &dst_org).await.is_err());
-    assert!(transfer_project::execute(owner.id, &src_org, &project_id, &other_org).await.is_err());
-    // Remove non-owner project member so project is solo-owned before moving across orgs.
-    manage_member::remove(owner.id, &src_org, &project_id, &developer.id.to_string()).await?;
+    manage_member::set(owner.id, &src_org, &project_id, &shared_dev.id.to_string(), "developer").await?;
+    assert!(
+        transfer_project::execute(developer.id, &src_org, &project_id, &dst_org)
+            .await
+            .is_err()
+    );
+    assert!(
+        transfer_project::execute(owner.id, &src_org, &project_id, &other_org)
+            .await
+            .is_err()
+    );
 
-    // HTTP transfer route works for verified owner and moves project + workspace + binding.
+    // An active pending job blocks transfer with 409 Conflict.
+    let owner_id = owner.id;
+    let digest = "aa".repeat(32);
+    let active_intent_id: String = db::query!(
+        "INSERT INTO remote_job_intents(organization_id, project_id, binding_id, device_id, actor_id, request_id, operation_digest, operation, state)
+         VALUES(CAST({src_org} AS uuid), CAST({project_id} AS uuid), CAST({src_only_binding} AS uuid), CAST({src_only_dev} AS uuid), {owner_id}, gen_random_uuid(), {digest}, '{{}}'::jsonb, 'pending_approval')
+         RETURNING id::text"
+    )
+    .scalar::<String>()
+    .await?
+    .unwrap();
+    db::query!(
+        "INSERT INTO remote_job_intent_events(intent_id, event) VALUES(CAST({active_intent_id} AS uuid), 'created')"
+    )
+    .insert()
+    .await?;
+    app.post(format!("/organizations/{src_org}/projects/{project_id}/transfer"))
+        .acting_as(&owner)
+        .form([("target_organization_id", dst_org.as_str())])
+        .await
+        .assert_status(409);
+
+    // Once the job reaches a terminal state (e.g. cancelled), transfer succeeds atomically:
+    // project & workspace UUIDs stay intact, shared_dev is kept, developer (not in dst_org)
+    // is dropped, and source-org-only device binding is detached cleanly.
+    db::query!(
+        "UPDATE remote_job_intents SET state='cancelled', finished_at=clock_timestamp() WHERE id=CAST({active_intent_id} AS uuid)"
+    )
+    .update()
+    .await?;
+    db::query!(
+        "INSERT INTO remote_job_intent_events(intent_id, event) VALUES(CAST({active_intent_id} AS uuid), 'cancelled')"
+    )
+    .insert()
+    .await?;
+
     app.post(format!("/organizations/{src_org}/projects/{project_id}/transfer"))
         .acting_as(&owner)
         .form([("target_organization_id", dst_org.as_str())])
@@ -1287,12 +1339,14 @@ async fn project_owner_can_transfer_and_delete_project_and_non_owners_are_denied
     let moved = show_project::execute(owner.id, &dst_org, &project_id).await?;
     assert_eq!(moved.project.name, "Movable Project");
     assert_eq!(moved.workspaces.len(), 1);
-    assert_eq!(moved.bindings.len(), 1);
-    assert_eq!(moved.bindings[0].id, binding_id);
+    assert_eq!(moved.workspaces[0].id, ws_id);
+    assert!(moved.bindings.is_empty());
+    assert!(moved.members.iter().any(|m| m.user_id == shared_dev.id.to_string()));
+    assert!(!moved.members.iter().any(|m| m.user_id == developer.id.to_string()));
 
     // Non-owner cannot delete; verified owner can delete via HTTP route.
     app.post(format!("/organizations/{dst_org}/projects/{project_id}/delete"))
-        .acting_as(&developer)
+        .acting_as(&shared_dev)
         .await
         .assert_status(404);
     app.post(format!("/organizations/{dst_org}/projects/{project_id}/delete"))

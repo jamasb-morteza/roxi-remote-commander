@@ -13,14 +13,33 @@ pub async fn execute(actor: u64, org: &str, project: &str) -> laravel::Result<()
         .await?
         .or_abort(404)?;
 
-        let has_intents = db::query!(
+        let intent_states: Vec<String> = db::query!(
             tx,
-            "SELECT EXISTS(SELECT 1 FROM remote_job_intents WHERE organization_id=CAST({org} AS uuid) AND project_id=CAST({project} AS uuid))"
+            "SELECT state FROM remote_job_intents WHERE organization_id=CAST({org} AS uuid) AND project_id=CAST({project} AS uuid) FOR UPDATE"
         )
-        .scalar::<bool>()
-        .await?
-        .unwrap_or(false);
-        laravel::abort_if(has_intents, 409)?;
+        .select_as::<String>()
+        .await?;
+        if intent_states
+            .iter()
+            .any(|state| matches!(state.as_str(), "pending_approval" | "claimed"))
+        {
+            return Err(laravel::abort_with(409, "active_jobs_in_progress"));
+        }
+
+        if !intent_states.is_empty() {
+            db::query!(
+                tx,
+                "DELETE FROM remote_job_intent_events WHERE intent_id IN (SELECT id FROM remote_job_intents WHERE organization_id=CAST({org} AS uuid) AND project_id=CAST({project} AS uuid))"
+            )
+            .update()
+            .await?;
+            db::query!(
+                tx,
+                "DELETE FROM remote_job_intents WHERE organization_id=CAST({org} AS uuid) AND project_id=CAST({project} AS uuid)"
+            )
+            .update()
+            .await?;
+        }
 
         let deleted = db::query!(
             tx,
