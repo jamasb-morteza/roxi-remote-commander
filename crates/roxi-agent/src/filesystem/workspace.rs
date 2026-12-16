@@ -238,6 +238,9 @@ impl Workspace {
     pub(crate) fn open_directory(&self, path: &str) -> Result<File> {
         self.open_relative(self.pinned_fd(), path, libc::O_RDONLY | libc::O_DIRECTORY)
     }
+    pub(crate) fn open_subdirectory(&self, path: &str) -> Result<Self> {
+        Self::from_pinned_fd(self.open_directory(path)?.into())
+    }
     pub(crate) fn open_relative_directory(&self, dir: &File, name: &str) -> Result<File> {
         if !super::directory::valid_path(name) || name.contains('/') {
             return Err(Error::Invalid);

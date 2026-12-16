@@ -1,24 +1,27 @@
 //! Operator-owned isolated mutation pilot. No managed transport or remote
 //! grant is inferred from this local API. Keep receipts separate from reads.
+use crate::{Error, Result, filesystem::Mutation, journal::JobIdentity};
+#[cfg(target_os = "linux")]
 use crate::{
-    Error, Result,
-    filesystem::Mutation,
-    journal::{JobIdentity, Journal, Receipt},
+    journal::{Journal, Receipt},
     process::mutation_worker::{MutationControl, NativeMutationBackend, StageProgress, rejected},
     profiles::Store,
 };
+use std::path::Path;
+#[cfg(target_os = "linux")]
 use std::{
-    path::Path,
     sync::Arc,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
+#[cfg(target_os = "linux")]
 pub struct LocalMutationOwner {
     store: Arc<Store>,
     backend: Arc<NativeMutationBackend>,
     slots: Arc<tokio::sync::Semaphore>,
 }
+#[cfg(target_os = "linux")]
 impl LocalMutationOwner {
     pub fn new(store: Store, binary: &Path) -> Result<Self> {
         Ok(Self {
@@ -183,6 +186,7 @@ impl ManagedOffer {
         digest(format!("roxi-managed-mutation-v1\n{}\n{dispatch}", self.proof_message()).as_bytes())
     }
 }
+#[cfg(target_os = "linux")]
 impl LocalMutationOwner {
     /// Explicit operator-owned pilot. The whole Store is exclusive against
     /// the read daemon. A single managed mutation runs per owner at a time.
@@ -266,6 +270,7 @@ impl LocalMutationOwner {
 }
 /// The ownership guard travels into the blocking task, including when a
 /// waiting future is dropped. A scheduler releases its slot only after join.
+#[cfg(target_os = "linux")]
 pub(crate) async fn execute_prepared(
     store: Arc<Store>,
     backend: Arc<NativeMutationBackend>,
@@ -412,6 +417,7 @@ pub(crate) async fn execute_prepared(
 
 /// Reconciliation uses only an exact durable receipt or unknown marker. No
 /// execution and no new claim, even when the previous authorization reply was lost.
+#[cfg(target_os = "linux")]
 pub(crate) async fn reconcile(
     journal: &Journal,
     session: &mut crate::connections::managed_mutation::ManagedMutationSession,
@@ -435,6 +441,7 @@ pub(crate) async fn reconcile(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) async fn deliver(
     session: &mut crate::connections::managed_mutation::ManagedMutationSession,
     job: Uuid,

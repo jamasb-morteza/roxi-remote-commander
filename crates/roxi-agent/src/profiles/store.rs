@@ -1,14 +1,11 @@
-use crate::{Error, Result};
+use crate::{Error, Result, platform};
 use ring::{
     rand::SystemRandom,
     signature::{Ed25519KeyPair, KeyPair},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    os::fd::AsRawFd,
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    fs::{self, File},
     path::{Path, PathBuf},
 };
 use url::Url;
@@ -28,68 +25,13 @@ pub struct Store {
     _lock: File,
 }
 pub(super) fn check_dir(path: &Path) -> Result<()> {
-    let m = fs::symlink_metadata(path)?;
-    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-        return Err(Error::Invalid);
-    }
-    Ok(())
-}
-fn check_file(f: &File) -> Result<()> {
-    let m = f.metadata()?;
-    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 || m.nlink() != 1 {
-        return Err(Error::Invalid);
-    }
-    Ok(())
+    platform::check_private_dir(path)
 }
 pub(super) fn read_private(path: &Path, max: usize) -> Result<Vec<u8>> {
-    let f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    check_file(&f)?;
-    let mut bytes = Vec::new();
-    f.take(max as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > max {
-        return Err(Error::Invalid);
-    }
-    Ok(bytes)
+    platform::read_private(path, max)
 }
 pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let parent = path.parent().ok_or(Error::Invalid)?;
-    let temporary = parent.join(format!(".write-{}", Uuid::new_v4()));
-    let result = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        let from = CString::new(temporary.as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
-        let to = CString::new(path.as_os_str().as_bytes()).map_err(|_| Error::Invalid)?;
-        // Atomic no-replace; a crash cannot publish a partially written credential.
-        if unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                from.as_ptr(),
-                libc::AT_FDCWD,
-                to.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        } != 0
-        {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    platform::write_new_private(path, bytes)
 }
 
 fn origin(value: &str) -> Result<String> {
@@ -111,31 +53,12 @@ impl Store {
         if !root.is_absolute() {
             return Err(Error::Invalid);
         }
-        match fs::DirBuilder::new().mode(0o700).create(root) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        check_dir(root)?;
-        let lock = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(root.join("store.lock"))?;
-        check_file(&lock)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(Error::Conflict);
-        }
+        platform::ensure_private_dir(root)?;
+        let lock = platform::open_private_file(&root.join("store.lock"), true, true)?;
+        platform::lock_exclusive_nonblocking(&lock)?;
 
         let profiles = root.join("profiles");
-        match fs::DirBuilder::new().mode(0o700).create(&profiles) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
-        check_dir(&profiles)?;
+        platform::ensure_private_dir(&profiles)?;
         let install = root.join("installation");
         if !install.exists() {
             match write_new(&install, Uuid::new_v4().to_string().as_bytes()) {
@@ -166,7 +89,7 @@ impl Store {
         }
         let id = Uuid::new_v4();
         let dir = self.profile_dir(id);
-        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        platform::create_private_dir(&dir)?;
         let result = (|| {
             let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).map_err(|_| Error::Invalid)?;
             let bytes = Zeroizing::new(pkcs8.as_ref().to_vec());
@@ -182,8 +105,8 @@ impl Store {
                 &dir.join("profile.json"),
                 &serde_json::to_vec(&profile).map_err(|_| Error::Invalid)?,
             )?;
-            File::open(&dir)?.sync_all()?;
-            File::open(self.root.join("profiles"))?.sync_all()?;
+            platform::sync_dir(&dir)?;
+            platform::sync_dir(&self.root.join("profiles"))?;
             Ok(profile)
         })();
         if result.is_err() {
@@ -281,7 +204,7 @@ impl Store {
             &dir.join("server-binding.json"),
             &serde_json::to_vec(binding).map_err(|_| Error::Invalid)?,
         )?;
-        File::open(dir)?.sync_all()?;
+        platform::sync_dir(&dir)?;
         Ok(())
     }
 }
@@ -310,7 +233,7 @@ impl Store {
         } else {
             fs::remove_file(dir.join("enabled"))?
         }
-        File::open(dir)?.sync_all()?;
+        platform::sync_dir(&dir)?;
         Ok(())
     }
     /// An explicitly trusted local CA, not a certificate obtained from the remote server.
@@ -325,7 +248,7 @@ impl Store {
             .map_err(|_| Error::Invalid)?;
         let dir = self.profile_dir(id);
         write_new(&dir.join("trust.der"), der)?;
-        File::open(dir)?.sync_all()?;
+        platform::sync_dir(&dir)?;
         Ok(())
     }
     pub fn trust_anchor(&self, id: Uuid) -> Result<Option<Vec<u8>>> {
@@ -338,7 +261,9 @@ impl Store {
     }
     /// Same open file description: the native child keeps the flock until
     /// process exit even if its owning supervisor process dies.
+    #[cfg(target_os = "linux")]
     pub(crate) fn worker_lock_fd(&self) -> std::os::fd::RawFd {
+        use std::os::fd::AsRawFd;
         self._lock.as_raw_fd()
     }
     pub fn root(&self) -> &Path {

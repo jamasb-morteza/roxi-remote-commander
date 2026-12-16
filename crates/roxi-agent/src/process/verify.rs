@@ -472,6 +472,8 @@ pub async fn run(
         }
         Ok(mut child) => {
             let child_pid = child.id();
+            #[cfg(windows)]
+            let win_job = child_pid.and_then(crate::platform::ProcessJob::attach_pid);
             let mut stdout_pipe = child.stdout.take().ok_or(Error::Isolation)?;
             let mut stderr_pipe = child.stderr.take().ok_or(Error::Isolation)?;
             let out_task = tokio::spawn(async move {
@@ -513,12 +515,20 @@ pub async fn run(
                     _ = &mut deadline, if !killed => {
                         killed = true;
                         kill_child_tree(child_pid);
+                        #[cfg(windows)]
+                        if let Some(ref job) = win_job {
+                            job.terminate();
+                        }
                         let _ = child.kill().await;
                     }
                     changed = cancel_rx.changed(), if !killed => {
                         if changed.is_ok() && *cancel_rx.borrow() {
                             killed = true;
                             kill_child_tree(child_pid);
+                            #[cfg(windows)]
+                            if let Some(ref job) = win_job {
+                                job.terminate();
+                            }
                             let _ = child.kill().await;
                         }
                     }

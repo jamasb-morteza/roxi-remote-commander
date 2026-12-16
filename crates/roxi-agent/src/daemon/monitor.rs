@@ -1,5 +1,5 @@
 use crate::{
-    Error, Result,
+    Error, Result, platform,
     resources::{self, Alert, Sample},
 };
 use serde::{Deserialize, Serialize};
@@ -7,14 +7,7 @@ use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
-use std::{
-    fs::{File, OpenOptions},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt},
-    },
-    path::Path,
-};
+use std::{fs::File, path::Path};
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Observation {
     pub sample: Sample,
@@ -27,34 +20,17 @@ pub struct HostMonitor {
     _lock: File,
 }
 fn checked_file(path: &Path, create: bool) -> Result<File> {
-    let f = OpenOptions::new()
-        .read(true)
-        .write(create)
-        .create(create)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let m = f.metadata()?;
-    if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 || m.nlink() != 1 {
-        return Err(Error::Invalid);
-    }
-    Ok(f)
+    platform::open_private_file(path, create, create)
 }
 fn check_root(root: &Path) -> Result<()> {
-    let m = std::fs::symlink_metadata(root)?;
-    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-        return Err(Error::Invalid);
-    }
-    Ok(())
+    platform::check_private_dir(root)
 }
 impl HostMonitor {
     pub async fn open(root: &Path) -> Result<Self> {
         check_root(root)?;
         let path = root.join("host-monitor.sqlite");
         let lock = checked_file(&path, true)?;
-        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(Error::Conflict);
-        }
+        platform::lock_exclusive_nonblocking(&lock)?;
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(

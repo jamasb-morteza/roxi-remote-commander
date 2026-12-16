@@ -118,11 +118,14 @@ fn truncate_utf8_prefix(s: &str, max_bytes: usize) -> &str {
 }
 
 fn kill_process_group(pid: Option<u32>) {
+    #[cfg(unix)]
     if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
         unsafe {
             let _ = libc::kill(-pid, libc::SIGKILL);
         }
     }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 pub async fn run(
@@ -142,25 +145,36 @@ pub async fn run(
     }
     let cwd_path = resolve_confined_cwd(root, cwd)?;
 
-    let mut cmd = Command::new("/usr/bin/bash");
-    cmd.arg("-lc")
-        .arg(command)
-        .current_dir(&cwd_path)
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("/usr/bin/bash");
+        c.arg("-lc").arg(command);
+        unsafe {
+            c.pre_exec(|| {
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-NonInteractive", "-Command", command]);
+        c
+    };
+    cmd.current_dir(&cwd_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setpgid(0, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
 
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
+    #[cfg(windows)]
+    let win_job = child_pid.and_then(crate::platform::ProcessJob::attach_pid);
     let stdout_pipe = child.stdout.take().ok_or(Error::Isolation)?;
     let stderr_pipe = child.stderr.take().ok_or(Error::Isolation)?;
 
@@ -243,11 +257,21 @@ pub async fn run(
             _ = &mut deadline, if !killed => {
                 killed = true;
                 kill_process_group(child_pid);
+                #[cfg(windows)]
+                if let Some(ref job) = win_job {
+                    job.terminate();
+                }
+                let _ = child.start_kill();
             }
             changed = cancel_rx.changed(), if !killed => {
                 if changed.is_ok() && *cancel_rx.borrow() {
                     killed = true;
                     kill_process_group(child_pid);
+                    #[cfg(windows)]
+                    if let Some(ref job) = win_job {
+                        job.terminate();
+                    }
+                    let _ = child.start_kill();
                 }
             }
             msg = raw_rx.recv() => {

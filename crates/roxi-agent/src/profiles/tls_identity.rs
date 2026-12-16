@@ -4,12 +4,11 @@ use super::{
     Store,
     store::{check_dir, read_private, write_new},
 };
-use crate::{Error, Result};
+use crate::{Error, Result, platform};
 use rcgen::{CertificateParams, DnType, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose};
 use serde::Serialize;
 use std::{
-    fs::{self, File},
-    os::unix::fs::DirBuilderExt,
+    fs,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -47,12 +46,12 @@ impl Store {
     pub(super) fn tls_dir(&self, id: Uuid) -> Result<PathBuf> {
         self.load(id)?;
         let dir = self.profile_dir(id).join("tls");
-        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+        match platform::create_private_dir(&dir) {
             Ok(()) => {
-                File::open(self.profile_dir(id))?.sync_all()?;
+                platform::sync_dir(&self.profile_dir(id))?;
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
+            Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
         check_dir(&dir)?;
         Ok(dir)
@@ -80,7 +79,7 @@ impl Store {
         }
         let generation = Uuid::new_v4();
         let staged = dir.join(generation.to_string());
-        fs::DirBuilder::new().mode(0o700).create(&staged)?;
+        platform::create_private_dir(&staged)?;
         let result = (|| {
             let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).map_err(|_| Error::Invalid)?;
             let mut params = CertificateParams::new(Vec::<String>::new()).map_err(|_| Error::Invalid)?;
@@ -93,8 +92,8 @@ impl Store {
             let secret = Zeroizing::new(key.serialize_der());
             write_new(&staged.join("key.pkcs8"), &secret)?;
             write_new(&staged.join("request.der"), csr.der().as_ref())?;
-            File::open(&staged)?.sync_all()?;
-            File::open(&dir)?.sync_all()?;
+            platform::sync_dir(&staged)?;
+            platform::sync_dir(&dir)?;
             Ok(CsrRequest {
                 generation,
                 csr_hex: hex::encode(csr.der().as_ref()),
@@ -197,7 +196,7 @@ impl Store {
                 &dir.join("chain.json"),
                 &serde_json::to_vec(encoded).map_err(|_| Error::Invalid)?,
             )?;
-            File::open(&dir)?.sync_all()?;
+            platform::sync_dir(&dir)?;
         }
 
         match read_private(&path, MAX_CERT) {
@@ -205,7 +204,7 @@ impl Store {
             Ok(_) => return Err(Error::Conflict),
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 write_new(&path, der)?;
-                File::open(&dir)?.sync_all()?;
+                platform::sync_dir(&dir)?;
             }
             Err(e) => return Err(e),
         }
@@ -288,11 +287,11 @@ impl Store {
         let path = root.join("active");
         let stage = root.join(format!(".active-{}", Uuid::new_v4()));
         write_new(&stage, generation.to_string().as_bytes())?;
-        if let Err(e) = fs::rename(&stage, &path) {
+        if let Err(e) = platform::atomic_rename_replace(&stage, &path) {
             let _ = fs::remove_file(&stage);
-            return Err(e.into());
+            return Err(e);
         }
-        File::open(root)?.sync_all()?;
+        platform::sync_dir(&root)?;
         Ok(CertificateStatus {
             generation,
             fingerprint: fp,
@@ -328,7 +327,7 @@ impl Store {
         }
         let dir = self.tls_generation(id, generation)?;
         fs::remove_dir_all(&dir)?;
-        File::open(self.tls_dir(id)?)?.sync_all()?;
+        platform::sync_dir(&self.tls_dir(id)?)?;
         Ok(())
     }
     pub fn tls_status(&self, id: Uuid) -> Result<Option<CertificateStatus>> {

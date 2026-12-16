@@ -2,28 +2,31 @@ use roxi_agent::{Error, Result, journal::Journal, profiles::Store, resources};
 use std::path::Path;
 use uuid::Uuid;
 fn main() {
-    let args: Vec<_> = std::env::args().skip(1).collect();
-    if let [cmd, parent, unit] = args.as_slice() {
-        if cmd == "native-mutation-worker" {
-            let result = parent
-                .parse()
-                .map_err(|_| Error::Invalid)
-                .and_then(|p| roxi_agent::process::mutation_worker::child(p, unit));
-            std::process::exit(if result.is_ok() { 0 } else { 1 });
-        }
-        if cmd == "native-process-probe" {
-            let result = parent
-                .parse()
-                .map_err(|_| Error::Invalid)
-                .and_then(|p| roxi_agent::process::process_worker::child(p, unit));
-            std::process::exit(if result.is_ok() { 0 } else { 1 });
-        }
-        if cmd == "native-read-worker" {
-            let result = parent
-                .parse()
-                .map_err(|_| Error::Invalid)
-                .and_then(|p| roxi_agent::process::read_worker::child(p, unit));
-            std::process::exit(if result.is_ok() { 0 } else { 1 });
+    #[cfg(target_os = "linux")]
+    {
+        let args: Vec<_> = std::env::args().skip(1).collect();
+        if let [cmd, parent, unit] = args.as_slice() {
+            if cmd == "native-mutation-worker" {
+                let result = parent
+                    .parse()
+                    .map_err(|_| Error::Invalid)
+                    .and_then(|p| roxi_agent::process::mutation_worker::child(p, unit));
+                std::process::exit(if result.is_ok() { 0 } else { 1 });
+            }
+            if cmd == "native-process-probe" {
+                let result = parent
+                    .parse()
+                    .map_err(|_| Error::Invalid)
+                    .and_then(|p| roxi_agent::process::process_worker::child(p, unit));
+                std::process::exit(if result.is_ok() { 0 } else { 1 });
+            }
+            if cmd == "native-read-worker" {
+                let result = parent
+                    .parse()
+                    .map_err(|_| Error::Invalid)
+                    .and_then(|p| roxi_agent::process::read_worker::child(p, unit));
+                std::process::exit(if result.is_ok() { 0 } else { 1 });
+            }
         }
     }
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -184,6 +187,7 @@ async fn run() -> Result<()> {
                 return Err(Error::Conflict);
             }
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir] if cmd == "daemon-process-pilot-isolated" => {
             roxi_agent::daemon::run_isolated_process_pilot(
                 Path::new(dir),
@@ -192,6 +196,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, job] if cmd == "process-pilot-reconcile" => {
             process_pilot_request(
                 Path::new(dir),
@@ -202,6 +207,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, job, root] if cmd == "process-pilot-inspect" => {
             process_pilot_request(
                 Path::new(dir),
@@ -213,6 +219,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id] if matches!(cmd.as_str(), "process-pilot-status" | "process-pilot-close") => {
             use roxi_agent::daemon::process_pilot::Request;
             let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
@@ -226,6 +233,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, consent] if cmd == "process-pilot-approve" => {
             use roxi_agent::daemon::{control, process_pilot::Request};
             use std::io::IsTerminal;
@@ -269,6 +277,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir] if cmd == "daemon-mutation-pilot-isolated" => {
             roxi_agent::daemon::run_isolated_mutation_pilot(
                 Path::new(dir),
@@ -277,6 +286,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id]
             if matches!(
                 cmd.as_str(),
@@ -295,6 +305,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, job] if matches!(cmd.as_str(), "mutation-pilot-inspect" | "mutation-pilot-reconcile") => {
             use roxi_agent::daemon::mutation_pilot::Request;
             let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
@@ -309,6 +320,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, consent, root] if cmd == "mutation-pilot-approve" => {
             use roxi_agent::daemon::{control, mutation_pilot::Request};
             use std::io::IsTerminal;
@@ -348,6 +360,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, project, job] if cmd == "mutation-pilot-cancel" => {
             mutation_pilot_request(
                 Path::new(dir),
@@ -359,6 +372,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir] if cmd == "daemon-read-pilot-isolated" => {
             roxi_agent::daemon::run_isolated_read_pilot(
                 Path::new(dir),
@@ -367,6 +381,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir] if cmd == "daemon-read-pilot" => roxi_agent::daemon::run_read_pilot(Path::new(dir)).await?,
         [cmd, dir] if cmd == "daemon-personal" => roxi_agent::daemon::run_personal(Path::new(dir)).await?,
         [cmd, dir, id] if cmd == "owner-policy-show" => {
@@ -414,6 +429,7 @@ async fn run() -> Result<()> {
             let policy = roxi_agent::cli::policy_remove_root_live(Path::new(dir), id, binding_id).await?;
             println!("{}", serde_json::to_string_pretty(&policy).map_err(|_| Error::Invalid)?);
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir] if cmd == "daemon" => roxi_agent::daemon::run(Path::new(dir)).await?,
         [cmd, dir] if cmd == "monitor-history" => {
             let entries = roxi_agent::daemon::history(Path::new(dir), 0, 1000).await?;
@@ -422,7 +438,9 @@ async fn run() -> Result<()> {
                 serde_json::to_string_pretty(&entries).map_err(|_| Error::Invalid)?
             );
         }
+        #[cfg(target_os = "linux")]
         [cmd] if cmd == "diagnostic-child" => roxi_agent::process::child().await?,
+        #[cfg(target_os = "linux")]
         [cmd, n] if cmd == "worker-probe" => {
             let n = n.parse().map_err(|_| Error::Invalid)?;
             let result = roxi_agent::process::run_pool(n).await?;
@@ -442,6 +460,7 @@ async fn run() -> Result<()> {
                 serde_json::to_string_pretty(&ws.search(files, query)?).map_err(|_| Error::Invalid)?
             );
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id]
             if matches!(
                 cmd.as_str(),
@@ -458,6 +477,7 @@ async fn run() -> Result<()> {
             };
             read_pilot_request(Path::new(dir), request).await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, job] if cmd == "read-pilot-inspect" => {
             read_pilot_request(
                 Path::new(dir),
@@ -468,6 +488,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, consent, root] if cmd == "read-pilot-approve" => {
             use roxi_agent::daemon::{control, read_pilot::Request};
             let profile_id = Uuid::parse_str(id).map_err(|_| Error::Invalid)?;
@@ -503,6 +524,7 @@ async fn run() -> Result<()> {
             )
             .await?;
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, project, job] if cmd == "read-pilot-cancel" => {
             read_pilot_request(
                 Path::new(dir),
@@ -536,6 +558,7 @@ async fn run() -> Result<()> {
                 return Err(Error::Conflict);
             }
         }
+        #[cfg(target_os = "linux")]
         [
             cmd,
             dir,
@@ -607,6 +630,7 @@ async fn run() -> Result<()> {
                 return Err(Error::ProcessExited);
             }
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, profile, job, root] if cmd == "run-managed-process" => {
             use roxi_agent::{
                 connections::managed_process::ManagedProcessSession, jobs::process::LocalProcessOwner,
@@ -650,6 +674,7 @@ async fn run() -> Result<()> {
                 return Err(Error::ProcessExited);
             }
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, profile, job] if cmd == "reconcile-managed-process" => {
             use roxi_agent::{connections::managed_process::ManagedProcessSession, jobs::process::LocalProcessOwner};
             let id = Uuid::parse_str(profile).map_err(|_| Error::Invalid)?;
@@ -683,6 +708,7 @@ async fn run() -> Result<()> {
                 .map_err(|_| Error::Invalid)?
             );
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, profile, job, project, workspace, actor, root] if cmd == "mutate-file-isolated-local" => {
             use roxi_agent::{
                 jobs::mutation::LocalMutationOwner, journal::JobIdentity, process::mutation_worker::MutationControl,
@@ -754,6 +780,7 @@ async fn run() -> Result<()> {
                 serde_json::to_string_pretty(&ws.edit_local(path, expected, &content)?).map_err(|_| Error::Invalid)?
             );
         }
+        #[cfg(target_os = "linux")]
         [cmd] if cmd == "sandbox-status" => {
             let capabilities = roxi_agent::process::sandbox_capabilities().await?;
             let slots = roxi_agent::process::sandbox_slots()?;
@@ -763,6 +790,7 @@ async fn run() -> Result<()> {
                     .map_err(|_| Error::Invalid)?
             );
         }
+        #[cfg(target_os = "linux")]
         [cmd, root, image, seconds, entry, args @ ..] if cmd == "run-sandbox-local" => {
             let seconds = seconds.parse().map_err(|_| Error::Invalid)?;
             let receipt = roxi_agent::process::run_local(Path::new(root), image, entry, args, seconds).await?;
@@ -774,6 +802,7 @@ async fn run() -> Result<()> {
                 return Err(Error::ProcessExited);
             }
         }
+        #[cfg(target_os = "linux")]
         [cmd, root, image, seconds, entry, args @ ..] if cmd == "run-developer-local" => {
             use std::io::IsTerminal;
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
@@ -803,6 +832,7 @@ async fn run() -> Result<()> {
                 return Err(Error::ProcessExited);
             }
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, job, root] if cmd == "run-managed-mutation" => {
             use roxi_agent::{
                 connections::managed_mutation::ManagedMutationSession, jobs::mutation::LocalMutationOwner,
@@ -845,6 +875,7 @@ async fn run() -> Result<()> {
                 return Err(Error::ProcessExited);
             }
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, job] if cmd == "reconcile-managed-mutation" => {
             use roxi_agent::{
                 connections::managed_mutation::ManagedMutationSession, jobs::mutation::LocalMutationOwner,
@@ -856,6 +887,7 @@ async fn run() -> Result<()> {
             owner.reconcile_managed(session, job).await?;
             println!("Mutation receipt acknowledged; no execution performed.");
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id, job, root] if matches!(cmd.as_str(), "run-read-intent" | "run-read-intent-isolated") => {
             use roxi_agent::{
                 jobs::{read::wire, supervisor::ReadSupervisor},
@@ -914,6 +946,7 @@ async fn run() -> Result<()> {
             supervisor.acknowledge(scope, identity, &digest).await?;
             println!("{}", serde_json::to_string_pretty(&ack).map_err(|_| Error::Invalid)?);
         }
+        #[cfg(target_os = "linux")]
         [cmd, dir, id] if cmd == "reconcile-read-receipts" => {
             let mut supervisor =
                 roxi_agent::jobs::supervisor::ReadSupervisor::local_read(Store::open(Path::new(dir))?)?;
@@ -1171,6 +1204,7 @@ async fn browser_enrollment(root: &Path, id: Uuid, cancel: bool) -> Result<()> {
     result
 }
 
+#[cfg(target_os = "linux")]
 async fn read_pilot_request(root: &Path, request: roxi_agent::daemon::read_pilot::Request) -> Result<()> {
     use roxi_agent::daemon::control;
     let reply = control::request(root, &control::Request::ReadPilot { request }).await?;
@@ -1181,6 +1215,7 @@ async fn read_pilot_request(root: &Path, request: roxi_agent::daemon::read_pilot
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 async fn process_pilot_request(root: &Path, request: roxi_agent::daemon::process_pilot::Request) -> Result<()> {
     use roxi_agent::daemon::control;
     let reply = control::request(root, &control::Request::ProcessPilot { request }).await?;
@@ -1191,6 +1226,7 @@ async fn process_pilot_request(root: &Path, request: roxi_agent::daemon::process
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 async fn mutation_pilot_request(root: &Path, request: roxi_agent::daemon::mutation_pilot::Request) -> Result<()> {
     use roxi_agent::daemon::control;
     let reply = control::request(root, &control::Request::MutationPilot { request }).await?;

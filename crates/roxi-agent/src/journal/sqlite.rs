@@ -1,14 +1,9 @@
-use crate::{Error, Result};
+use crate::{Error, Result, platform};
 use sqlx::{
     SqlitePool,
     sqlite::{SqliteConnectOptions, SqlitePoolOptions},
 };
-use std::{
-    fs::{File, OpenOptions},
-    os::fd::AsRawFd,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
-};
+use std::{fs::File, path::Path};
 use uuid::Uuid;
 const MAX_JOBS: i64 = 10000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -278,6 +273,7 @@ impl Journal {
             .execute(&journal.pool).await?;
         Ok(journal)
     }
+    #[cfg(target_os = "linux")]
     pub(crate) async fn record_stage(
         &self,
         job: JobIdentity,
@@ -293,6 +289,7 @@ impl Journal {
         }
         Ok(())
     }
+    #[cfg(target_os = "linux")]
     pub(crate) async fn clear_stage(
         &self,
         job: JobIdentity,
@@ -312,55 +309,47 @@ impl Journal {
     }
     /// Called only during exclusive profile journal recovery, never during a live worker.
     pub(crate) async fn recover_staging(&self) -> Result<usize> {
-        let rows: Vec<(String, String)> =
-            sqlx::query_as("SELECT job_id,body FROM mutation_staging ORDER BY job_id LIMIT 33")
-                .fetch_all(&self.pool)
-                .await?;
-        if rows.len() > 32 {
-            return Err(Error::Capacity);
+        #[cfg(not(target_os = "linux"))]
+        {
+            return Ok(0);
         }
-        let count = rows.len();
-        for (id, body) in rows {
-            let record: crate::filesystem::staging::StageRecord =
-                serde_json::from_str(&body).map_err(|_| Error::Invalid)?;
-            tokio::task::spawn_blocking(move || record.cleanup())
-                .await
-                .map_err(|_| Error::Isolation)??;
-            let n = sqlx::query("DELETE FROM mutation_staging WHERE job_id=? AND body=?")
-                .bind(id)
-                .bind(body)
-                .execute(&self.pool)
-                .await?
-                .rows_affected();
-            if n != 1 {
-                return Err(Error::Conflict);
+        #[cfg(target_os = "linux")]
+        {
+            let rows: Vec<(String, String)> =
+                sqlx::query_as("SELECT job_id,body FROM mutation_staging ORDER BY job_id LIMIT 33")
+                    .fetch_all(&self.pool)
+                    .await?;
+            if rows.len() > 32 {
+                return Err(Error::Capacity);
             }
+            let count = rows.len();
+            for (id, body) in rows {
+                let record: crate::filesystem::staging::StageRecord =
+                    serde_json::from_str(&body).map_err(|_| Error::Invalid)?;
+                tokio::task::spawn_blocking(move || record.cleanup())
+                    .await
+                    .map_err(|_| Error::Isolation)??;
+                let n = sqlx::query("DELETE FROM mutation_staging WHERE job_id=? AND body=?")
+                    .bind(id)
+                    .bind(body)
+                    .execute(&self.pool)
+                    .await?
+                    .rows_affected();
+                if n != 1 {
+                    return Err(Error::Conflict);
+                }
+            }
+            Ok(count)
         }
-        Ok(count)
     }
     async fn open_named(dir: &Path, profile: Uuid, filename: &str) -> Result<Self> {
-        let m = std::fs::symlink_metadata(dir)?;
-        if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 {
-            return Err(Error::Invalid);
-        }
+        platform::check_private_dir(dir)?;
         if dir.file_name().and_then(|v| v.to_str()) != Some(profile.to_string().as_str()) {
             return Err(Error::Invalid);
         }
         let path = dir.join(filename);
-        let f = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)?;
-        let m = f.metadata()?;
-        if !m.is_file() || m.uid() != unsafe { libc::geteuid() } || m.mode() & 0o077 != 0 || m.nlink() != 1 {
-            return Err(Error::Invalid);
-        }
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(Error::Conflict);
-        }
+        let f = platform::open_private_file(&path, true, true)?;
+        platform::lock_exclusive_nonblocking(&f)?;
 
         let pool = SqlitePoolOptions::new()
             .max_connections(1)

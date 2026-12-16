@@ -9,8 +9,10 @@ pub mod managed_tls;
 
 pub mod bootstrap;
 
+#[cfg(target_os = "linux")]
 pub mod managed_read;
 
+#[cfg(target_os = "linux")]
 pub mod managed_mutation;
 
 pub mod managed_process;

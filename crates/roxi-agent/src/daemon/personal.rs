@@ -29,7 +29,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    signal::unix::{SignalKind, signal},
     sync::{mpsc, oneshot, watch},
     time::{MissedTickBehavior, interval},
 };
@@ -60,7 +59,7 @@ pub async fn run_personal_until(root: &Path, shutdown: impl std::future::Future<
     tokio::pin!(shutdown);
     let store = Arc::new(Store::open(root)?);
     let monitor = HostMonitor::open(store.root()).await?;
-    let control = super::control::Control::bind(&store)?;
+    let mut control = super::control::Control::bind(&store)?;
     let mut supervisor = Supervisor::default();
     let mut enrollments = super::enrollment::Tasks::default();
     let fetchers: BindingFetchers = Arc::new(Mutex::new(HashMap::new()));
@@ -74,18 +73,17 @@ pub async fn run_personal_until(root: &Path, shutdown: impl std::future::Future<
         }
     }
 
-    let mut term = signal(SignalKind::terminate()).map_err(|_| Error::Transport)?;
-    let mut interrupt = signal(SignalKind::interrupt()).map_err(|_| Error::Transport)?;
+    let os_shutdown = crate::platform::shutdown_signal();
+    tokio::pin!(os_shutdown);
     let mut tick = interval(Duration::from_secs(5));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     loop {
         tokio::select! {
             _ = &mut shutdown => break,
-            _ = term.recv() => break,
-            _ = interrupt.recv() => break,
-            accepted = control.listener.accept() => {
-                let (mut stream, _) = accepted?;
+            _ = &mut os_shutdown => break,
+            accepted = control.accept() => {
+                let mut stream = accepted?;
                 let Ok(request) = super::control::receive(&mut stream).await else { continue };
                 let outcome = apply_personal_control(&store, &mut supervisor, &mut enrollments, &fetchers, request).await;
                 let profiles = super::control::snapshot(&store, &supervisor).unwrap_or_default();
@@ -360,7 +358,7 @@ fn apply_workspace_mutation(root: &Path, op: &Mutation) -> Result<String> {
     let src_ws = if src_parent == "." {
         ws_root
     } else {
-        Workspace::from_pinned_fd(ws_root.open_directory(src_parent)?.into())?
+        ws_root.open_subdirectory(src_parent)?
     };
     let dst_ws = if let Mutation::Move { destination, .. } = op {
         let (dst_parent, _) = split_parent_leaf(destination);
@@ -371,9 +369,7 @@ fn apply_workspace_mutation(root: &Path, op: &Mutation) -> Result<String> {
             if dst_parent == "." {
                 Some(root_again)
             } else {
-                Some(Workspace::from_pinned_fd(
-                    root_again.open_directory(dst_parent)?.into(),
-                )?)
+                Some(root_again.open_subdirectory(dst_parent)?)
             }
         }
     } else {

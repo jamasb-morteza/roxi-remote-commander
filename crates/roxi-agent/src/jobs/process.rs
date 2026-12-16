@@ -1,18 +1,19 @@
 //! Local operator pilot only. Never converts an admitted Hub request into
 //! executable authority. The fixed recipe has no caller-supplied program.
+use crate::{Error, Result, journal::JobIdentity};
+#[cfg(target_os = "linux")]
 use crate::{
-    Error, Result,
     filesystem::Workspace,
-    journal::{JobIdentity, Journal, Receipt},
+    journal::{Journal, Receipt},
     process::process_worker::{NativeProcessBackend, ProcessControl},
     profiles::Store,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::{path::PathBuf, sync::Arc};
 use uuid::Uuid;
+#[cfg(target_os = "linux")]
 mod executable;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -497,12 +498,14 @@ impl ProcessRequest {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct PreparedProcess {
     pub(crate) request: ProcessRequest,
     root_path: PathBuf,
     root: Workspace,
     pub(crate) cwd: Workspace,
 }
+#[cfg(target_os = "linux")]
 impl PreparedProcess {
     pub(crate) fn new(root: &Path, request: ProcessRequest) -> Result<Self> {
         request.validate()?;
@@ -564,11 +567,13 @@ pub struct Approval {
     pub digest: String,
 }
 
+#[cfg(target_os = "linux")]
 pub struct LocalProcessOwner {
     store: Arc<Store>,
     backend: Arc<NativeProcessBackend>,
     slot: Arc<tokio::sync::Semaphore>,
 }
+#[cfg(target_os = "linux")]
 impl LocalProcessOwner {
     pub fn new(store: Store, binary: &Path) -> Result<Self> {
         Ok(Self::with_backend(
@@ -762,6 +767,7 @@ impl ManagedOffer {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl LocalProcessOwner {
     pub fn store(&self) -> &Store {
         &self.store
@@ -1156,6 +1162,7 @@ impl LocalProcessOwner {
     }
 }
 
+#[cfg(target_os = "linux")]
 async fn deliver_process(
     session: &mut crate::connections::managed_process::ManagedProcessSession,
     job: Uuid,

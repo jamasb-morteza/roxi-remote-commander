@@ -6,7 +6,7 @@ use super::{
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs,
     time::{SystemTime, UNIX_EPOCH},
 };
 use url::Url;
@@ -152,7 +152,7 @@ impl Store {
             &dir.join("managed-tls.json"),
             &serde_json::to_vec(&c).map_err(|_| Error::Invalid)?,
         )?;
-        File::open(dir)?.sync_all()?;
+        crate::platform::sync_dir(&dir)?;
         Ok(c)
     }
     pub fn tls_expiry(&self, id: Uuid) -> Result<Option<ExpiryStatus>> {
@@ -264,14 +264,14 @@ impl Store {
         if replace {
             let staging = dir.join(format!(".pending-{}", Uuid::new_v4()));
             write_new(&staging, &body)?;
-            if let Err(e) = fs::rename(&staging, &path) {
+            if let Err(e) = crate::platform::atomic_rename_replace(&staging, &path) {
                 let _ = fs::remove_file(staging);
-                return Err(e.into());
+                return Err(e);
             }
         } else {
             write_new(&path, &body)?;
         }
-        File::open(dir)?.sync_all()?;
+        crate::platform::sync_dir(&dir)?;
         Ok(req)
     }
     /// After an authenticated response, verify DER/key/CA and exact fingerprint before activation.
@@ -295,14 +295,14 @@ impl Store {
             Ok(_) => return Err(Error::Invalid),
             Err(Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
                 write_new(&marker, b"1")?;
-                File::open(self.tls_generation(id, req.request_id)?)?.sync_all()?;
+                crate::platform::sync_dir(&self.tls_generation(id, req.request_id)?)?;
             }
             Err(e) => return Err(e),
         }
         self.activate_tls_certificate(id, req.request_id, &status.fingerprint)?;
         let dir = self.profile_dir(id);
         fs::remove_file(dir.join("pending-certificate.json"))?;
-        File::open(dir)?.sync_all()?;
+        crate::platform::sync_dir(&dir)?;
         // Retire only old successfully managed generations, after durable activation.
         // Operator-provisioned keys and unissued staging directories are not touched.
         for entry in fs::read_dir(self.tls_dir(id)?)? {

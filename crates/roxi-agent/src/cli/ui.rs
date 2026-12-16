@@ -1,8 +1,9 @@
 //! Terminal UI primitives for the interactive `roxicommander` CLI.
 //! Zero external TUI crates: pure ANSI + rounded Unicode boxes + raw-mode arrow navigation.
+#[cfg(unix)]
+use std::os::unix::io::AsRawFd;
 use std::{
-    io::{self, BufRead, Write},
-    os::unix::io::AsRawFd,
+    io::{self, BufRead, IsTerminal, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -18,11 +19,11 @@ pub fn color_enabled() -> bool {
 }
 
 pub fn is_stdin_tty() -> bool {
-    unsafe { libc::isatty(io::stdin().as_raw_fd()) == 1 }
+    io::stdin().is_terminal()
 }
 
 pub fn is_stdout_tty() -> bool {
-    unsafe { libc::isatty(io::stdout().as_raw_fd()) == 1 }
+    io::stdout().is_terminal()
 }
 
 pub fn style(code: &str, text: &str) -> String {
@@ -119,13 +120,15 @@ pub fn visible_len(s: &str) -> usize {
 }
 
 fn term_width() -> usize {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let rc = unsafe { libc::ioctl(io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
-    if rc == 0 && ws.ws_col >= 48 {
-        (ws.ws_col as usize).min(96)
-    } else {
-        72
+    #[cfg(unix)]
+    {
+        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::ioctl(io::stdout().as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
+        if rc == 0 && ws.ws_col >= 48 {
+            return (ws.ws_col as usize).min(96);
+        }
     }
+    72
 }
 
 pub fn banner(subtitle: &str) {
@@ -243,11 +246,13 @@ pub fn prompt_confirm(label: &str, default_yes: bool) -> io::Result<bool> {
     }
 }
 
+#[cfg(unix)]
 struct RawTermGuard {
     fd: i32,
     original: libc::termios,
 }
 
+#[cfg(unix)]
 impl RawTermGuard {
     fn enable() -> Option<Self> {
         let fd = io::stdin().as_raw_fd();
@@ -266,6 +271,7 @@ impl RawTermGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawTermGuard {
     fn drop(&mut self) {
         unsafe {
@@ -274,6 +280,7 @@ impl Drop for RawTermGuard {
     }
 }
 
+#[cfg(unix)]
 #[derive(Debug, PartialEq, Eq)]
 enum KeyAction {
     Up,
@@ -286,6 +293,7 @@ enum KeyAction {
     Ignore,
 }
 
+#[cfg(unix)]
 fn read_raw_byte(fd: i32) -> io::Result<Option<u8>> {
     let mut byte = 0u8;
     loop {
@@ -303,6 +311,7 @@ fn read_raw_byte(fd: i32) -> io::Result<Option<u8>> {
     }
 }
 
+#[cfg(unix)]
 fn read_raw_byte_timeout(fd: i32, timeout_ms: i32) -> io::Result<Option<u8>> {
     let mut pfd = libc::pollfd {
         fd,
@@ -322,6 +331,7 @@ fn read_raw_byte_timeout(fd: i32, timeout_ms: i32) -> io::Result<Option<u8>> {
     read_raw_byte(fd)
 }
 
+#[cfg(unix)]
 fn read_key_action(fd: i32) -> io::Result<KeyAction> {
     let Some(first) = read_raw_byte(fd)? else {
         return Ok(KeyAction::Cancel);
@@ -391,7 +401,12 @@ pub fn select(title: &str, items: &[(&str, &str)], default_idx: usize) -> io::Re
     }
     let default_idx = default_idx.min(items.len() - 1);
 
-    if !is_stdin_tty() || !is_stdout_tty() {
+    #[cfg(unix)]
+    let raw_mode_supported = is_stdin_tty() && is_stdout_tty();
+    #[cfg(not(unix))]
+    let raw_mode_supported = false;
+
+    if !raw_mode_supported {
         println!("  {}", bold(title));
         for (i, (label, desc)) in items.iter().enumerate() {
             let mark = if i == default_idx { "*" } else { " " };
@@ -406,77 +421,85 @@ pub fn select(title: &str, items: &[(&str, &str)], default_idx: usize) -> io::Re
         return Ok(idx.filter(|i| *i < items.len()).or(Some(default_idx)));
     }
 
-    let mut selected = default_idx;
-    let Some(_guard) = RawTermGuard::enable() else {
-        return Ok(Some(default_idx));
-    };
+    #[cfg(not(unix))]
+    {
+        Ok(Some(default_idx))
+    }
 
-    let mut stdout = io::stdout();
-    let _ = write!(stdout, "\x1b[?25l");
-    println!(
-        "  {} {}",
-        bold(title),
-        dim("(↑/↓ to move, Enter to select, Esc/q to cancel)")
-    );
+    #[cfg(unix)]
+    {
+        let mut selected = default_idx;
+        let Some(_guard) = RawTermGuard::enable() else {
+            return Ok(Some(default_idx));
+        };
 
-    let render = |out: &mut io::Stdout, sel: usize, first: bool| -> io::Result<()> {
-        if !first {
-            write!(out, "\x1b[{}A", items.len())?;
-        }
-        for (i, (label, desc)) in items.iter().enumerate() {
-            write!(out, "\r\x1b[2K")?;
-            if i == sel {
-                if desc.is_empty() {
-                    writeln!(out, "   {} {}", bold_cyan("❯"), bold_cyan(label))?;
+        let mut stdout = io::stdout();
+        let _ = write!(stdout, "\x1b[?25l");
+        println!(
+            "  {} {}",
+            bold(title),
+            dim("(↑/↓ to move, Enter to select, Esc/q to cancel)")
+        );
+
+        let render = |out: &mut io::Stdout, sel: usize, first: bool| -> io::Result<()> {
+            if !first {
+                write!(out, "\x1b[{}A", items.len())?;
+            }
+            for (i, (label, desc)) in items.iter().enumerate() {
+                write!(out, "\r\x1b[2K")?;
+                if i == sel {
+                    if desc.is_empty() {
+                        writeln!(out, "   {} {}", bold_cyan("❯"), bold_cyan(label))?;
+                    } else {
+                        writeln!(out, "   {} {}  {}", bold_cyan("❯"), bold_cyan(label), dim(desc))?;
+                    }
+                } else if desc.is_empty() {
+                    writeln!(out, "     {}", label)?;
                 } else {
-                    writeln!(out, "   {} {}  {}", bold_cyan("❯"), bold_cyan(label), dim(desc))?;
+                    writeln!(out, "     {}  {}", label, dim(desc))?;
                 }
-            } else if desc.is_empty() {
-                writeln!(out, "     {}", label)?;
-            } else {
-                writeln!(out, "     {}  {}", label, dim(desc))?;
             }
-        }
-        out.flush()
-    };
+            out.flush()
+        };
 
-    render(&mut stdout, selected, true)?;
+        render(&mut stdout, selected, true)?;
 
-    let stdin_fd = io::stdin().as_raw_fd();
-    let result = loop {
-        match read_key_action(stdin_fd)? {
-            KeyAction::Confirm => break Some(selected),
-            KeyAction::Cancel => break None,
-            KeyAction::Up => {
-                selected = if selected == 0 { items.len() - 1 } else { selected - 1 };
-                render(&mut stdout, selected, false)?;
-            }
-            KeyAction::Down => {
-                selected = (selected + 1) % items.len();
-                render(&mut stdout, selected, false)?;
-            }
-            KeyAction::First => {
-                selected = 0;
-                render(&mut stdout, selected, false)?;
-            }
-            KeyAction::Last => {
-                selected = items.len() - 1;
-                render(&mut stdout, selected, false)?;
-            }
-            KeyAction::QuickPick(idx) => {
-                if idx < items.len() {
-                    selected = idx;
+        let stdin_fd = io::stdin().as_raw_fd();
+        let result = loop {
+            match read_key_action(stdin_fd)? {
+                KeyAction::Confirm => break Some(selected),
+                KeyAction::Cancel => break None,
+                KeyAction::Up => {
+                    selected = if selected == 0 { items.len() - 1 } else { selected - 1 };
                     render(&mut stdout, selected, false)?;
-                    break Some(selected);
                 }
+                KeyAction::Down => {
+                    selected = (selected + 1) % items.len();
+                    render(&mut stdout, selected, false)?;
+                }
+                KeyAction::First => {
+                    selected = 0;
+                    render(&mut stdout, selected, false)?;
+                }
+                KeyAction::Last => {
+                    selected = items.len() - 1;
+                    render(&mut stdout, selected, false)?;
+                }
+                KeyAction::QuickPick(idx) => {
+                    if idx < items.len() {
+                        selected = idx;
+                        render(&mut stdout, selected, false)?;
+                        break Some(selected);
+                    }
+                }
+                KeyAction::Ignore => {}
             }
-            KeyAction::Ignore => {}
-        }
-    };
+        };
 
-    let _ = write!(stdout, "\x1b[?25h");
-    let _ = stdout.flush();
-    Ok(result)
+        let _ = write!(stdout, "\x1b[?25h");
+        let _ = stdout.flush();
+        Ok(result)
+    }
 }
 
 pub struct Spinner {
@@ -556,6 +579,7 @@ mod tests {
         assert_eq!(visible_len("plain"), 5);
     }
 
+    #[cfg(unix)]
     #[test]
     fn read_key_action_handles_csi_ss3_arrows_and_ignores_unknown_keys() {
         let mut fds = [0i32; 2];

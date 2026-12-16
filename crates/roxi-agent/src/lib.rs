@@ -1,9 +1,11 @@
-#![cfg(target_os = "linux")]
+#![cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod cli;
 pub mod connections;
 pub mod journal;
+pub mod platform;
 pub mod profiles;
 pub mod resources;
+#[cfg(target_os = "linux")]
 pub mod scheduler;
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]

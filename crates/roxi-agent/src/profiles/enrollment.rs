@@ -11,12 +11,10 @@ use crate::{
         managed_tls::ensure_certificate,
         tls::bootstrap_web_tls,
     },
+    platform,
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, File},
-    path::PathBuf,
-};
+use std::{fs, path::PathBuf};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -92,16 +90,16 @@ impl Store {
         let tmp = dir.join(format!(".enrollment-{}", Uuid::new_v4()));
         let body = Zeroizing::new(serde_json::to_vec(value).map_err(|_| Error::Invalid)?);
         write_new(&tmp, &body)?;
-        if let Err(e) = fs::rename(&tmp, self.enrollment_path(id)) {
+        if let Err(e) = platform::atomic_rename_replace(&tmp, &self.enrollment_path(id)) {
             let _ = fs::remove_file(tmp);
-            return Err(e.into());
+            return Err(e);
         }
-        File::open(dir)?.sync_all()?;
+        platform::sync_dir(&dir)?;
         Ok(())
     }
     fn clear_enrollment(&self, id: Uuid) -> Result<()> {
         fs::remove_file(self.enrollment_path(id))?;
-        File::open(self.profile_dir(id))?.sync_all()?;
+        platform::sync_dir(&self.profile_dir(id))?;
         Ok(())
     }
     fn enrollment_csr(&self, id: Uuid, generation: Uuid) -> Result<CsrRequest> {

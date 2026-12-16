@@ -1,13 +1,11 @@
 //! Local owner execution policy persisted under `<profile_dir>/owner-policy.json` (mode 0600).
 //! Fail-closed by default: every capability flag is false and no workspace root is mapped.
 use super::{Store, store::read_private};
-use crate::{Error, Result};
+use crate::{Error, Result, platform};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
-    io::Write,
-    os::unix::fs::OpenOptionsExt,
+    fs,
     path::{Path, PathBuf},
 };
 use uuid::Uuid;
@@ -84,26 +82,7 @@ impl OwnerPolicy {
 }
 
 fn write_replace_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path.parent().ok_or(Error::Invalid)?;
-    let temporary = parent.join(format!(".owner-policy-{}", Uuid::new_v4()));
-    let result = (|| {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&temporary)?;
-        f.write_all(bytes)?;
-        f.sync_all()?;
-        drop(f);
-        fs::rename(&temporary, path)?;
-        File::open(parent)?.sync_all()?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    platform::write_replace_private(path, bytes)
 }
 
 impl Store {
@@ -191,7 +170,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
     fn owner_policy_defaults_fail_closed_and_persists_privately() {
@@ -219,9 +197,13 @@ mod tests {
             Some(fs::canonicalize(ws_dir.path()).unwrap())
         );
 
-        let policy_path = store.profile_dir(profile.id).join(POLICY_FILE);
-        let mode = fs::symlink_metadata(&policy_path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let policy_path = store.profile_dir(profile.id).join(POLICY_FILE);
+            let mode = fs::symlink_metadata(&policy_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
 
         let removed = store.remove_owner_workspace_root(profile.id, binding_id).unwrap();
         assert!(removed.workspaces.is_empty());

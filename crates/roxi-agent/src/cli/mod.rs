@@ -11,7 +11,6 @@ use crate::{
 };
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -22,44 +21,74 @@ const DEFAULT_SERVER_URL: &str = "https://commander.roxivia.ir";
 const UNIT_NAME: &str = "roxi-agent.service";
 
 pub fn default_state_dir() -> Result<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
-        && !xdg.is_empty()
-        && xdg.starts_with('/')
+    #[cfg(target_os = "windows")]
     {
-        return Ok(PathBuf::from(xdg).join("roxi-agent"));
+        if let Ok(local) = std::env::var("LOCALAPPDATA")
+            && !local.trim().is_empty()
+        {
+            return Ok(PathBuf::from(local).join("roxi-agent"));
+        }
+        let profile = std::env::var("USERPROFILE").map_err(|_| Error::Invalid)?;
+        return Ok(PathBuf::from(profile).join("AppData").join("Local").join("roxi-agent"));
     }
-    let home = std::env::var("HOME").map_err(|_| Error::Invalid)?;
-    if !home.starts_with('/') {
-        return Err(Error::Invalid);
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_STATE_HOME")
+            && !xdg.is_empty()
+            && xdg.starts_with('/')
+        {
+            return Ok(PathBuf::from(xdg).join("roxi-agent"));
+        }
+        let home = std::env::var("HOME").map_err(|_| Error::Invalid)?;
+        if !home.starts_with('/') {
+            return Err(Error::Invalid);
+        }
+        Ok(PathBuf::from(home).join(".local/state/roxi-agent"))
     }
-    Ok(PathBuf::from(home).join(".local/state/roxi-agent"))
 }
 
 fn default_hostname() -> String {
-    if let Ok(s) = fs::read_to_string("/etc/hostname") {
-        let trimmed = s.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
-    let mut buf = [0u8; 128];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    if rc == 0 {
-        let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
-        if let Ok(name) = std::str::from_utf8(&buf[..end]) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(name) = std::env::var("COMPUTERNAME") {
             let trimmed = name.trim();
             if !trimmed.is_empty() {
                 return trimmed.to_string();
             }
         }
+        "my-computer".to_string()
     }
-    "my-computer".to_string()
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(s) = fs::read_to_string("/etc/hostname") {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+        let mut buf = [0u8; 128];
+        let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
+        if rc == 0 {
+            let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+            if let Ok(name) = std::str::from_utf8(&buf[..end]) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    return trimmed.to_string();
+                }
+            }
+        }
+        "my-computer".to_string()
+    }
 }
 
 fn ensure_state_dir(dir: &Path) -> Result<()> {
     if !dir.exists() {
         fs::create_dir_all(dir)?;
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }
@@ -202,26 +231,47 @@ async fn list_server_bindings_live(dir: &Path, id: Uuid) -> Result<Vec<DeviceBin
 }
 
 fn systemd_available() -> bool {
-    Command::new("systemctl")
-        .args(["--user", "show-environment"])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("systemctl")
+            .args(["--user", "show-environment"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 fn service_is_active() -> bool {
-    Command::new("systemctl")
-        .args(["--user", "is-active", "--quiet", UNIT_NAME])
-        .status()
-        .is_ok_and(|s| s.success())
+    #[cfg(target_os = "linux")]
+    {
+        Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", UNIT_NAME])
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
 }
 
 fn daemon_is_reachable(dir: &Path) -> bool {
-    dir.join("control.sock").exists()
+    control::is_reachable(dir)
 }
 
+#[cfg(not(target_os = "linux"))]
+fn ensure_personal_systemd_unit(_dir: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 fn ensure_personal_systemd_unit(dir: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
     let home = std::env::var("HOME").map_err(|_| Error::Invalid)?;
     let config_home = std::env::var("XDG_CONFIG_HOME")
         .ok()
@@ -311,17 +361,30 @@ async fn wait_until_online(dir: &Path, profile_id: Uuid, max_secs: u64) -> bool 
 }
 
 fn try_open_browser(url: &str) -> bool {
-    let has_display = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
-    if !has_display {
-        return false;
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
     }
-    Command::new("xdg-open")
-        .arg(url)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .is_ok()
+    #[cfg(not(target_os = "windows"))]
+    {
+        let has_display = std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if !has_display {
+            return false;
+        }
+        Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .is_ok()
+    }
 }
 
 fn pick_profile<'a>(profiles: &'a [ProfileDetail], prompt: &str) -> Result<Option<&'a ProfileDetail>> {
@@ -887,14 +950,20 @@ async fn cmd_allow(dir: &Path) -> Result<()> {
             ui::warn(&format!("Path does not exist on disk yet: {}", b.requested_root));
             if ui::prompt_confirm("Create this folder now?", true)? {
                 fs::create_dir_all(path)?;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    fs::set_permissions(path, fs::Permissions::from_mode(0o755))?;
+                }
                 ui::ok("Created folder");
             } else {
                 ui::warn("Skipped missing folder.");
                 continue;
             }
         }
+        #[cfg(unix)]
         if let Ok(meta) = fs::metadata(path) {
+            use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o022 != 0 {
                 let fixed = mode & !0o022;
@@ -1032,7 +1101,15 @@ async fn cmd_status(dir: &Path) -> Result<()> {
             for ws in &p.policy.workspaces {
                 let note = match fs::metadata(&ws.local_root) {
                     Err(_) => ui::red("missing"),
-                    Ok(m) if (m.permissions().mode() & 0o022) != 0 => ui::yellow("group-writable"),
+                    #[cfg(unix)]
+                    Ok(m)
+                        if ({
+                            use std::os::unix::fs::PermissionsExt;
+                            (m.permissions().mode() & 0o022) != 0
+                        }) =>
+                    {
+                        ui::yellow("group-writable")
+                    }
                     Ok(_) => ui::green("ready"),
                 };
                 lines.push(format!("  • {}  [{}]", ws.local_root, note));
@@ -1138,14 +1215,22 @@ async fn cmd_restart(dir: &Path) -> Result<()> {
 }
 
 fn cmd_logs() -> Result<()> {
-    ui::info("Streaming live worker logs (press Ctrl+C to exit)…\n");
-    let status = Command::new("journalctl")
-        .args(["--user", "-u", UNIT_NAME, "-n", "30", "-f"])
-        .status()?;
-    if !status.success() {
-        ui::warn("Could not read user journal. Is systemd running?");
+    #[cfg(target_os = "linux")]
+    {
+        ui::info("Streaming live worker logs (press Ctrl+C to exit)…\n");
+        let status = Command::new("journalctl")
+            .args(["--user", "-u", UNIT_NAME, "-n", "30", "-f"])
+            .status()?;
+        if !status.success() {
+            ui::warn("Could not read user journal. Is systemd running?");
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(target_os = "linux"))]
+    {
+        ui::info("Run `roxicommander run` in a terminal to view live worker logs on Windows.");
+        Ok(())
+    }
 }
 
 async fn cmd_run(dir: &Path) -> Result<()> {
