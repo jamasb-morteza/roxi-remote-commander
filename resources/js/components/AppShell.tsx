@@ -1,10 +1,12 @@
 import { Link, router } from '@inertiajs/react';
-import { BookOpen, ChevronRight, LogIn, LogOut, Settings, Terminal } from 'lucide-react';
+import { BookOpen, ChevronRight, LogIn, LogOut, Moon, Settings, Sun } from 'lucide-react';
 import { type ReactNode, useState } from 'react';
 import { SettingsSheet } from '@/components/SettingsSheet';
 import { Button } from '@/components/ui/button';
 import { Toaster } from '@/components/ui/sonner';
+import { usePanelTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
+import roxiIcon from '../../images/roxicommander-icon-transparent.png';
 
 export type BreadcrumbItem = {
     label: string;
@@ -43,6 +45,7 @@ export function AppShell({
     activeHeaderLink?: 'docs';
 }) {
     const [settingsOpen, setSettingsOpen] = useState(false);
+    const { isDark, toggleDark } = usePanelTheme();
 
     return (
         <div className="roxi-shell-canvas min-h-screen bg-background text-foreground flex flex-col">
@@ -53,9 +56,11 @@ export function AppShell({
                             href={authenticated ? '/dashboard' : '/'}
                             className="flex shrink-0 items-center gap-2 font-semibold tracking-tight hover:opacity-80 transition-opacity"
                         >
-                            <span className="flex size-7 items-center justify-center rounded-lg bg-primary text-primary-foreground shadow-xs">
-                                <Terminal className="size-4" />
-                            </span>
+                            <img
+                                src={roxiIcon}
+                                alt="Roxi Commander"
+                                className="size-7 shrink-0 rounded-lg object-contain"
+                            />
                             <span className="hidden sm:inline text-sm">Roxi Commander</span>
                         </Link>
 
@@ -86,6 +91,18 @@ export function AppShell({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="icon"
+                            className="size-8 text-muted-foreground hover:text-foreground"
+                            onClick={toggleDark}
+                            aria-label={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+                            title={isDark ? 'Switch to light mode' : 'Switch to dark mode'}
+                        >
+                            {isDark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+                        </Button>
+
                         <Button
                             type="button"
                             variant="ghost"

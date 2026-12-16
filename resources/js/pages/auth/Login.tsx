@@ -3,8 +3,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { ShieldCheck } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import roxiIcon from '../../../images/roxicommander-icon-transparent.png';
 
 type GoogleApi = {
     initialize(config: { client_id: string; nonce: string; callback: (result: { credential: string }) => void; auto_select: boolean }): void;
@@ -87,11 +87,15 @@ function GoogleLogin({ clientId, nonce }: { clientId: string; nonce: string }) {
 export default function Login({ registrationOpen, googleOnly, googleClientId, googleNonce }: { registrationOpen: boolean; googleOnly: boolean; googleClientId?: string; googleNonce?: string }) {
     const form = useForm({ email: '', password: '' });
     return (
-        <main className="min-h-screen flex items-center justify-center bg-muted/40 p-6">
+        <main className="roxi-shell-canvas min-h-screen flex items-center justify-center bg-background p-6">
             <Head title="Sign in" />
             <Card className="w-full max-w-sm">
                 <CardHeader>
-                    <ShieldCheck className="size-8 text-primary mb-2" />
+                    <img
+                        src={roxiIcon}
+                        alt="Roxi Remote Commander"
+                        className="size-10 mb-2 object-contain"
+                    />
                     <CardTitle>Roxi Remote Commander</CardTitle>
                     <CardDescription>Sign in to your workspace.</CardDescription>
                 </CardHeader>

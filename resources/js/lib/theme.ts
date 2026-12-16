@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react';
 
 export type PanelThemeId = 'default' | 'blue-ink' | 'olive-stone' | 'muted-plum';
+export type AppearanceMode = 'light' | 'dark' | 'system';
 
 export interface PanelThemeSwatch {
     label: string;
@@ -20,12 +21,23 @@ export interface PanelThemeOption {
         accent: string;
         border: string;
     };
+    darkPreview: {
+        bg: string;
+        card: string;
+        primary: string;
+        secondary: string;
+        accent: string;
+        border: string;
+    };
     swatches: PanelThemeSwatch[];
 }
 
 export const THEME_STORAGE_KEY = 'roxi:panel-theme';
+export const APPEARANCE_STORAGE_KEY = 'roxi:panel-appearance';
 export const GRID_STORAGE_KEY = 'roxi:panel-grid';
 const THEME_CHANGE_EVENT = 'roxi:panel-theme-change';
+
+export const DEFAULT_PANEL_THEME: PanelThemeId = 'blue-ink';
 
 export const PANEL_THEMES: PanelThemeOption[] = [
     {
@@ -40,6 +52,14 @@ export const PANEL_THEMES: PanelThemeOption[] = [
             secondary: '#5C6773',
             accent: '#C9A24B',
             border: '#D8E0E8',
+        },
+        darkPreview: {
+            bg: '#11161D',
+            card: '#171E28',
+            primary: '#7BA4DB',
+            secondary: '#95A4B8',
+            accent: '#D8B668',
+            border: '#263140',
         },
         swatches: [
             { label: 'Background', hex: '#F4F6F8' },
@@ -62,6 +82,14 @@ export const PANEL_THEMES: PanelThemeOption[] = [
             accent: '#B89B5E',
             border: '#D9DDD7',
         },
+        darkPreview: {
+            bg: '#131613',
+            card: '#1A1F1A',
+            primary: '#8CB08A',
+            secondary: '#89A1AD',
+            accent: '#CFB579',
+            border: '#2A322A',
+        },
         swatches: [
             { label: 'Background', hex: '#F3F4F2' },
             { label: 'Primary', hex: '#3A4D39' },
@@ -83,6 +111,14 @@ export const PANEL_THEMES: PanelThemeOption[] = [
             accent: '#5B7FA6',
             border: '#DFE1E6',
         },
+        darkPreview: {
+            bg: '#141418',
+            card: '#1C1C22',
+            primary: '#C29EBE',
+            secondary: '#9EA3B0',
+            accent: '#89AED4',
+            border: '#2E2F38',
+        },
         swatches: [
             { label: 'Background', hex: '#F6F6F8' },
             { label: 'Ink / Slate', hex: '#2F343A' },
@@ -95,7 +131,7 @@ export const PANEL_THEMES: PanelThemeOption[] = [
         id: 'default',
         name: 'Classic Neutral',
         faName: 'پیش‌فرض کلاسیک',
-        description: 'Original clean monochrome light workspace.',
+        description: 'Original clean monochrome workspace.',
         preview: {
             bg: '#FFFFFF',
             card: '#FFFFFF',
@@ -103,6 +139,14 @@ export const PANEL_THEMES: PanelThemeOption[] = [
             secondary: '#737373',
             accent: '#E5E5E5',
             border: '#E5E5E5',
+        },
+        darkPreview: {
+            bg: '#141414',
+            card: '#1D1D1D',
+            primary: '#FAFAFA',
+            secondary: '#A3A3A3',
+            accent: '#2E2E2E',
+            border: '#2E2E2E',
         },
         swatches: [
             { label: 'Background', hex: '#FFFFFF' },
@@ -115,19 +159,41 @@ export const PANEL_THEMES: PanelThemeOption[] = [
 ];
 
 const VALID_THEMES = new Set<PanelThemeId>(['default', 'blue-ink', 'olive-stone', 'muted-plum']);
+const VALID_APPEARANCES = new Set<AppearanceMode>(['light', 'dark', 'system']);
 
 export function isValidPanelTheme(value: string | null | undefined): value is PanelThemeId {
     return Boolean(value && VALID_THEMES.has(value as PanelThemeId));
 }
 
+export function isValidAppearance(value: string | null | undefined): value is AppearanceMode {
+    return Boolean(value && VALID_APPEARANCES.has(value as AppearanceMode));
+}
+
 export function getStoredTheme(): PanelThemeId {
-    if (typeof window === 'undefined') return 'default';
+    if (typeof window === 'undefined') return DEFAULT_PANEL_THEME;
     try {
         const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
-        return isValidPanelTheme(stored) ? stored : 'default';
+        return isValidPanelTheme(stored) ? stored : DEFAULT_PANEL_THEME;
     } catch {
-        return 'default';
+        return DEFAULT_PANEL_THEME;
     }
+}
+
+export function getStoredAppearance(): AppearanceMode {
+    if (typeof window === 'undefined') return 'system';
+    try {
+        const stored = window.localStorage.getItem(APPEARANCE_STORAGE_KEY);
+        return isValidAppearance(stored) ? stored : 'system';
+    } catch {
+        return 'system';
+    }
+}
+
+export function resolveIsDark(appearance: AppearanceMode): boolean {
+    if (appearance === 'dark') return true;
+    if (appearance === 'light') return false;
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
+    return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
 
 export function getStoredGrid(): boolean {
@@ -148,6 +214,15 @@ export function applyThemeToDom(theme: PanelThemeId): void {
     }
 }
 
+export function applyAppearanceToDom(appearance: AppearanceMode): boolean {
+    const isDark = resolveIsDark(appearance);
+    if (typeof document !== 'undefined') {
+        document.documentElement.classList.toggle('dark', isDark);
+        document.documentElement.style.colorScheme = isDark ? 'dark' : 'light';
+    }
+    return isDark;
+}
+
 export function applyGridToDom(enabled: boolean): void {
     if (typeof document === 'undefined') return;
     if (enabled) {
@@ -159,6 +234,7 @@ export function applyGridToDom(enabled: boolean): void {
 
 export function initPanelTheme(): void {
     applyThemeToDom(getStoredTheme());
+    applyAppearanceToDom(getStoredAppearance());
     applyGridToDom(getStoredGrid());
 }
 
@@ -167,6 +243,18 @@ export function setPanelTheme(theme: PanelThemeId): void {
     if (typeof window !== 'undefined') {
         try {
             window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+        } catch {
+            // Ignore storage quota / private-mode errors
+        }
+        window.dispatchEvent(new CustomEvent(THEME_CHANGE_EVENT));
+    }
+}
+
+export function setPanelAppearance(appearance: AppearanceMode): void {
+    applyAppearanceToDom(appearance);
+    if (typeof window !== 'undefined') {
+        try {
+            window.localStorage.setItem(APPEARANCE_STORAGE_KEY, appearance);
         } catch {
             // Ignore storage quota / private-mode errors
         }
@@ -188,30 +276,61 @@ export function setPanelGrid(enabled: boolean): void {
 
 export function usePanelTheme() {
     const [theme, setThemeState] = useState<PanelThemeId>(() => getStoredTheme());
+    const [appearance, setAppearanceState] = useState<AppearanceMode>(() => getStoredAppearance());
+    const [isDark, setIsDark] = useState<boolean>(() => resolveIsDark(getStoredAppearance()));
     const [gridEnabled, setGridState] = useState<boolean>(() => getStoredGrid());
 
     useEffect(() => {
         const sync = () => {
             const nextTheme = getStoredTheme();
+            const nextAppearance = getStoredAppearance();
             const nextGrid = getStoredGrid();
             applyThemeToDom(nextTheme);
+            const resolvedDark = applyAppearanceToDom(nextAppearance);
             applyGridToDom(nextGrid);
             setThemeState(nextTheme);
+            setAppearanceState(nextAppearance);
+            setIsDark(resolvedDark);
             setGridState(nextGrid);
         };
 
         sync();
         window.addEventListener(THEME_CHANGE_EVENT, sync);
         window.addEventListener('storage', sync);
+
+        const media =
+            typeof window.matchMedia === 'function' ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+        const onMediaChange = () => {
+            if (getStoredAppearance() === 'system') {
+                const resolvedDark = applyAppearanceToDom('system');
+                setIsDark(resolvedDark);
+            }
+        };
+        media?.addEventListener('change', onMediaChange);
+
         return () => {
             window.removeEventListener(THEME_CHANGE_EVENT, sync);
             window.removeEventListener('storage', sync);
+            media?.removeEventListener('change', onMediaChange);
         };
     }, []);
 
     const updateTheme = useCallback((next: PanelThemeId) => {
         setPanelTheme(next);
         setThemeState(next);
+    }, []);
+
+    const updateAppearance = useCallback((next: AppearanceMode) => {
+        setPanelAppearance(next);
+        setAppearanceState(next);
+        setIsDark(resolveIsDark(next));
+    }, []);
+
+    const toggleDark = useCallback(() => {
+        const next: AppearanceMode = resolveIsDark(getStoredAppearance()) ? 'light' : 'dark';
+        setPanelAppearance(next);
+        setAppearanceState(next);
+        setIsDark(next === 'dark');
     }, []);
 
     const updateGrid = useCallback((enabled: boolean) => {
@@ -222,6 +341,10 @@ export function usePanelTheme() {
     return {
         theme,
         setTheme: updateTheme,
+        appearance,
+        setAppearance: updateAppearance,
+        isDark,
+        toggleDark,
         gridEnabled,
         setGridEnabled: updateGrid,
     };

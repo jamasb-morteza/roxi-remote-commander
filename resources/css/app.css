@@ -222,20 +222,20 @@
 .dark {
     --background: oklch(0.145 0 0);
     --foreground: oklch(0.985 0 0);
-    --card: oklch(0.145 0 0);
+    --card: oklch(0.185 0 0);
     --card-foreground: oklch(0.985 0 0);
-    --popover: oklch(0.145 0 0);
+    --popover: oklch(0.185 0 0);
     --popover-foreground: oklch(0.985 0 0);
     --primary: oklch(0.985 0 0);
     --primary-foreground: oklch(0.205 0 0);
     --secondary: oklch(0.269 0 0);
     --secondary-foreground: oklch(0.985 0 0);
-    --muted: oklch(0.269 0 0);
+    --muted: oklch(0.235 0 0);
     --muted-foreground: oklch(0.708 0 0);
     --accent: oklch(0.269 0 0);
     --accent-foreground: oklch(0.985 0 0);
-    --destructive: oklch(0.396 0.141 25.723);
-    --destructive-foreground: oklch(0.637 0.237 25.331);
+    --destructive: oklch(0.577 0.21 25.723);
+    --destructive-foreground: oklch(0.985 0 0);
     --border: oklch(0.269 0 0);
     --input: oklch(0.269 0 0);
     --ring: oklch(0.439 0 0);
@@ -247,11 +247,193 @@
     --sidebar: oklch(0.205 0 0);
     --sidebar-foreground: oklch(0.985 0 0);
     --sidebar-primary: oklch(0.985 0 0);
-    --sidebar-primary-foreground: oklch(0.985 0 0);
+    --sidebar-primary-foreground: oklch(0.205 0 0);
     --sidebar-accent: oklch(0.269 0 0);
     --sidebar-accent-foreground: oklch(0.985 0 0);
     --sidebar-border: oklch(0.269 0 0);
     --sidebar-ring: oklch(0.439 0 0);
+}
+
+/* Dark Theme 1: Blue Fountain Ink (خودنویس آبی - شب) */
+:root.dark[data-theme='blue-ink'] {
+    --background: #11161d;
+    --foreground: #e7edf5;
+    --card: #171e28;
+    --card-foreground: #e7edf5;
+    --popover: #171e28;
+    --popover-foreground: #e7edf5;
+    --primary: #7ba4db;
+    --primary-foreground: #0e141c;
+    --secondary: #212b38;
+    --secondary-foreground: #d6e2f0;
+    --muted: #1c2430;
+    --muted-foreground: #95a4b8;
+    --accent: #2d2a20;
+    --accent-foreground: #e7d095;
+    --destructive: #e06c64;
+    --destructive-foreground: #170e0d;
+    --border: #263140;
+    --input: #263140;
+    --ring: #7ba4db;
+    --chart-1: #7ba4db;
+    --chart-2: #95a4b8;
+    --chart-3: #d8b668;
+    --chart-4: #5f8cc4;
+    --chart-5: #66798f;
+    --sidebar: #141a23;
+    --sidebar-foreground: #e7edf5;
+    --sidebar-primary: #7ba4db;
+    --sidebar-primary-foreground: #0e141c;
+    --sidebar-accent: #212b38;
+    --sidebar-accent-foreground: #d6e2f0;
+    --sidebar-border: #263140;
+    --sidebar-ring: #7ba4db;
+}
+
+/* Dark Theme 2: Studio Olive & Stone (زیتونی سنگی - شب) */
+:root.dark[data-theme='olive-stone'] {
+    --background: #131613;
+    --foreground: #e8ece7;
+    --card: #1a1f1a;
+    --card-foreground: #e8ece7;
+    --popover: #1a1f1a;
+    --popover-foreground: #e8ece7;
+    --primary: #8cb08a;
+    --primary-foreground: #101610;
+    --secondary: #232a23;
+    --secondary-foreground: #dce5db;
+    --muted: #1e241e;
+    --muted-foreground: #9aa89e;
+    --accent: #2b281e;
+    --accent-foreground: #dfd0a1;
+    --destructive: #dc6a60;
+    --destructive-foreground: #180e0d;
+    --border: #2a322a;
+    --input: #2a322a;
+    --ring: #8cb08a;
+    --chart-1: #8cb08a;
+    --chart-2: #89a1ad;
+    --chart-3: #cfb579;
+    --chart-4: #6f946e;
+    --chart-5: #7c8e83;
+    --sidebar: #161a16;
+    --sidebar-foreground: #e8ece7;
+    --sidebar-primary: #8cb08a;
+    --sidebar-primary-foreground: #101610;
+    --sidebar-accent: #232a23;
+    --sidebar-accent-foreground: #dce5db;
+    --sidebar-border: #2a322a;
+    --sidebar-ring: #8cb08a;
+}
+
+/* Dark Theme 3: Drafting Slate & Muted Plum (آلویی دودی - شب) */
+:root.dark[data-theme='muted-plum'] {
+    --background: #141418;
+    --foreground: #ececf1;
+    --card: #1c1c22;
+    --card-foreground: #ececf1;
+    --popover: #1c1c22;
+    --popover-foreground: #ececf1;
+    --primary: #c29ebe;
+    --primary-foreground: #161217;
+    --secondary: #27252d;
+    --secondary-foreground: #e4dce4;
+    --muted: #222229;
+    --muted-foreground: #9ea3b0;
+    --accent: #212936;
+    --accent-foreground: #a5c2e0;
+    --destructive: #e06b76;
+    --destructive-foreground: #190e10;
+    --border: #2e2f38;
+    --input: #2e2f38;
+    --ring: #89aed4;
+    --chart-1: #c29ebe;
+    --chart-2: #89aed4;
+    --chart-3: #cfd4dc;
+    --chart-4: #a383a0;
+    --chart-5: #6f93b8;
+    --sidebar: #18181d;
+    --sidebar-foreground: #ececf1;
+    --sidebar-primary: #c29ebe;
+    --sidebar-primary-foreground: #161217;
+    --sidebar-accent: #27252d;
+    --sidebar-accent-foreground: #e4dce4;
+    --sidebar-border: #2e2f38;
+    --sidebar-ring: #89aed4;
+}
+
+/* Lightweight homepage & drafting animations */
+@keyframes roxi-dash-flow {
+    from {
+        stroke-dashoffset: 28;
+    }
+    to {
+        stroke-dashoffset: 0;
+    }
+}
+
+@keyframes roxi-float-gentle {
+    0%,
+    100% {
+        transform: translateY(0px);
+    }
+    50% {
+        transform: translateY(-4px);
+    }
+}
+
+@keyframes roxi-fade-up {
+    from {
+        opacity: 0;
+        transform: translateY(8px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0px);
+    }
+}
+
+@keyframes roxi-draw-stroke {
+    from {
+        stroke-dashoffset: 220;
+    }
+    to {
+        stroke-dashoffset: 0;
+    }
+}
+
+.roxi-drafting-paper {
+    background-image:
+        radial-gradient(circle at 1px 1px, color-mix(in srgb, var(--border) 70%, transparent) 1px, transparent 0);
+    background-size: 24px 24px;
+}
+
+.roxi-dash-flow {
+    stroke-dasharray: 6 8;
+    animation: roxi-dash-flow 1.4s linear infinite;
+}
+
+.roxi-float-gentle {
+    animation: roxi-float-gentle 5.5s ease-in-out infinite;
+}
+
+.roxi-fade-up {
+    animation: roxi-fade-up 0.45s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.roxi-draw-underline {
+    stroke-dasharray: 220;
+    stroke-dashoffset: 0;
+    animation: roxi-draw-stroke 0.9s cubic-bezier(0.22, 1, 0.36, 1) 0.15s both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .roxi-dash-flow,
+    .roxi-float-gentle,
+    .roxi-fade-up,
+    .roxi-draw-underline {
+        animation: none !important;
+    }
 }
 
 @layer base {

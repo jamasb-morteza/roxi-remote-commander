@@ -1,5 +1,5 @@
 import { toast } from '@ui-sdk/react/toast';
-import { Check, Grid2X2, Palette, RotateCcw } from 'lucide-react';
+import { Check, Grid2X2, Laptop, Moon, Palette, RotateCcw, Sun } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
     Sheet,
@@ -8,8 +8,25 @@ import {
     SheetHeader,
     SheetTitle,
 } from '@/components/ui/sheet';
-import { PANEL_THEMES, type PanelThemeId, usePanelTheme } from '@/lib/theme';
+import {
+    type AppearanceMode,
+    DEFAULT_PANEL_THEME,
+    PANEL_THEMES,
+    type PanelThemeId,
+    usePanelTheme,
+} from '@/lib/theme';
 import { cn } from '@/lib/utils';
+
+const APPEARANCE_OPTIONS: {
+    id: AppearanceMode;
+    label: string;
+    faLabel: string;
+    icon: typeof Sun;
+}[] = [
+    { id: 'light', label: 'Light', faLabel: 'روشن', icon: Sun },
+    { id: 'dark', label: 'Dark', faLabel: 'تاریک', icon: Moon },
+    { id: 'system', label: 'System', faLabel: 'سیستم', icon: Laptop },
+];
 
 export function SettingsSheet({
     open,
@@ -18,7 +35,15 @@ export function SettingsSheet({
     open: boolean;
     onOpenChange: (open: boolean) => void;
 }) {
-    const { theme, setTheme, gridEnabled, setGridEnabled } = usePanelTheme();
+    const {
+        theme,
+        setTheme,
+        appearance,
+        setAppearance,
+        isDark,
+        gridEnabled,
+        setGridEnabled,
+    } = usePanelTheme();
 
     const selectTheme = (next: PanelThemeId, label: string) => {
         if (next === theme) return;
@@ -26,11 +51,19 @@ export function SettingsSheet({
         toast.success(`Theme switched to ${label}`);
     };
 
+    const selectAppearance = (next: AppearanceMode, label: string) => {
+        if (next === appearance) return;
+        setAppearance(next);
+        toast.success(`Appearance set to ${label}`);
+    };
+
     const toggleGrid = () => {
         const next = !gridEnabled;
         setGridEnabled(next);
         toast.success(next ? 'Notebook grid enabled' : 'Notebook grid hidden');
     };
+
+    const hasCustomSettings = theme !== DEFAULT_PANEL_THEME || appearance !== 'system' || gridEnabled;
 
     return (
         <Sheet open={open} onOpenChange={onOpenChange} side="right">
@@ -41,25 +74,30 @@ export function SettingsSheet({
                         Settings
                     </SheetTitle>
                     <SheetDescription>
-                        Choose a calm, comfortable color theme for the Roxi Commander panel. Changes apply live and are
-                        saved in this browser.
+                        Customize appearance and color palette for Roxi Commander. Changes apply live and stay saved in
+                        this browser.
                     </SheetDescription>
                 </SheetHeader>
 
                 <div className="mt-6 space-y-6">
-                    {/* Theme Palette Selector */}
+                    {/* Appearance Mode (Light / Dark / System) */}
                     <div className="space-y-3">
                         <div className="flex items-center justify-between gap-2">
                             <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                                Color Theme · تم پنل
+                                Appearance · حالت نمایش
                             </span>
-                            {theme !== 'default' && (
+                            {hasCustomSettings && (
                                 <Button
                                     type="button"
                                     variant="ghost"
                                     size="sm"
                                     className="h-7 px-2 text-xs text-muted-foreground"
-                                    onClick={() => selectTheme('default', 'Classic Neutral')}
+                                    onClick={() => {
+                                        setTheme(DEFAULT_PANEL_THEME);
+                                        setAppearance('system');
+                                        setGridEnabled(false);
+                                        toast.success('Appearance & theme reset to defaults');
+                                    }}
                                 >
                                     <RotateCcw className="size-3.5" />
                                     Reset
@@ -67,9 +105,54 @@ export function SettingsSheet({
                             )}
                         </div>
 
+                        <div className="grid grid-cols-3 gap-2" role="radiogroup" aria-label="Appearance mode">
+                            {APPEARANCE_OPTIONS.map((opt) => {
+                                const Icon = opt.icon;
+                                const selected = appearance === opt.id;
+                                return (
+                                    <button
+                                        key={opt.id}
+                                        type="button"
+                                        role="radio"
+                                        aria-checked={selected}
+                                        onClick={() => selectAppearance(opt.id, opt.label)}
+                                        className={cn(
+                                            'flex flex-col items-center justify-center gap-1.5 rounded-xl border px-3 py-3 text-center transition-all',
+                                            selected
+                                                ? 'border-primary bg-primary/[0.08] text-foreground ring-1 ring-primary/30 shadow-2xs'
+                                                : 'border-border bg-card text-muted-foreground hover:border-primary/40 hover:text-foreground',
+                                        )}
+                                    >
+                                        <Icon
+                                            className={cn(
+                                                'size-4',
+                                                selected ? 'text-primary' : 'text-muted-foreground',
+                                            )}
+                                        />
+                                        <span className="text-xs font-semibold">{opt.label}</span>
+                                        <span
+                                            dir="rtl"
+                                            className="text-[10px] opacity-75"
+                                            style={{ fontFamily: "'Vazirmatn', sans-serif" }}
+                                        >
+                                            {opt.faLabel}
+                                        </span>
+                                    </button>
+                                );
+                            })}
+                        </div>
+                    </div>
+
+                    {/* Theme Palette Selector */}
+                    <div className="space-y-3 border-t pt-5">
+                        <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                            Color Palette · پالت رنگی
+                        </span>
+
                         <div className="space-y-2.5" role="radiogroup" aria-label="Panel color theme">
                             {PANEL_THEMES.map((option) => {
                                 const selected = theme === option.id;
+                                const preview = isDark ? option.darkPreview : option.preview;
                                 return (
                                     <button
                                         key={option.id}
@@ -80,7 +163,7 @@ export function SettingsSheet({
                                         className={cn(
                                             'group w-full rounded-xl border p-3.5 text-left transition-all',
                                             selected
-                                                ? 'border-primary bg-primary/[0.05] ring-1 ring-primary/30 shadow-2xs'
+                                                ? 'border-primary bg-primary/[0.06] ring-1 ring-primary/30 shadow-2xs'
                                                 : 'border-border bg-card hover:border-primary/40 hover:bg-accent/30',
                                         )}
                                     >
@@ -119,37 +202,39 @@ export function SettingsSheet({
                                             <div
                                                 className="flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5"
                                                 style={{
-                                                    backgroundColor: option.preview.bg,
-                                                    borderColor: option.preview.border,
+                                                    backgroundColor: preview.bg,
+                                                    borderColor: preview.border,
                                                 }}
                                                 aria-hidden="true"
                                             >
                                                 <span
                                                     className="h-3 w-7 rounded-sm"
-                                                    style={{ backgroundColor: option.preview.primary }}
+                                                    style={{ backgroundColor: preview.primary }}
                                                 />
                                                 <span
                                                     className="h-3 w-5 rounded-sm border"
                                                     style={{
-                                                        backgroundColor: option.preview.card,
-                                                        borderColor: option.preview.border,
+                                                        backgroundColor: preview.card,
+                                                        borderColor: preview.border,
                                                     }}
                                                 />
                                                 <span
                                                     className="size-3 rounded-full"
-                                                    style={{ backgroundColor: option.preview.accent }}
+                                                    style={{ backgroundColor: preview.accent }}
                                                 />
                                             </div>
 
                                             <div className="flex items-center gap-1.5">
-                                                {option.swatches.map((swatch) => (
-                                                    <span
-                                                        key={swatch.hex}
-                                                        title={`${swatch.label}: ${swatch.hex}`}
-                                                        className="size-4 rounded-full border border-black/15 shadow-2xs"
-                                                        style={{ backgroundColor: swatch.hex }}
-                                                    />
-                                                ))}
+                                                {[preview.bg, preview.primary, preview.secondary, preview.accent, preview.border].map(
+                                                    (hex, idx) => (
+                                                        <span
+                                                            key={`${option.id}-${idx}`}
+                                                            title={hex}
+                                                            className="size-4 rounded-full border border-black/20 dark:border-white/15 shadow-2xs"
+                                                            style={{ backgroundColor: hex }}
+                                                        />
+                                                    ),
+                                                )}
                                             </div>
                                         </div>
                                     </button>
@@ -171,7 +256,7 @@ export function SettingsSheet({
                             className={cn(
                                 'flex w-full items-start justify-between gap-3 rounded-xl border p-3.5 text-left transition-all',
                                 gridEnabled
-                                    ? 'border-primary bg-primary/[0.05] ring-1 ring-primary/25'
+                                    ? 'border-primary bg-primary/[0.06] ring-1 ring-primary/25'
                                     : 'border-border bg-card hover:border-primary/40',
                             )}
                         >
