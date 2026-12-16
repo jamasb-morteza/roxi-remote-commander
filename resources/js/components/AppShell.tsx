@@ -1,6 +1,7 @@
 import { Link, router } from '@inertiajs/react';
-import { BookOpen, ChevronRight, LogIn, LogOut, Terminal } from 'lucide-react';
-import type { ReactNode } from 'react';
+import { BookOpen, ChevronRight, LogIn, LogOut, Settings, Terminal } from 'lucide-react';
+import { type ReactNode, useState } from 'react';
+import { SettingsSheet } from '@/components/SettingsSheet';
 import { Button } from '@/components/ui/button';
 import { Toaster } from '@/components/ui/sonner';
 import { cn } from '@/lib/utils';
@@ -41,9 +42,11 @@ export function AppShell({
     authenticated?: boolean;
     activeHeaderLink?: 'docs';
 }) {
+    const [settingsOpen, setSettingsOpen] = useState(false);
+
     return (
-        <div className="min-h-screen bg-muted/25 text-foreground flex flex-col">
-            <header className="sticky top-0 z-30 border-b bg-background/95 backdrop-blur supports-[backdrop-filter]:bg-background/80">
+        <div className="roxi-shell-canvas min-h-screen bg-background text-foreground flex flex-col">
+            <header className="sticky top-0 z-30 border-b bg-card/90 backdrop-blur supports-[backdrop-filter]:bg-card/80">
                 <div className={cn('mx-auto flex h-14 items-center justify-between gap-4 px-4 sm:px-6', maxWidth)}>
                     <div className="flex min-w-0 items-center gap-2">
                         <Link
@@ -83,6 +86,17 @@ export function AppShell({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
+                        <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="text-muted-foreground hover:text-foreground"
+                            onClick={() => setSettingsOpen(true)}
+                        >
+                            <Settings className="size-4" />
+                            <span className="hidden sm:inline">Settings</span>
+                        </Button>
+
                         <Link href="/docs">
                             <Button
                                 variant={activeHeaderLink === 'docs' ? 'secondary' : 'ghost'}
@@ -121,7 +135,7 @@ export function AppShell({
             </header>
 
             {(title || navItems) && (
-                <div className="border-b bg-background">
+                <div className="border-b bg-card/80">
                     <div className={cn('mx-auto px-4 sm:px-6 pt-6', navItems ? 'pb-0' : 'pb-6', maxWidth)}>
                         {title && (
                             <div className="flex flex-wrap items-start justify-between gap-4">
@@ -171,6 +185,7 @@ export function AppShell({
             <main className={cn('mx-auto w-full flex-1 px-4 sm:px-6 py-6 sm:py-8 space-y-6', maxWidth)}>
                 {children}
             </main>
+            <SettingsSheet open={settingsOpen} onOpenChange={setSettingsOpen} />
             <Toaster />
         </div>
     );

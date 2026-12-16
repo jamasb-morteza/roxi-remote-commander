@@ -102,6 +102,123 @@
     --sidebar-ring: oklch(0.87 0 0);
 }
 
+/* Theme 1: Blue Fountain Ink (خودنویس آبی) */
+:root[data-theme='blue-ink'] {
+    --background: #f4f6f8;
+    --foreground: #1e2a38;
+    --card: #fafbfd;
+    --card-foreground: #1e2a38;
+    --popover: #fafbfd;
+    --popover-foreground: #1e2a38;
+    --primary: #2b4c7e;
+    --primary-foreground: #f7f9fc;
+    --secondary: #e6ecf2;
+    --secondary-foreground: #2b4c7e;
+    --muted: #e9eff5;
+    --muted-foreground: #5c6773;
+    --accent: #f2ead7;
+    --accent-foreground: #2b4c7e;
+    --destructive: #b4433a;
+    --destructive-foreground: #fdf8f7;
+    --border: #d8e0e8;
+    --input: #d8e0e8;
+    --ring: #2b4c7e;
+    --chart-1: #2b4c7e;
+    --chart-2: #5c6773;
+    --chart-3: #c9a24b;
+    --chart-4: #4d7298;
+    --chart-5: #8a99a8;
+    --sidebar: #eef2f6;
+    --sidebar-foreground: #1e2a38;
+    --sidebar-primary: #2b4c7e;
+    --sidebar-primary-foreground: #f7f9fc;
+    --sidebar-accent: #e6ecf2;
+    --sidebar-accent-foreground: #2b4c7e;
+    --sidebar-border: #d8e0e8;
+    --sidebar-ring: #2b4c7e;
+}
+
+/* Theme 2: Studio Olive & Stone (زیتونی سنگی) */
+:root[data-theme='olive-stone'] {
+    --background: #f3f4f2;
+    --foreground: #222c22;
+    --card: #fafbfa;
+    --card-foreground: #222c22;
+    --popover: #fafbfa;
+    --popover-foreground: #222c22;
+    --primary: #3a4d39;
+    --primary-foreground: #f7f8f6;
+    --secondary: #e6ebe7;
+    --secondary-foreground: #3a4d39;
+    --muted: #e8ece7;
+    --muted-foreground: #586c76;
+    --accent: #efe9d8;
+    --accent-foreground: #3a4d39;
+    --destructive: #a94438;
+    --destructive-foreground: #fdf8f7;
+    --border: #d9ddd7;
+    --input: #d9ddd7;
+    --ring: #3a4d39;
+    --chart-1: #3a4d39;
+    --chart-2: #6b818c;
+    --chart-3: #b89b5e;
+    --chart-4: #5a7259;
+    --chart-5: #8c9c92;
+    --sidebar: #edf0ec;
+    --sidebar-foreground: #222c22;
+    --sidebar-primary: #3a4d39;
+    --sidebar-primary-foreground: #f7f8f6;
+    --sidebar-accent: #e6ebe7;
+    --sidebar-accent-foreground: #3a4d39;
+    --sidebar-border: #d9ddd7;
+    --sidebar-ring: #3a4d39;
+}
+
+/* Theme 3: Drafting Slate & Muted Plum (آلویی دودی) */
+:root[data-theme='muted-plum'] {
+    --background: #f6f6f8;
+    --foreground: #2f343a;
+    --card: #fcfcfe;
+    --card-foreground: #2f343a;
+    --popover: #fcfcfe;
+    --popover-foreground: #2f343a;
+    --primary: #7a5c75;
+    --primary-foreground: #faf9fb;
+    --secondary: #ede9ee;
+    --secondary-foreground: #2f343a;
+    --muted: #eeeef2;
+    --muted-foreground: #5c636d;
+    --accent: #e6edf5;
+    --accent-foreground: #2f343a;
+    --destructive: #b34752;
+    --destructive-foreground: #fdf8f9;
+    --border: #dfe1e6;
+    --input: #dfe1e6;
+    --ring: #5b7fa6;
+    --chart-1: #7a5c75;
+    --chart-2: #5b7fa6;
+    --chart-3: #2f343a;
+    --chart-4: #9a7c95;
+    --chart-5: #7d99b8;
+    --sidebar: #f0f0f4;
+    --sidebar-foreground: #2f343a;
+    --sidebar-primary: #7a5c75;
+    --sidebar-primary-foreground: #faf9fb;
+    --sidebar-accent: #ede9ee;
+    --sidebar-accent-foreground: #2f343a;
+    --sidebar-border: #dfe1e6;
+    --sidebar-ring: #5b7fa6;
+}
+
+/* Optional subtle engineering notebook drafting grid */
+:root[data-grid='on'] .roxi-shell-canvas {
+    background-image:
+        linear-gradient(to right, color-mix(in srgb, var(--border) 55%, transparent) 1px, transparent 1px),
+        linear-gradient(to bottom, color-mix(in srgb, var(--border) 55%, transparent) 1px, transparent 1px);
+    background-size: 24px 24px;
+    background-position: top center;
+}
+
 .dark {
     --background: oklch(0.145 0 0);
     --foreground: oklch(0.985 0 0);
