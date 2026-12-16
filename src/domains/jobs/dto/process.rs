@@ -14,6 +14,7 @@ pub enum ProcessRecipe {
     VerifyV1,
     GitOpsV1,
     PatchVerifyV1,
+    ServiceInspectV1,
 }
 
 /// Structured cross-platform verifier contract for `run_verify` (`verify_v1`).
@@ -146,6 +147,30 @@ impl PatchVerifySpec {
                     && e.new_text.len() <= 16384
                     && e.expected_replacements.is_none_or(|n| (1..=100).contains(&n))
             })
+    }
+}
+
+/// Cross-platform service inspection contract (`service_inspect_v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceInspectSpec {
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_lines: Option<u32>,
+}
+impl ServiceInspectSpec {
+    pub fn valid(&self) -> bool {
+        !self.service.is_empty()
+            && self.service.len() <= 128
+            && !self.service.starts_with('-')
+            && self
+                .service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
+            && self.scope.as_deref().is_none_or(|s| matches!(s, "system" | "user"))
+            && self.log_lines.is_none_or(|n| n <= 100)
     }
 }
 

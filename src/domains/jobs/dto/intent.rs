@@ -35,6 +35,8 @@ pub enum Operation {
         git_ops: Option<super::process::GitOpsSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         patch_verify: Option<super::process::PatchVerifySpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_inspect: Option<super::process::ServiceInspectSpec>,
     },
     ListDirectory {
         path: String,
@@ -158,6 +160,7 @@ impl Operation {
                 verify,
                 git_ops,
                 patch_verify,
+                service_inspect,
             } => {
                 if *recipe == super::process::ProcessRecipe::WorkspaceExecutableV1 {
                     return laravel::abort_unless(
@@ -165,6 +168,7 @@ impl Operation {
                             && verify.is_none()
                             && git_ops.is_none()
                             && patch_verify.is_none()
+                            && service_inspect.is_none()
                             && cwd == "."
                             && (1000..=30000).contains(runtime_ms)
                             && runtime_ms % 1000 == 0
@@ -179,6 +183,7 @@ impl Operation {
                             && verify.is_none()
                             && git_ops.is_none()
                             && patch_verify.is_none()
+                            && service_inspect.is_none()
                             && (cwd == "." || directory_path(cwd))
                             && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
@@ -194,6 +199,7 @@ impl Operation {
                             && shell_command.is_none()
                             && git_ops.is_none()
                             && patch_verify.is_none()
+                            && service_inspect.is_none()
                             && (cwd == "." || directory_path(cwd))
                             && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
@@ -207,6 +213,7 @@ impl Operation {
                             && shell_command.is_none()
                             && verify.is_none()
                             && patch_verify.is_none()
+                            && service_inspect.is_none()
                             && (cwd == "." || directory_path(cwd))
                             && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
@@ -220,6 +227,7 @@ impl Operation {
                             && shell_command.is_none()
                             && verify.is_none()
                             && git_ops.is_none()
+                            && service_inspect.is_none()
                             && (cwd == "." || directory_path(cwd))
                             && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
@@ -229,12 +237,29 @@ impl Operation {
                         422,
                     );
                 }
+                if *recipe == super::process::ProcessRecipe::ServiceInspectV1 {
+                    return laravel::abort_unless(
+                        executable.is_none()
+                            && shell_command.is_none()
+                            && verify.is_none()
+                            && git_ops.is_none()
+                            && patch_verify.is_none()
+                            && cwd == "."
+                            && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
+                            && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
+                            && service_inspect
+                                .as_ref()
+                                .is_some_and(super::process::ServiceInspectSpec::valid),
+                        422,
+                    );
+                }
                 laravel::abort_unless(
                     executable.is_none()
                         && shell_command.is_none()
                         && verify.is_none()
                         && git_ops.is_none()
-                        && patch_verify.is_none(),
+                        && patch_verify.is_none()
+                        && service_inspect.is_none(),
                     422,
                 )?;
                 super::process::validate_request(cwd, *runtime_ms, *output_limit_bytes)?;

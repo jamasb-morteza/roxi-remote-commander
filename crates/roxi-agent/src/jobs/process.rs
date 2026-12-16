@@ -27,6 +27,7 @@ pub enum ProcessRecipe {
     VerifyV1,
     GitOpsV1,
     PatchVerifyV1,
+    ServiceInspectV1,
 }
 
 /// Structured cross-platform verifier contract for `run_verify` (`verify_v1`).
@@ -162,6 +163,30 @@ impl PatchVerifySpec {
     }
 }
 
+/// Cross-platform service inspection contract (`service_inspect_v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceInspectSpec {
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_lines: Option<u32>,
+}
+impl ServiceInspectSpec {
+    pub fn valid(&self) -> bool {
+        !self.service.is_empty()
+            && self.service.len() <= 128
+            && !self.service.starts_with('-')
+            && self
+                .service
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b':'))
+            && self.scope.as_deref().is_none_or(|s| matches!(s, "system" | "user"))
+            && self.log_lines.is_none_or(|n| n <= 100)
+    }
+}
+
 /// Exact local image and executable contract; no shell expansion or host env.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -240,6 +265,8 @@ pub enum ProcessRequest {
         git_ops: Option<GitOpsSpec>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         patch_verify: Option<PatchVerifySpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        service_inspect: Option<ServiceInspectSpec>,
     },
 }
 impl ProcessRequest {
@@ -320,6 +347,16 @@ impl ProcessRequest {
             _ => None,
         }
     }
+    pub(crate) fn service_inspect(&self) -> Option<&ServiceInspectSpec> {
+        match self {
+            Self::StartProcess {
+                recipe: ProcessRecipe::ServiceInspectV1,
+                service_inspect,
+                ..
+            } => service_inspect.as_ref(),
+            _ => None,
+        }
+    }
     pub(crate) fn durable_output(&self) -> bool {
         self.dual_stream()
             || self.manifest_check()
@@ -328,6 +365,7 @@ impl ProcessRequest {
             || self.verify().is_some()
             || self.git_ops().is_some()
             || self.patch_verify().is_some()
+            || self.service_inspect().is_some()
     }
     pub(crate) fn parameters(&self) -> (&str, u32, u32) {
         match self {
@@ -348,6 +386,7 @@ impl ProcessRequest {
             verify,
             git_ops,
             patch_verify,
+            service_inspect,
             ..
         } = self;
         if *recipe == ProcessRecipe::WorkspaceExecutableV1 {
@@ -355,6 +394,7 @@ impl ProcessRequest {
                 || verify.is_some()
                 || git_ops.is_some()
                 || patch_verify.is_some()
+                || service_inspect.is_some()
                 || cwd != "."
                 || !(1000..=30000).contains(&runtime)
                 || runtime % 1000 != 0
@@ -370,6 +410,7 @@ impl ProcessRequest {
                 || verify.is_some()
                 || git_ops.is_some()
                 || patch_verify.is_some()
+                || service_inspect.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
                 || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
@@ -384,6 +425,7 @@ impl ProcessRequest {
                 || shell_command.is_some()
                 || git_ops.is_some()
                 || patch_verify.is_some()
+                || service_inspect.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
                 || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
@@ -398,6 +440,7 @@ impl ProcessRequest {
                 || shell_command.is_some()
                 || verify.is_some()
                 || patch_verify.is_some()
+                || service_inspect.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
                 || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
@@ -412,10 +455,26 @@ impl ProcessRequest {
                 || shell_command.is_some()
                 || verify.is_some()
                 || git_ops.is_some()
+                || service_inspect.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
                 || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
                 || !patch_verify.as_ref().is_some_and(PatchVerifySpec::valid)
+            {
+                return Err(Error::Invalid);
+            }
+            return Ok(());
+        }
+        if *recipe == ProcessRecipe::ServiceInspectV1 {
+            if executable.is_some()
+                || shell_command.is_some()
+                || verify.is_some()
+                || git_ops.is_some()
+                || patch_verify.is_some()
+                || cwd != "."
+                || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
+                || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
+                || !service_inspect.as_ref().is_some_and(ServiceInspectSpec::valid)
             {
                 return Err(Error::Invalid);
             }
@@ -426,6 +485,7 @@ impl ProcessRequest {
             || verify.is_some()
             || git_ops.is_some()
             || patch_verify.is_some()
+            || service_inspect.is_some()
             || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
             || !(100..=8000).contains(&runtime)
             || !(1..=32768).contains(&output)

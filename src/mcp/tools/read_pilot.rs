@@ -224,6 +224,34 @@ struct JobInput {
     project_id: String,
     job_id: String,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueryOutputInput {
+    organization_id: String,
+    project_id: String,
+    job_id: String,
+    stream: Option<String>,
+    mode: Option<String>,
+    pattern: Option<String>,
+    ignore_case: Option<bool>,
+    context_lines: Option<usize>,
+    max_matches: Option<usize>,
+    offset: Option<usize>,
+    start_line: Option<i64>,
+    line_count: Option<usize>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CompareMachinesInput {
+    organization_id: String,
+    project: String,
+    machines: Option<Vec<String>>,
+    workspace: Option<String>,
+    request_id: Option<String>,
+    kind: Option<String>,
+    path: Option<String>,
+    job_ids: Option<Vec<String>>,
+}
 fn base(name: &str, description: &str) -> ::mcp::Tool {
     ::mcp::Tool::new(name, description).idempotent().closed_world()
 }
@@ -639,6 +667,153 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             .await
         }),
     );
+    ::mcp::register(
+        job_base(
+            "query_output",
+            "Query, summarize, slice, or grep a job's durable stdout/stderr output on the Hub using job_id as the output handle without transferring raw logs into context.",
+        )
+        .argument(
+            "stream",
+            json!({"type":"string","enum":["stdout","stderr","both"],"description":"Target stream (default: 'both')"}),
+            false,
+        )
+        .argument(
+            "mode",
+            json!({"type":"string","enum":["summary","search","slice"],"description":"'summary' (default: stats + head/tail), 'search' (filter lines by pattern with context), or 'slice' (line range)"}),
+            false,
+        )
+        .optional_text(
+            "pattern",
+            "Search pattern for mode='search' (supports '|' OR terms like 'ERROR|panic|FAILED')",
+        )
+        .argument(
+            "ignore_case",
+            json!({"type":"boolean","description":"Case-insensitive search (default: true)"}),
+            false,
+        )
+        .argument(
+            "context_lines",
+            json!({"type":"integer","minimum":0,"maximum":10,"description":"Lines of context around each match (default: 2)"}),
+            false,
+        )
+        .argument(
+            "max_matches",
+            json!({"type":"integer","minimum":1,"maximum":100,"description":"Max matches returned (default: 30)"}),
+            false,
+        )
+        .argument(
+            "offset",
+            json!({"type":"integer","minimum":0,"maximum":10000,"description":"Matches to skip for pagination"}),
+            false,
+        )
+        .argument(
+            "start_line",
+            json!({"type":"integer","minimum":-100000,"maximum":100000,"description":"0-based start line or negative tail offset for mode='slice'"}),
+            false,
+        )
+        .argument(
+            "line_count",
+            json!({"type":"integer","minimum":1,"maximum":200,"description":"Line count for mode='slice' or head/tail size for mode='summary'"}),
+            false,
+        )
+        .requires("jobs.read")
+        .meta(crate::mcp::oauth_http::tool_metadata("jobs.read"))
+        .handle_with(|i: QueryOutputInput| async move {
+            scoped("jobs.read", async |p| {
+                let can_read_process = ::mcp::caller().is_some_and(|c| c.can("process.request"))
+                    && principal("process.request").await.is_ok_and(|process| {
+                        process.actor_id == p.actor_id && process.organization_id == p.organization_id
+                    });
+                crate::domains::jobs::actions::query_output::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project_id,
+                    &i.job_id,
+                    can_read_process,
+                    crate::domains::jobs::actions::query_output::QueryParams {
+                        stream: i.stream.unwrap_or_else(|| "both".into()),
+                        mode: i.mode.unwrap_or_else(|| "summary".into()),
+                        pattern: i.pattern,
+                        ignore_case: i.ignore_case.unwrap_or(true),
+                        context_lines: i.context_lines.unwrap_or(2),
+                        max_matches: i.max_matches.unwrap_or(30),
+                        offset: i.offset.unwrap_or(0),
+                        start_line: i.start_line,
+                        line_count: i.line_count,
+                    },
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        base(
+            "compare_machines",
+            "Compare repository state (git branch/commit/stack) or a specific file's revision/size across multiple machines. Pass request_id (+ optional machines) to fan out in one call, then pass job_ids to collect & diff.",
+        )
+        .text("organization_id", "Organization UUID")
+        .text("project", "Project UUID or exact unique name")
+        .argument(
+            "machines",
+            json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":5,"description":"Optional machine aliases/IDs to compare (defaults to all online machines in project)"}),
+            false,
+        )
+        .optional_text("workspace", "Optional workspace UUID or exact name")
+        .optional_text("request_id", "Client UUID for fan-out submission phase")
+        .argument(
+            "kind",
+            json!({"type":"string","enum":["repo_brief","file_info"],"description":"Comparison kind (default: 'repo_brief')"}),
+            false,
+        )
+        .optional_text("path", "Relative path (default: '.')")
+        .argument(
+            "job_ids",
+            json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":5,"description":"Previously submitted job_ids to collect and diff across machines"}),
+            false,
+        )
+        .requires("jobs.submit")
+        .meta(crate::mcp::oauth_http::tool_metadata("jobs.submit"))
+        .handle_with(|i: CompareMachinesInput| async move {
+            scoped("jobs.submit", async |p| {
+                let actor = scope(&p, &i.organization_id)?;
+                if let Some(job_ids) = i.job_ids {
+                    let project_id = if uuid::Uuid::parse_str(&i.project).is_ok() {
+                        i.project
+                    } else {
+                        project_context::get(actor, &p.organization_id, &i.project)
+                            .await?
+                            .project
+                            .id
+                    };
+                    let res = crate::domains::jobs::actions::compare_machines::collect(
+                        actor,
+                        &p.organization_id,
+                        &project_id,
+                        &job_ids,
+                    )
+                    .await?;
+                    serde_json::to_value(res).map_err(|_| laravel::abort(500))
+                } else {
+                    let req_id = i.request_id.ok_or_else(|| laravel::abort(422))?;
+                    let kind = i.kind.unwrap_or_else(|| "repo_brief".into());
+                    let res = crate::domains::jobs::actions::compare_machines::fanout(
+                        actor,
+                        &p.organization_id,
+                        &i.project,
+                        i.machines,
+                        i.workspace,
+                        &req_id,
+                        &kind,
+                        i.path,
+                    )
+                    .await?;
+                    serde_json::to_value(res).map_err(|_| laravel::abort(500))
+                }
+            })
+            .await
+        }),
+    );
     let mut tools = vec![
         "list_projects",
         "get_project_context",
@@ -651,8 +826,10 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         "read_symbol",
         "list_directory",
         "start_search",
+        "compare_machines",
         "get_job_status",
         "get_job_result",
+        "query_output",
         "cancel_job",
     ];
     if mutation {
@@ -675,6 +852,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                 "git_smart_diff",
                 "git_checkpoint",
                 "patch_and_verify",
+                "inspect_service",
             ]);
         }
     }

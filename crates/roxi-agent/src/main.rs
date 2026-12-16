@@ -575,6 +575,7 @@ async fn run() -> Result<()> {
                 verify: None,
                 git_ops: None,
                 patch_verify: None,
+                service_inspect: None,
             };
             let owner = LocalProcessOwner::new(Store::open(Path::new(dir))?, &std::env::current_exe()?)?;
             let control = Arc::new(ProcessControl::default());

@@ -459,6 +459,7 @@ async fn execute_process(
     let verify_spec = offer.operation.verify().cloned();
     let git_ops_spec = offer.operation.git_ops().cloned();
     let patch_verify_spec = offer.operation.patch_verify().cloned();
+    let service_inspect_spec = offer.operation.service_inspect().cloned();
     if shell_cmd.is_some() {
         if !policy.allow_owner_shell {
             return Ok(());
@@ -471,7 +472,7 @@ async fn execute_process(
         if !policy.auto_approve_write {
             return Ok(());
         }
-    } else if verify_spec.is_none() {
+    } else if verify_spec.is_none() && service_inspect_spec.is_none() {
         return Ok(());
     }
 
@@ -503,6 +504,8 @@ async fn execute_process(
             crate::process::git_ops::run(&root, &cwd_owned, &spec, rt, out_lim, cancel_rx, Some(chunk_tx)).await
         } else if let Some(spec) = patch_verify_spec {
             crate::process::patch_verify::run(&root, &cwd_owned, &spec, rt, out_lim, cancel_rx, Some(chunk_tx)).await
+        } else if let Some(spec) = service_inspect_spec {
+            crate::process::service_inspect::run(&spec, rt, out_lim, cancel_rx, Some(chunk_tx)).await
         } else {
             Err(Error::Invalid)
         }

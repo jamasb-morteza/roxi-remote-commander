@@ -30,6 +30,21 @@ struct StartInput {
     verify: Option<crate::domains::jobs::dto::process::VerifySpec>,
     git_ops: Option<crate::domains::jobs::dto::process::GitOpsSpec>,
     patch_verify: Option<crate::domains::jobs::dto::process::PatchVerifySpec>,
+    service_inspect: Option<crate::domains::jobs::dto::process::ServiceInspectSpec>,
+}
+#[cfg(feature = "local-mcp-oauth")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ServiceInspectInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    service: String,
+    scope: Option<String>,
+    log_lines: Option<u32>,
+    runtime_ms: Option<u32>,
 }
 #[cfg(feature = "local-mcp-oauth")]
 #[derive(Deserialize)]
@@ -178,7 +193,8 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             "owner_shell_v1",
             "verify_v1",
             "git_ops_v1",
-            "patch_verify_v1"
+            "patch_verify_v1",
+            "service_inspect_v1"
         ])
     } else {
         json!(["workspace_probe_v1"])
@@ -239,6 +255,7 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                             }),
                             git_ops: None,
                             patch_verify: None,
+                            service_inspect: None,
                         },
                         Some(&origin),
                     )
@@ -312,6 +329,7 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                                 checkpoint: None,
                             }),
                             patch_verify: None,
+                            service_inspect: None,
                         },
                         Some(&origin),
                     )
@@ -386,6 +404,7 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                                 checkpoint: i.checkpoint,
                             }),
                             patch_verify: None,
+                            service_inspect: None,
                         },
                         Some(&origin),
                     )
@@ -478,6 +497,75 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                                 },
                                 rollback_on_fail: i.rollback_on_fail,
                             }),
+                            service_inspect: None,
+                        },
+                        Some(&origin),
+                    )
+                    .await
+                })
+                .await
+            }),
+        );
+        ::mcp::register(
+            ::mcp::Tool::new(
+                "inspect_service",
+                "Inspect a host service's health, PID, memory usage, restart count, and recent error/journal logs (systemd on Linux, Service Control Manager + Event Log on Windows). Read-only. Poll get_job_result.",
+            )
+            .text("organization_id", "Organization UUID")
+            .text("project", "Project UUID or exact unique name")
+            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("workspace", "Granted workspace UUID or exact name")
+            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .text("service", "Service name (e.g. 'roxi-alpha-web.service' on Linux or 'Spooler' on Windows)")
+            .argument(
+                "scope",
+                json!({"type":"string","enum":["system","user"],"description":"systemd scope on Linux (default: 'system')"}),
+                false,
+            )
+            .argument(
+                "log_lines",
+                json!({"type":"integer","minimum":0,"maximum":100,"description":"Number of recent log lines to include (default: 20)"}),
+                false,
+            )
+            .argument(
+                "runtime_ms",
+                json!({"type":"integer","minimum":100,"maximum":60000,"description":"Timeout in milliseconds (default: 15000)"}),
+                false,
+            )
+            .requires("process.request")
+            .meta(crate::mcp::oauth_http::tool_metadata("process.request"))
+            .only_adds()
+            .idempotent()
+            .closed_world()
+            .handle_with(|i: ServiceInspectInput| async move {
+                scoped("process.request", async |p| {
+                    let actor = scope(&p, &i.organization_id)?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
+                    create_project_intent::execute_with_origin(
+                        actor,
+                        &p.organization_id,
+                        &i.project,
+                        TargetSelector {
+                            machine: i.machine,
+                            workspace: i.workspace,
+                        },
+                        i.request_id,
+                        Operation::StartProcess {
+                            recipe: ProcessRecipe::ServiceInspectV1,
+                            cwd: ".".into(),
+                            runtime_ms: i.runtime_ms.unwrap_or(15_000),
+                            output_limit_bytes: crate::domains::jobs::dto::process::MAX_OUTPUT_BYTES,
+                            executable: None,
+                            shell_command: None,
+                            verify: None,
+                            git_ops: None,
+                            patch_verify: None,
+                            service_inspect: Some(crate::domains::jobs::dto::process::ServiceInspectSpec {
+                                service: i.service,
+                                scope: i.scope,
+                                log_lines: i.log_lines,
+                            }),
                         },
                         Some(&origin),
                     )
@@ -509,13 +597,13 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                     let origin=crate::domains::identity::actions::local_mcp::process_origin(actor,&p.organization_id).await?;
                     return create_project_intent::execute_with_origin(actor,&p.organization_id,&i.project,
                         TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify},
+                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify,service_inspect:i.service_inspect},
                         Some(&origin)).await;
                 }
                 laravel::abort_unless(i.recipe==ProcessRecipe::WorkspaceProbeV1,403)?;
                 create_project_intent::execute(actor,&p.organization_id,&i.project,
                     TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify}).await
+                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify,service_inspect:i.service_inspect}).await
             }).await
         }));
     ::mcp::register(::mcp::Tool::new("read_process_output", "Read a bounded UTF-8 page from your own observed process output or final receipt. Follow next_cursor on the same stream. A live or partial observed prefix does not prove process completion. No arbitrary terminal access.")

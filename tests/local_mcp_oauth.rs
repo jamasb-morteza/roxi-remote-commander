@@ -235,7 +235,7 @@ async fn local_account_consent_code_refresh_and_mcp(app: Application) -> laravel
         .json(&tools)
         .await;
     discovered.assert_ok();
-    assert_eq!(discovered.json()["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(discovered.json()["result"]["tools"].as_array().unwrap().len(), 6);
     app.post("/oauth/revoke")
         .form([("client_id", client.as_str()), ("token", access)])
         .await
@@ -401,7 +401,7 @@ async fn reviewed_client_provisioning_and_revocation(app: Application) -> larave
         .json(&list)
         .await;
     response.assert_ok();
-    assert_eq!(response.json()["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(response.json()["result"]["tools"].as_array().unwrap().len(), 6);
     local_mcp::remove_public_client(&client).await?;
     app.post("/api/mcp/projects")
         .header("authorization", format!("Bearer {token}"))
@@ -567,7 +567,7 @@ async fn local_oauth_mutation_requires_explicit_account_scope_and_workspace_gran
         )));
     }
     let available = tools(&with_scope).await;
-    assert_eq!(available.as_array().unwrap().len(), 19);
+    assert_eq!(available.as_array().unwrap().len(), 21);
     assert!(available.as_array().unwrap().iter().any(|t| {
         t["name"] == "edit_file"
             && t["securitySchemes"][0]["scopes"]
@@ -750,7 +750,7 @@ async fn process_oauth_scope_is_explicit_and_pending_only(app: Application) -> l
         )));
     }
     let names = tools(&with_scope).await;
-    assert_eq!(names.as_array().unwrap().len(), 24);
+    assert_eq!(names.as_array().unwrap().len(), 27);
     assert!(
         names
             .as_array()

@@ -107,8 +107,22 @@ impl ProcessOffer {
             }
         )
     }
+    pub fn service_inspect(&self) -> bool {
+        matches!(
+            self.operation,
+            Operation::StartProcess {
+                recipe: super::process::ProcessRecipe::ServiceInspectV1,
+                ..
+            }
+        )
+    }
     pub fn streaming_freeform(&self) -> bool {
-        self.executable() || self.owner_shell() || self.verify() || self.git_ops() || self.patch_verify()
+        self.executable()
+            || self.owner_shell()
+            || self.verify()
+            || self.git_ops()
+            || self.patch_verify()
+            || self.service_inspect()
     }
     pub fn expected_streams(&self) -> laravel::Result<(&'static str, &'static str, bool)> {
         let Operation::StartProcess {

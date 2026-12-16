@@ -319,6 +319,9 @@ async fn production_gate_is_fail_closed_by_default_and_opens_on_explicit_opt_in(
             "git_smart_diff",
             "git_checkpoint",
             "patch_and_verify",
+            "query_output",
+            "compare_machines",
+            "inspect_service",
         ] {
             assert!(names.contains(&expected), "missing tool {expected} in {names:?}");
         }

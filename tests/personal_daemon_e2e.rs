@@ -1087,6 +1087,91 @@ async fn personal_daemon_auto_executes_read_write_edit_and_owner_shell_over_mcp(
     .await;
     assert_eq!(err_page["data"], "stderr-ok\n");
 
+    // 3. Priority 3: query_output, compare_machines, and inspect_service
+    let q_summary = mcp_call(
+        "query_output",
+        json!({
+            "organization_id": org,
+            "project_id": project,
+            "job_id": p_job,
+            "stream": "both",
+            "mode": "summary"
+        }),
+    )
+    .await;
+    assert_eq!(q_summary["state"], "succeeded");
+    assert_eq!(q_summary["total_lines"], 3);
+
+    let q_search = mcp_call(
+        "query_output",
+        json!({
+            "organization_id": org,
+            "project_id": project,
+            "job_id": p_job,
+            "stream": "both",
+            "mode": "search",
+            "pattern": "personal-mvp|stderr-ok"
+        }),
+    )
+    .await;
+    assert_eq!(q_search["matches"].as_array().unwrap().len(), 2);
+
+    let cmp_submit = mcp_call(
+        "compare_machines",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machines": ["laptop"],
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "kind": "file_info",
+            "path": "hello.txt"
+        }),
+    )
+    .await;
+    assert_eq!(cmp_submit["phase"], "submitted");
+    let cmp_job_id = cmp_submit["job_ids"][0].as_str().expect("compare job id").to_owned();
+    let cmp_done = wait_job(&cmp_job_id).await;
+    assert_eq!(cmp_done["status"]["state"], "succeeded");
+
+    let cmp_collect = mcp_call(
+        "compare_machines",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "job_ids": [cmp_job_id]
+        }),
+    )
+    .await;
+    assert_eq!(cmp_collect["phase"], "compared");
+    assert_eq!(cmp_collect["all_completed"], true);
+    assert_eq!(cmp_collect["in_sync"], true);
+    assert!(cmp_collect["machines"][0]["revision"].as_str().is_some());
+
+    let svc_submit = mcp_call(
+        "inspect_service",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "service": "systemd-journald.service",
+            "scope": "system",
+            "log_lines": 5
+        }),
+    )
+    .await;
+    let svc_done = wait_job(svc_submit["intent"]["id"].as_str().expect("svc job id")).await;
+    assert_eq!(
+        svc_done["status"]["state"], "succeeded",
+        "inspect_service failed: {svc_done}"
+    );
+    let svc_payload: Value = serde_json::from_str(svc_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(svc_payload["ok"], true);
+    assert_eq!(svc_payload["platform"], "linux");
+    assert_eq!(svc_payload["active_state"], "active");
+
     let _ = stop_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon_task).await;
     issuer_task.abort();

@@ -33,7 +33,8 @@ pub(crate) async fn execute_with_target(
                 | crate::domains::jobs::dto::process::ProcessRecipe::OwnerShellV1
                 | crate::domains::jobs::dto::process::ProcessRecipe::VerifyV1
                 | crate::domains::jobs::dto::process::ProcessRecipe::GitOpsV1
-                | crate::domains::jobs::dto::process::ProcessRecipe::PatchVerifyV1,
+                | crate::domains::jobs::dto::process::ProcessRecipe::PatchVerifyV1
+                | crate::domains::jobs::dto::process::ProcessRecipe::ServiceInspectV1,
             ..
         }
     ) {

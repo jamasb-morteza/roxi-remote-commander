@@ -17,3 +17,5 @@ pub mod verify;
 pub mod git_ops;
 
 pub mod patch_verify;
+
+pub mod service_inspect;

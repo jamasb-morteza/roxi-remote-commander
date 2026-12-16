@@ -29,6 +29,7 @@ fn request(runtime_ms: u32, output_limit_bytes: u32) -> ProcessRequest {
         verify: None,
         git_ops: None,
         patch_verify: None,
+        service_inspect: None,
     }
 }
 fn identity() -> JobIdentity {
@@ -123,6 +124,7 @@ fn local_owner_consent_pinned_cwd_bounded_receipt_and_replay() {
             verify: None,
             git_ops: None,
             patch_verify: None,
+            service_inspect: None,
         };
         assert!(
             owner
@@ -236,6 +238,7 @@ fn process_crash_helper() {
             verify: None,
             git_ops: None,
             patch_verify: None,
+            service_inspect: None,
         };
         let _ = backend.run_streaming(
             PreparedProcess::new(&base.join("workspace"), request).unwrap(),
