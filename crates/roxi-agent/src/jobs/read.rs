@@ -29,6 +29,15 @@ pub enum Operation {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_depth: Option<u8>,
     },
+    GetCodeOutline {
+        path: String,
+    },
+    ReadSymbol {
+        path: String,
+        symbol: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        include_doc: Option<bool>,
+    },
     ListDirectory {
         path: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -130,6 +139,12 @@ impl Offer {
             Operation::GetRepoBrief { path, max_depth }
                 if (path == "." || crate::filesystem::valid_directory_path(path))
                     && max_depth.is_none_or(|d| (1..=3).contains(&d)) => {}
+            Operation::GetCodeOutline { path } if valid(path) => {}
+            Operation::ReadSymbol {
+                path,
+                symbol,
+                include_doc: _,
+            } if valid(path) && !symbol.is_empty() && symbol.len() <= 160 && !symbol.chars().any(char::is_control) => {}
             Operation::ListDirectory { path, depth }
                 if (path == "." || crate::filesystem::valid_directory_path(path))
                     && depth.is_none_or(|d| (1..=crate::filesystem::MAX_LIST_DEPTH).contains(&d)) => {}
@@ -266,6 +281,16 @@ pub(crate) fn execute_operation(operation: &Operation, workspace: &Workspace) ->
             .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
         Operation::GetRepoBrief { path, max_depth } => workspace
             .repo_brief(path, max_depth.unwrap_or(2))
+            .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
+        Operation::GetCodeOutline { path } => workspace
+            .code_outline(path)
+            .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
+        Operation::ReadSymbol {
+            path,
+            symbol,
+            include_doc,
+        } => workspace
+            .read_symbol(path, symbol, include_doc.unwrap_or(true))
             .and_then(|v| serde_json::to_string(&v).map_err(|_| Error::Invalid)),
         Operation::ListDirectory { path, depth } => workspace
             .list_directory_with_depth(path, depth.unwrap_or(1))

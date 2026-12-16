@@ -306,6 +306,8 @@ async fn production_gate_is_fail_closed_by_default_and_opens_on_explicit_opt_in(
             "read_multiple_files",
             "get_file_info",
             "get_repo_brief",
+            "get_code_outline",
+            "read_symbol",
             "list_directory",
             "write_file",
             "edit_file",
@@ -314,6 +316,9 @@ async fn production_gate_is_fail_closed_by_default_and_opens_on_explicit_opt_in(
             "read_process_output",
             "kill_process",
             "run_verify",
+            "git_smart_diff",
+            "git_checkpoint",
+            "patch_and_verify",
         ] {
             assert!(names.contains(&expected), "missing tool {expected} in {names:?}");
         }

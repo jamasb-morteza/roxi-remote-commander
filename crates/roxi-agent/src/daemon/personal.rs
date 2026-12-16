@@ -457,8 +457,18 @@ async fn execute_process(
     } = &offer.operation;
     let shell_cmd = offer.operation.shell_command().map(ToOwned::to_owned);
     let verify_spec = offer.operation.verify().cloned();
+    let git_ops_spec = offer.operation.git_ops().cloned();
+    let patch_verify_spec = offer.operation.patch_verify().cloned();
     if shell_cmd.is_some() {
         if !policy.allow_owner_shell {
+            return Ok(());
+        }
+    } else if let Some(ref g) = git_ops_spec {
+        if g.action == "checkpoint_restore" && !policy.auto_approve_write {
+            return Ok(());
+        }
+    } else if patch_verify_spec.is_some() {
+        if !policy.auto_approve_write {
             return Ok(());
         }
     } else if verify_spec.is_none() {
@@ -489,6 +499,10 @@ async fn execute_process(
             owner_shell::run(&root, &cwd_owned, &cmd_owned, rt, out_lim, cancel_rx, Some(chunk_tx)).await
         } else if let Some(spec) = verify_spec {
             crate::process::verify::run(&root, &cwd_owned, &spec, rt, out_lim, cancel_rx, Some(chunk_tx)).await
+        } else if let Some(spec) = git_ops_spec {
+            crate::process::git_ops::run(&root, &cwd_owned, &spec, rt, out_lim, cancel_rx, Some(chunk_tx)).await
+        } else if let Some(spec) = patch_verify_spec {
+            crate::process::patch_verify::run(&root, &cwd_owned, &spec, rt, out_lim, cancel_rx, Some(chunk_tx)).await
         } else {
             Err(Error::Invalid)
         }

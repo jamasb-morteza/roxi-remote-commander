@@ -181,6 +181,28 @@ struct RepoBriefInput {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct CodeOutlineInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    path: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadSymbolInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    path: String,
+    symbol: String,
+    include_doc: Option<bool>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct SearchInput {
     organization_id: String,
     project: String,
@@ -437,6 +459,64 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     );
     ::mcp::register(
         submit_base(
+            "get_code_outline",
+            "Submit a structural symbol outline for a source file (Rust, TypeScript/JS, Python, Go, PHP) returning symbol names, kinds, signatures, and 1-based line ranges without reading the full file body. Local consent required. Poll get_job_result.",
+        )
+        .text("path", "Relative source file path")
+        .handle_with(|i: CodeOutlineInput| async move {
+            scoped("jobs.submit", async |p| {
+                create_project_intent::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project,
+                    TargetSelector {
+                        machine: i.machine,
+                        workspace: i.workspace,
+                    },
+                    i.request_id,
+                    Operation::GetCodeOutline { path: i.path },
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        submit_base(
+            "read_symbol",
+            "Submit a targeted read of a single named symbol (function, struct, class, method, trait, interface, type) from a source file along with its line range and file SHA-256 revision. Saves up to 90% tokens compared to read_file. Local consent required. Poll get_job_result.",
+        )
+        .text("path", "Relative source file path")
+        .text("symbol", "Exact symbol name (or Parent::method / Parent.method)")
+        .argument(
+            "include_doc",
+            json!({"type":"boolean","description":"Include leading doc comments/attributes (default: true)"}),
+            false,
+        )
+        .handle_with(|i: ReadSymbolInput| async move {
+            scoped("jobs.submit", async |p| {
+                create_project_intent::execute(
+                    scope(&p, &i.organization_id)?,
+                    &p.organization_id,
+                    &i.project,
+                    TargetSelector {
+                        machine: i.machine,
+                        workspace: i.workspace,
+                    },
+                    i.request_id,
+                    Operation::ReadSymbol {
+                        path: i.path,
+                        symbol: i.symbol,
+                        include_doc: i.include_doc,
+                    },
+                )
+                .await
+            })
+            .await
+        }),
+    );
+    ::mcp::register(
+        submit_base(
             "start_search",
             "Submit bounded recursive file or content search in relative paths (files or directories, including '.'). Supports search_type ('content'|'files'), ignore_case, file_pattern globs, max_results, and offset pagination. Local Runner consent required. Poll get_job_result.",
         )
@@ -567,6 +647,8 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         "read_multiple_files",
         "get_file_info",
         "get_repo_brief",
+        "get_code_outline",
+        "read_symbol",
         "list_directory",
         "start_search",
         "get_job_status",
@@ -590,6 +672,9 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                 "interact_with_process",
                 "kill_process",
                 "run_verify",
+                "git_smart_diff",
+                "git_checkpoint",
+                "patch_and_verify",
             ]);
         }
     }

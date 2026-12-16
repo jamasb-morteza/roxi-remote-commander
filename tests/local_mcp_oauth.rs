@@ -567,7 +567,7 @@ async fn local_oauth_mutation_requires_explicit_account_scope_and_workspace_gran
         )));
     }
     let available = tools(&with_scope).await;
-    assert_eq!(available.as_array().unwrap().len(), 17);
+    assert_eq!(available.as_array().unwrap().len(), 19);
     assert!(available.as_array().unwrap().iter().any(|t| {
         t["name"] == "edit_file"
             && t["securitySchemes"][0]["scopes"]
@@ -750,7 +750,7 @@ async fn process_oauth_scope_is_explicit_and_pending_only(app: Application) -> l
         )));
     }
     let names = tools(&with_scope).await;
-    assert_eq!(names.as_array().unwrap().len(), 19);
+    assert_eq!(names.as_array().unwrap().len(), 24);
     assert!(
         names
             .as_array()

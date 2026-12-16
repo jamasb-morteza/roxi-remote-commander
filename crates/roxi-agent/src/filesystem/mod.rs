@@ -1,6 +1,9 @@
 mod workspace;
 pub use workspace::*;
 
+mod code_outline;
+pub use code_outline::{CodeOutline, SymbolEntry, SymbolRead};
+
 mod mutation;
 pub(crate) use mutation::MutationReceipt;
 pub use mutation::{BatchEditReceipt, BatchEditSpec, Mutation};

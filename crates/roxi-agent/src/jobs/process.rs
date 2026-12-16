@@ -25,6 +25,8 @@ pub enum ProcessRecipe {
     WorkspaceExecutableV1,
     OwnerShellV1,
     VerifyV1,
+    GitOpsV1,
+    PatchVerifyV1,
 }
 
 /// Structured cross-platform verifier contract for `run_verify` (`verify_v1`).
@@ -48,6 +50,115 @@ impl VerifySpec {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b':' | b'@'))
                 && !t.contains("..")
         })
+    }
+}
+
+/// Cross-platform structured git inspection & checkpoint contract (`git_ops_v1`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitOpsSpec {
+    pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stat_only: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lines: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
+}
+impl GitOpsSpec {
+    pub fn valid(&self) -> bool {
+        let safe_ref = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && !s.starts_with('-')
+                && !s.contains("..")
+                && !s.contains("//")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'/' | b'~' | b'^'))
+        };
+        let safe_label = |s: &str| {
+            !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        };
+        let safe_path = |p: &str| {
+            !p.is_empty()
+                && p.len() <= 1024
+                && !p.starts_with('-')
+                && !p.chars().any(char::is_control)
+                && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+        };
+        match self.action.as_str() {
+            "smart_diff" => {
+                self.label.is_none()
+                    && self.checkpoint.is_none()
+                    && self.base.as_deref().is_none_or(safe_ref)
+                    && self.path.as_deref().is_none_or(safe_path)
+                    && self.max_lines.is_none_or(|n| (1..=1000).contains(&n))
+            }
+            "checkpoint_create" => {
+                self.base.is_none()
+                    && self.path.is_none()
+                    && self.stat_only.is_none()
+                    && self.max_lines.is_none()
+                    && self.checkpoint.is_none()
+                    && self.label.as_deref().is_none_or(safe_label)
+            }
+            "checkpoint_list" => {
+                self.base.is_none()
+                    && self.path.is_none()
+                    && self.stat_only.is_none()
+                    && self.max_lines.is_none()
+                    && self.label.is_none()
+                    && self.checkpoint.is_none()
+            }
+            "checkpoint_restore" => {
+                self.base.is_none()
+                    && self.path.is_none()
+                    && self.stat_only.is_none()
+                    && self.max_lines.is_none()
+                    && self.label.is_none()
+                    && self.checkpoint.as_deref().is_some_and(safe_label)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Combined atomic multi-file patch + structured verify contract (`patch_verify_v1`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PatchVerifySpec {
+    pub edits: Vec<crate::filesystem::BatchEditSpec>,
+    pub verify: VerifySpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_on_fail: Option<bool>,
+}
+impl PatchVerifySpec {
+    pub fn valid(&self) -> bool {
+        let valid_path = |p: &str| {
+            !p.is_empty()
+                && p.len() <= 4096
+                && !p.chars().any(char::is_control)
+                && p.split('/').all(|c| !c.is_empty() && c != "." && c != "..")
+        };
+        let valid_rev = |r: &str| r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
+        self.verify.valid()
+            && !self.edits.is_empty()
+            && self.edits.len() <= 16
+            && self.edits.iter().all(|e| {
+                valid_path(&e.path)
+                    && valid_rev(&e.expected_revision)
+                    && !e.old_text.is_empty()
+                    && e.old_text != e.new_text
+                    && e.old_text.len() <= 16384
+                    && e.new_text.len() <= 16384
+                    && e.expected_replacements.is_none_or(|n| (1..=100).contains(&n))
+            })
     }
 }
 
@@ -125,6 +236,10 @@ pub enum ProcessRequest {
         shell_command: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verify: Option<VerifySpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        git_ops: Option<GitOpsSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        patch_verify: Option<PatchVerifySpec>,
     },
 }
 impl ProcessRequest {
@@ -185,12 +300,34 @@ impl ProcessRequest {
             _ => None,
         }
     }
+    pub(crate) fn git_ops(&self) -> Option<&GitOpsSpec> {
+        match self {
+            Self::StartProcess {
+                recipe: ProcessRecipe::GitOpsV1,
+                git_ops,
+                ..
+            } => git_ops.as_ref(),
+            _ => None,
+        }
+    }
+    pub(crate) fn patch_verify(&self) -> Option<&PatchVerifySpec> {
+        match self {
+            Self::StartProcess {
+                recipe: ProcessRecipe::PatchVerifyV1,
+                patch_verify,
+                ..
+            } => patch_verify.as_ref(),
+            _ => None,
+        }
+    }
     pub(crate) fn durable_output(&self) -> bool {
         self.dual_stream()
             || self.manifest_check()
             || self.executable().is_some()
             || self.shell_command().is_some()
             || self.verify().is_some()
+            || self.git_ops().is_some()
+            || self.patch_verify().is_some()
     }
     pub(crate) fn parameters(&self) -> (&str, u32, u32) {
         match self {
@@ -209,11 +346,15 @@ impl ProcessRequest {
             executable,
             shell_command,
             verify,
+            git_ops,
+            patch_verify,
             ..
         } = self;
         if *recipe == ProcessRecipe::WorkspaceExecutableV1 {
             if shell_command.is_some()
                 || verify.is_some()
+                || git_ops.is_some()
+                || patch_verify.is_some()
                 || cwd != "."
                 || !(1000..=30000).contains(&runtime)
                 || runtime % 1000 != 0
@@ -227,6 +368,8 @@ impl ProcessRequest {
         if *recipe == ProcessRecipe::OwnerShellV1 {
             if executable.is_some()
                 || verify.is_some()
+                || git_ops.is_some()
+                || patch_verify.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
                 || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
@@ -239,6 +382,8 @@ impl ProcessRequest {
         if *recipe == ProcessRecipe::VerifyV1 {
             if executable.is_some()
                 || shell_command.is_some()
+                || git_ops.is_some()
+                || patch_verify.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
                 || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
@@ -248,9 +393,39 @@ impl ProcessRequest {
             }
             return Ok(());
         }
+        if *recipe == ProcessRecipe::GitOpsV1 {
+            if executable.is_some()
+                || shell_command.is_some()
+                || verify.is_some()
+                || patch_verify.is_some()
+                || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
+                || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
+                || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
+                || !git_ops.as_ref().is_some_and(GitOpsSpec::valid)
+            {
+                return Err(Error::Invalid);
+            }
+            return Ok(());
+        }
+        if *recipe == ProcessRecipe::PatchVerifyV1 {
+            if executable.is_some()
+                || shell_command.is_some()
+                || verify.is_some()
+                || git_ops.is_some()
+                || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
+                || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
+                || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
+                || !patch_verify.as_ref().is_some_and(PatchVerifySpec::valid)
+            {
+                return Err(Error::Invalid);
+            }
+            return Ok(());
+        }
         if executable.is_some()
             || shell_command.is_some()
             || verify.is_some()
+            || git_ops.is_some()
+            || patch_verify.is_some()
             || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
             || !(100..=8000).contains(&runtime)
             || !(1..=32768).contains(&output)

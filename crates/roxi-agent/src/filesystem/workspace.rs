@@ -700,6 +700,18 @@ impl Workspace {
         })
     }
 
+    /// Structural code outline for a workspace-relative source file without reading the full body into LLM context.
+    pub fn code_outline(&self, path: &str) -> Result<super::CodeOutline> {
+        let page = self.read(path)?;
+        Ok(super::code_outline::build_outline(path, &page.content, &page.revision))
+    }
+
+    /// Targeted symbol read returning the exact line range, body, optional leading doc comments, and file revision.
+    pub fn read_symbol(&self, path: &str, symbol: &str, include_doc: bool) -> Result<super::SymbolRead> {
+        let page = self.read(path)?;
+        super::code_outline::extract_symbol(path, &page.content, &page.revision, symbol, include_doc)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn collect_brief_tree(
         &self,

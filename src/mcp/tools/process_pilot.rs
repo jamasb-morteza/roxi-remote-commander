@@ -28,6 +28,8 @@ struct StartInput {
     executable: Option<crate::domains::jobs::dto::process::ExecutableSpec>,
     shell_command: Option<String>,
     verify: Option<crate::domains::jobs::dto::process::VerifySpec>,
+    git_ops: Option<crate::domains::jobs::dto::process::GitOpsSpec>,
+    patch_verify: Option<crate::domains::jobs::dto::process::PatchVerifySpec>,
 }
 #[cfg(feature = "local-mcp-oauth")]
 #[derive(Deserialize)]
@@ -41,6 +43,53 @@ struct VerifyInput {
     cwd: Option<String>,
     kind: Option<String>,
     target: Option<String>,
+    runtime_ms: Option<u32>,
+}
+#[cfg(feature = "local-mcp-oauth")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitSmartDiffInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    cwd: Option<String>,
+    base: Option<String>,
+    path: Option<String>,
+    stat_only: Option<bool>,
+    max_lines: Option<u32>,
+    runtime_ms: Option<u32>,
+}
+#[cfg(feature = "local-mcp-oauth")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GitCheckpointInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    cwd: Option<String>,
+    action: String,
+    label: Option<String>,
+    checkpoint: Option<String>,
+    runtime_ms: Option<u32>,
+}
+#[cfg(feature = "local-mcp-oauth")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PatchVerifyInput {
+    organization_id: String,
+    project: String,
+    machine: String,
+    workspace: Option<String>,
+    request_id: String,
+    cwd: Option<String>,
+    edits: Vec<crate::domains::jobs::dto::intent::BatchEditSpec>,
+    kind: Option<String>,
+    target: Option<String>,
+    rollback_on_fail: Option<bool>,
     runtime_ms: Option<u32>,
 }
 #[derive(Deserialize)]
@@ -127,7 +176,9 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             "workspace_manifest_check_v1",
             "workspace_executable_v1",
             "owner_shell_v1",
-            "verify_v1"
+            "verify_v1",
+            "git_ops_v1",
+            "patch_verify_v1"
         ])
     } else {
         json!(["workspace_probe_v1"])
@@ -186,6 +237,247 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                                 kind: i.kind.unwrap_or_else(|| "auto".into()),
                                 target: i.target,
                             }),
+                            git_ops: None,
+                            patch_verify: None,
+                        },
+                        Some(&origin),
+                    )
+                    .await
+                })
+                .await
+            }),
+        );
+        ::mcp::register(
+            ::mcp::Tool::new(
+                "git_smart_diff",
+                "Return a compact structured git diff summary (branch, status, per-file +/- stats, and filtered diff patch automatically excluding noisy lockfiles and minified bundles). Poll get_job_result.",
+            )
+            .text("organization_id", "Organization UUID")
+            .text("project", "Project UUID or exact unique name")
+            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("workspace", "Granted workspace UUID or exact name")
+            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .optional_text("cwd", "Workspace-relative directory (default: '.')")
+            .optional_text("base", "Optional git ref to diff against (e.g. 'HEAD', 'main', 'HEAD~1')")
+            .optional_text("path", "Optional relative file or directory path filter")
+            .argument(
+                "stat_only",
+                json!({"type":"boolean","description":"Return only file stats and status without patch hunks (default: false)"}),
+                false,
+            )
+            .argument(
+                "max_lines",
+                json!({"type":"integer","minimum":1,"maximum":1000,"description":"Maximum diff lines included (default: 300)"}),
+                false,
+            )
+            .argument(
+                "runtime_ms",
+                json!({"type":"integer","minimum":100,"maximum":60000,"description":"Timeout in milliseconds (default: 15000)"}),
+                false,
+            )
+            .requires("process.request")
+            .meta(crate::mcp::oauth_http::tool_metadata("process.request"))
+            .only_adds()
+            .idempotent()
+            .closed_world()
+            .handle_with(|i: GitSmartDiffInput| async move {
+                scoped("process.request", async |p| {
+                    let actor = scope(&p, &i.organization_id)?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
+                    create_project_intent::execute_with_origin(
+                        actor,
+                        &p.organization_id,
+                        &i.project,
+                        TargetSelector {
+                            machine: i.machine,
+                            workspace: i.workspace,
+                        },
+                        i.request_id,
+                        Operation::StartProcess {
+                            recipe: ProcessRecipe::GitOpsV1,
+                            cwd: i.cwd.unwrap_or_else(|| ".".into()),
+                            runtime_ms: i.runtime_ms.unwrap_or(15_000),
+                            output_limit_bytes: crate::domains::jobs::dto::process::MAX_OUTPUT_BYTES,
+                            executable: None,
+                            shell_command: None,
+                            verify: None,
+                            git_ops: Some(crate::domains::jobs::dto::process::GitOpsSpec {
+                                action: "smart_diff".into(),
+                                base: i.base,
+                                path: i.path,
+                                stat_only: i.stat_only,
+                                max_lines: i.max_lines,
+                                label: None,
+                                checkpoint: None,
+                            }),
+                            patch_verify: None,
+                        },
+                        Some(&origin),
+                    )
+                    .await
+                })
+                .await
+            }),
+        );
+        ::mcp::register(
+            ::mcp::Tool::new(
+                "git_checkpoint",
+                "Create, list, or restore safe git workspace snapshots stored under refs/roxi-checkpoints/* without mutating git history or stash. Poll get_job_result.",
+            )
+            .text("organization_id", "Organization UUID")
+            .text("project", "Project UUID or exact unique name")
+            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("workspace", "Granted workspace UUID or exact name")
+            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .optional_text("cwd", "Workspace-relative directory (default: '.')")
+            .argument(
+                "action",
+                json!({"type":"string","enum":["create","list","restore"],"description":"'create' saves current working tree snapshot; 'list' lists saved checkpoints; 'restore' restores a checkpoint into working tree"}),
+                true,
+            )
+            .optional_text("label", "Optional alphanumeric/dash/underscore label for action='create'")
+            .optional_text("checkpoint", "Checkpoint name to restore when action='restore'")
+            .argument(
+                "runtime_ms",
+                json!({"type":"integer","minimum":100,"maximum":60000,"description":"Timeout in milliseconds (default: 15000)"}),
+                false,
+            )
+            .requires("process.request")
+            .meta(crate::mcp::oauth_http::tool_metadata("process.request"))
+            .only_adds()
+            .idempotent()
+            .closed_world()
+            .handle_with(|i: GitCheckpointInput| async move {
+                scoped("process.request", async |p| {
+                    let mapped_action = match i.action.as_str() {
+                        "create" => "checkpoint_create",
+                        "list" => "checkpoint_list",
+                        "restore" => "checkpoint_restore",
+                        _ => return Err(laravel::abort(422)),
+                    };
+                    let actor = scope(&p, &i.organization_id)?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
+                    create_project_intent::execute_with_origin(
+                        actor,
+                        &p.organization_id,
+                        &i.project,
+                        TargetSelector {
+                            machine: i.machine,
+                            workspace: i.workspace,
+                        },
+                        i.request_id,
+                        Operation::StartProcess {
+                            recipe: ProcessRecipe::GitOpsV1,
+                            cwd: i.cwd.unwrap_or_else(|| ".".into()),
+                            runtime_ms: i.runtime_ms.unwrap_or(15_000),
+                            output_limit_bytes: crate::domains::jobs::dto::process::MAX_OUTPUT_BYTES,
+                            executable: None,
+                            shell_command: None,
+                            verify: None,
+                            git_ops: Some(crate::domains::jobs::dto::process::GitOpsSpec {
+                                action: mapped_action.into(),
+                                base: None,
+                                path: None,
+                                stat_only: None,
+                                max_lines: None,
+                                label: i.label,
+                                checkpoint: i.checkpoint,
+                            }),
+                            patch_verify: None,
+                        },
+                        Some(&origin),
+                    )
+                    .await
+                })
+                .await
+            }),
+        );
+        ::mcp::register(
+            ::mcp::Tool::new(
+                "patch_and_verify",
+                "Apply up to 16 revision-guarded edits and immediately run a structured verifier in one round-trip, optionally rolling back all edited files if verification fails. Requires local write and process approval. Poll get_job_result.",
+            )
+            .text("organization_id", "Organization UUID")
+            .text("project", "Project UUID or exact unique name")
+            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("workspace", "Granted workspace UUID or exact name")
+            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .optional_text("cwd", "Workspace-relative directory for verification (default: '.')")
+            .argument(
+                "edits",
+                json!({
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 16,
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["path", "expected_revision", "old_text", "new_text"],
+                        "properties": {
+                            "path": {"type": "string"},
+                            "expected_revision": {"type": "string"},
+                            "old_text": {"type": "string"},
+                            "new_text": {"type": "string"},
+                            "expected_replacements": {"type": "integer", "minimum": 1, "maximum": 100}
+                        }
+                    }
+                }),
+                true,
+            )
+            .argument(
+                "kind",
+                json!({"type":"string","enum":["auto","cargo_check","cargo_test","tsc","npm_test","pytest","go_test"],"description":"Verifier kind (default: 'auto')"}),
+                false,
+            )
+            .optional_text("target", "Optional verifier target/filter")
+            .argument(
+                "rollback_on_fail",
+                json!({"type":"boolean","description":"Restore edited files to pre-patch content if verification fails (default: false)"}),
+                false,
+            )
+            .argument(
+                "runtime_ms",
+                json!({"type":"integer","minimum":100,"maximum":60000,"description":"Timeout in milliseconds (default: 45000)"}),
+                false,
+            )
+            .requires("process.request")
+            .meta(crate::mcp::oauth_http::tool_metadata("process.request"))
+            .destructive()
+            .idempotent()
+            .closed_world()
+            .handle_with(|i: PatchVerifyInput| async move {
+                scoped("process.request", async |p| {
+                    let actor = scope(&p, &i.organization_id)?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
+                    create_project_intent::execute_with_origin(
+                        actor,
+                        &p.organization_id,
+                        &i.project,
+                        TargetSelector {
+                            machine: i.machine,
+                            workspace: i.workspace,
+                        },
+                        i.request_id,
+                        Operation::StartProcess {
+                            recipe: ProcessRecipe::PatchVerifyV1,
+                            cwd: i.cwd.unwrap_or_else(|| ".".into()),
+                            runtime_ms: i.runtime_ms.unwrap_or(45_000),
+                            output_limit_bytes: crate::domains::jobs::dto::process::MAX_OUTPUT_BYTES,
+                            executable: None,
+                            shell_command: None,
+                            verify: None,
+                            git_ops: None,
+                            patch_verify: Some(crate::domains::jobs::dto::process::PatchVerifySpec {
+                                edits: i.edits,
+                                verify: crate::domains::jobs::dto::process::VerifySpec {
+                                    kind: i.kind.unwrap_or_else(|| "auto".into()),
+                                    target: i.target,
+                                },
+                                rollback_on_fail: i.rollback_on_fail,
+                            }),
                         },
                         Some(&origin),
                     )
@@ -217,13 +509,13 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                     let origin=crate::domains::identity::actions::local_mcp::process_origin(actor,&p.organization_id).await?;
                     return create_project_intent::execute_with_origin(actor,&p.organization_id,&i.project,
                         TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify},
+                        Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify},
                         Some(&origin)).await;
                 }
                 laravel::abort_unless(i.recipe==ProcessRecipe::WorkspaceProbeV1,403)?;
                 create_project_intent::execute(actor,&p.organization_id,&i.project,
                     TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
-                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify}).await
+                    Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify}).await
             }).await
         }));
     ::mcp::register(::mcp::Tool::new("read_process_output", "Read a bounded UTF-8 page from your own observed process output or final receipt. Follow next_cursor on the same stream. A live or partial observed prefix does not prove process completion. No arbitrary terminal access.")

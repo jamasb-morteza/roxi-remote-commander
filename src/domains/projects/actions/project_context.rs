@@ -129,6 +129,8 @@ pub async fn get(actor: u64, org: &str, selector: &str) -> laravel::Result<Proje
                 "read_multiple_files",
                 "get_file_info",
                 "get_repo_brief",
+                "get_code_outline",
+                "read_symbol",
                 "search_files",
                 "list_directory",
             ]

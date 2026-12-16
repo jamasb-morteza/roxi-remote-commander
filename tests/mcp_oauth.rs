@@ -353,7 +353,7 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
             .any(|t| t["name"] == "read_file")
     );
     let tools = response.json()["result"]["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
     for t in tools {
         let ability = match t["name"].as_str().unwrap() {
             "list_projects" | "get_project_context" | "list_project_machines" => "projects.read",
@@ -361,6 +361,8 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
             | "read_multiple_files"
             | "get_file_info"
             | "get_repo_brief"
+            | "get_code_outline"
+            | "read_symbol"
             | "start_search"
             | "list_directory" => "jobs.submit",
             "get_job_status" | "get_job_result" => "jobs.read",
@@ -401,6 +403,8 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
                         | "read_multiple_files"
                         | "get_file_info"
                         | "get_repo_brief"
+                        | "get_code_outline"
+                        | "read_symbol"
                         | "start_search"
                         | "list_directory"
                         | "cancel_job"

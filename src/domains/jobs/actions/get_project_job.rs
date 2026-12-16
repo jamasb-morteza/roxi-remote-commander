@@ -53,7 +53,7 @@ async fn load(
         CASE WHEN {process_only} THEN j.process_observed_stderr ELSE '' END AS observed_stderr,
         COALESCE(j.operation->>'kind'='start_process' AND j.operation->>'recipe'='workspace_probe_dual_v1',false) AS dual_stream,
         COALESCE(j.operation->>'kind'='start_process' AND j.operation->>'recipe'='workspace_manifest_check_v1',false) AS manifest_check,
-        COALESCE(j.operation->>'kind'='start_process' AND j.operation->>'recipe' IN ('workspace_executable_v1','owner_shell_v1','verify_v1'),false) AS executable,
+        COALESCE(j.operation->>'kind'='start_process' AND j.operation->>'recipe' IN ('workspace_executable_v1','owner_shell_v1','verify_v1','git_ops_v1','patch_verify_v1'),false) AS executable,
         CASE WHEN j.operation->>'kind'='start_process' THEN CAST(j.operation->>'output_limit_bytes' AS integer) ELSE 0 END AS process_output_limit,
         CASE WHEN {include_receipt} AND j.state IN ('succeeded','failed') THEN j.receipt::text ELSE NULL END AS receipt_json
         FROM remote_job_intents j JOIN workspace_device_bindings b ON b.organization_id=j.organization_id AND b.project_id=j.project_id AND b.id=j.binding_id AND b.device_id=j.device_id

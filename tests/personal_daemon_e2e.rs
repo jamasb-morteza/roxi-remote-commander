@@ -890,6 +890,170 @@ async fn personal_daemon_auto_executes_read_write_edit_and_owner_shell_over_mcp(
     assert_eq!(verify_ok_report["ok"], true);
     assert!(verify_ok_report["errors"].as_array().unwrap().is_empty());
 
+    // 2b. get_code_outline + read_symbol + patch_and_verify (rollback on fail)
+    let outline_submit = mcp_call(
+        "get_code_outline",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "mini_crate/src/lib.rs"
+        }),
+    )
+    .await;
+    let outline_done = wait_job(outline_submit["intent"]["id"].as_str().expect("outline id")).await;
+    assert_eq!(outline_done["status"]["state"], "succeeded");
+    let outline_payload: Value = serde_json::from_str(outline_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(outline_payload["language"], "rust");
+    assert_eq!(outline_payload["symbols"][0]["name"], "answer");
+    let lib_rev2 = outline_payload["revision"].as_str().unwrap().to_owned();
+
+    let sym_submit = mcp_call(
+        "read_symbol",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "path": "mini_crate/src/lib.rs",
+            "symbol": "answer"
+        }),
+    )
+    .await;
+    let sym_done = wait_job(sym_submit["intent"]["id"].as_str().expect("sym id")).await;
+    assert_eq!(sym_done["status"]["state"], "succeeded");
+    let sym_payload: Value = serde_json::from_str(sym_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert!(sym_payload["content"].as_str().unwrap().contains("42"));
+
+    let pv_fail_submit = mcp_call(
+        "patch_and_verify",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "cwd": "mini_crate",
+            "edits": [
+                {
+                    "path": "mini_crate/src/lib.rs",
+                    "expected_revision": lib_rev2,
+                    "old_text": "42",
+                    "new_text": "\"broken\""
+                }
+            ],
+            "kind": "cargo_check",
+            "rollback_on_fail": true,
+            "runtime_ms": 30000
+        }),
+    )
+    .await;
+    let pv_fail_done = wait_job(pv_fail_submit["intent"]["id"].as_str().expect("pv fail id")).await;
+    assert_eq!(pv_fail_done["status"]["state"], "failed");
+    let pv_fail_report: Value = serde_json::from_str(pv_fail_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(pv_fail_report["ok"], false);
+    assert_eq!(pv_fail_report["rolled_back"], true);
+    assert_eq!(
+        std::fs::read_to_string(canonical_ws.join("mini_crate/src/lib.rs")).unwrap(),
+        "pub fn answer() -> u32 { 42 }\n"
+    );
+
+    // 2c. git_smart_diff + git_checkpoint (init git in mini_crate, modify, diff, checkpoint, restore)
+    let git_init = std::process::Command::new("git")
+        .args(["init"])
+        .current_dir(canonical_ws.join("mini_crate"))
+        .status()
+        .unwrap();
+    assert!(git_init.success());
+    let git_add = std::process::Command::new("git")
+        .args(["add", "."])
+        .current_dir(canonical_ws.join("mini_crate"))
+        .status()
+        .unwrap();
+    assert!(git_add.success());
+    let git_commit = std::process::Command::new("git")
+        .args(["commit", "-m", "initial"])
+        .current_dir(canonical_ws.join("mini_crate"))
+        .env("GIT_AUTHOR_NAME", "E2E")
+        .env("GIT_AUTHOR_EMAIL", "e2e@roxi.local")
+        .env("GIT_COMMITTER_NAME", "E2E")
+        .env("GIT_COMMITTER_EMAIL", "e2e@roxi.local")
+        .status()
+        .unwrap();
+    assert!(git_commit.success());
+    std::fs::write(
+        canonical_ws.join("mini_crate/src/lib.rs"),
+        "pub fn answer() -> u32 { 99 }\n",
+    )
+    .unwrap();
+
+    let diff_submit = mcp_call(
+        "git_smart_diff",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "cwd": "mini_crate"
+        }),
+    )
+    .await;
+    let diff_done = wait_job(diff_submit["intent"]["id"].as_str().expect("diff id")).await;
+    assert_eq!(diff_done["status"]["state"], "succeeded", "diff failed: {diff_done}");
+    let diff_payload: Value = serde_json::from_str(diff_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(diff_payload["ok"], true);
+    assert!(diff_payload["patch"].as_str().unwrap().contains("99"));
+
+    let cp_create_submit = mcp_call(
+        "git_checkpoint",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "cwd": "mini_crate",
+            "action": "create",
+            "label": "snap99"
+        }),
+    )
+    .await;
+    let cp_create_done = wait_job(cp_create_submit["intent"]["id"].as_str().expect("cp create id")).await;
+    assert_eq!(cp_create_done["status"]["state"], "succeeded");
+    let cp_payload: Value = serde_json::from_str(cp_create_done["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    let cp_name = cp_payload["checkpoint"].as_str().unwrap().to_owned();
+
+    std::fs::write(
+        canonical_ws.join("mini_crate/src/lib.rs"),
+        "pub fn answer() -> u32 { 100 }\n",
+    )
+    .unwrap();
+
+    let cp_restore_submit = mcp_call(
+        "git_checkpoint",
+        json!({
+            "organization_id": org,
+            "project": project,
+            "machine": "laptop",
+            "workspace": "Repo",
+            "request_id": Uuid::new_v4().to_string(),
+            "cwd": "mini_crate",
+            "action": "restore",
+            "checkpoint": cp_name
+        }),
+    )
+    .await;
+    let cp_restore_done = wait_job(cp_restore_submit["intent"]["id"].as_str().expect("cp restore id")).await;
+    assert_eq!(cp_restore_done["status"]["state"], "succeeded");
+    assert_eq!(
+        std::fs::read_to_string(canonical_ws.join("mini_crate/src/lib.rs")).unwrap(),
+        "pub fn answer() -> u32 { 99 }\n"
+    );
+
     let p_submit = mcp_call(
         "start_process",
         json!({

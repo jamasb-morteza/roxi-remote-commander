@@ -10,7 +10,7 @@ use crate::{
     journal::TerminalState,
     process::owner_shell::{OwnerShellOutcome, ShellChunk},
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -26,7 +26,7 @@ use tokio::{
 const MAX_RAW_CAPTURE: usize = 512 * 1024;
 const MAX_DIAGNOSTICS: usize = 40;
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyDiagnostic {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
@@ -38,14 +38,14 @@ pub struct VerifyDiagnostic {
     pub message: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VerifySummary {
     pub passed: u32,
     pub failed: u32,
     pub warnings: u32,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VerifyReport {
     pub ok: bool,
     pub kind: String,
