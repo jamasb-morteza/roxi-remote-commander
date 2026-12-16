@@ -932,3 +932,72 @@ async fn process_oauth_scope_is_explicit_and_pending_only(app: Application) -> l
         .assert_status(401);
     Ok(())
 }
+
+#[laravel::test(app = pilot)]
+async fn dynamic_client_registration_supports_public_pkce_client_and_rejects_unsafe_uri(
+    app: Application,
+) -> laravel::Result<()> {
+    let origin = laravel::config().app.url.clone();
+    let resource_value = format!("{origin}/api/mcp/projects");
+    let resource = resource_value.as_str();
+
+    let metadata = app.get("/.well-known/oauth-authorization-server").await;
+    metadata.assert_ok();
+    let expected_reg = format!("{origin}/oauth/register");
+    assert_eq!(metadata.json()["registration_endpoint"], expected_reg);
+    assert_eq!(metadata.json()["client_id_metadata_document_supported"], false);
+
+    // Reject unsafe redirect_uris (wildcard, root path, or http non-loopback)
+    for bad_uri in [
+        "https://example.com/*",
+        "https://example.com/",
+        "http://example.com/callback",
+    ] {
+        let bad = app
+            .post("/oauth/register")
+            .header("content-type", "application/json")
+            .json(json!({
+                "client_name": "Bad MCP Client",
+                "redirect_uris": [bad_uri],
+                "token_endpoint_auth_method": "none"
+            }))
+            .await;
+        assert_eq!(bad.status().as_u16(), 400);
+    }
+
+    // Reject confidential secret or unsupported grant_types
+    let secret_req = app
+        .post("/oauth/register")
+        .header("content-type", "application/json")
+        .json(json!({
+            "client_name": "Secret Client",
+            "client_secret": "do-not-allow",
+            "redirect_uris": [REDIRECT]
+        }))
+        .await;
+    assert_eq!(secret_req.status().as_u16(), 400);
+
+    // Register valid public PKCE client dynamically
+    let reg = app
+        .post("/oauth/register")
+        .header("content-type", "application/json")
+        .json(json!({
+            "client_name": "Gemini Dynamic MCP",
+            "redirect_uris": [REDIRECT],
+            "token_endpoint_auth_method": "none",
+            "grant_types": ["authorization_code", "refresh_token"]
+        }))
+        .await;
+    assert_eq!(reg.status().as_u16(), 201);
+    let reg_json = reg.json();
+    let dcr_client_id = reg_json["client_id"].as_str().expect("dcr client_id");
+    assert!(!dcr_client_id.is_empty());
+    assert_eq!(reg_json["token_endpoint_auth_method"], "none");
+
+    // Verify the dynamically registered client_id works with /oauth/authorize
+    let verifier = "d".repeat(64);
+    let auth_url = authorize_url(&origin, resource, dcr_client_id, &verifier);
+    app.get(&auth_url).await.assert_redirect_to("/login");
+
+    Ok(())
+}

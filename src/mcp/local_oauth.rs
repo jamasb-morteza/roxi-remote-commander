@@ -12,6 +12,7 @@ use laravel::{
 };
 use laravel_rust_api_tokens::{Abilities, ApiTokensServiceProvider};
 use laravel_rust_oauth::{Client, ClientKind, OAuthServiceProvider};
+use serde_json::json;
 
 laravel::db::migrations!(fn local_migrations = "database/local_mcp_oauth_migrations");
 
@@ -56,6 +57,10 @@ pub fn configure(builder: ApplicationBuilder) -> ApplicationBuilder {
                         .group(laravel_rust_oauth::routes)
                 })
                 .routes(|route| {
+                    route
+                        .post("/oauth/register", register_client)
+                        .middleware(require_local_pilot)
+                        .middleware(laravel::http::middleware::Throttle::per_minute(15).bucket("local-oauth-dcr"));
                     route
                         .middleware(require_local_pilot)
                         .middleware(laravel::http::middleware::Throttle::per_minute(120).bucket("local-oauth-protocol"))
@@ -133,13 +138,15 @@ pub async fn require_local_pilot(request: Request, next: Next) -> laravel::Resul
         return Ok(response);
     }
     // The package advertises CIMD; our explicitly registered client pilot
-    // disables that flow. Return truthful discovery, not a second OAuth server.
+    // disables that flow, while exposing a strict RFC 7591 public PKCE
+    // registration endpoint (/oauth/register) for MCP clients.
     let (mut parts, body) = response.into_http().into_parts();
     let bytes = laravel::axum::body::to_bytes(body, 65536)
         .await
         .map_err(|_| laravel::abort(502))?;
     let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| laravel::abort(502))?;
     value["client_id_metadata_document_supported"] = false.into();
+    value["registration_endpoint"] = format!("{origin}/oauth/register").into();
     value["token_endpoint_auth_methods_supported"] = serde_json::json!(["none"]);
     value["revocation_endpoint_auth_methods_supported"] = serde_json::json!(["none"]);
     parts.headers.remove("content-length");
@@ -151,6 +158,156 @@ pub async fn require_local_pilot(request: Request, next: Next) -> laravel::Resul
         parts,
         laravel::axum::body::Body::from(serde_json::to_vec(&value).map_err(|_| laravel::abort(500))?),
     )))
+}
+
+fn valid_dcr_redirect(redirect: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(redirect) else {
+        return false;
+    };
+    let scheme_ok = url.scheme() == "https"
+        || (url.scheme() == "http" && url.host_str() == Some("127.0.0.1") && url.port().is_some());
+    scheme_ok
+        && url.host_str().is_some()
+        && url.as_str() == redirect
+        && redirect.len() <= 2048
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.query().is_none()
+        && !redirect.contains('*')
+        && !url.path().eq("/")
+}
+
+fn parse_dcr_payload(request: &Request) -> laravel::Result<(String, Vec<String>)> {
+    let body = request.content().map_or(&[][..], |b| b.as_ref());
+    laravel::abort_if(body.is_empty(), 400)?;
+    laravel::abort_if(body.len() > 8192, 413)?;
+
+    let content_type = request
+        .headers()
+        .get(laravel::axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+
+    let (client_name, redirect_uris, auth_method, has_secret, grant_types) = if content_type == "application/json" {
+        let val: serde_json::Value = serde_json::from_slice(body).map_err(|_| laravel::abort(400))?;
+        let obj = val.as_object().ok_or_else(|| laravel::abort(400))?;
+        let name = obj
+            .get("client_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("MCP Client")
+            .trim()
+            .to_string();
+        let redirects: Vec<String> = obj
+            .get("redirect_uris")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| laravel::abort(400))?
+            .iter()
+            .map(|item| item.as_str().map(str::to_string).ok_or_else(|| laravel::abort(400)))
+            .collect::<laravel::Result<Vec<_>>>()?;
+        let method = obj
+            .get("token_endpoint_auth_method")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let secret = obj.contains_key("client_secret");
+        let grants: Option<Vec<String>> = obj.get("grant_types").map(|v| {
+            v.as_array()
+                .ok_or_else(|| laravel::abort(400))
+                .and_then(|arr| {
+                    arr.iter()
+                        .map(|g| g.as_str().map(str::to_string).ok_or_else(|| laravel::abort(400)))
+                        .collect::<laravel::Result<Vec<_>>>()
+                })
+        }).transpose()?;
+        (name, redirects, method, secret, grants)
+    } else {
+        let fields: Vec<(String, String)> = form_urlencoded::parse(body).into_owned().collect();
+        let name = fields
+            .iter()
+            .find(|(k, _)| k == "client_name")
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "MCP Client".to_string());
+        let mut redirects: Vec<String> = fields
+            .iter()
+            .filter(|(k, _)| k == "redirect_uris[]" || k == "redirect_uris")
+            .map(|(_, v)| v.clone())
+            .collect();
+        if redirects.len() == 1 && redirects[0].starts_with('[') {
+            if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&redirects[0]) {
+                redirects = parsed;
+            }
+        }
+        let method = fields
+            .iter()
+            .find(|(k, _)| k == "token_endpoint_auth_method")
+            .map(|(_, v)| v.clone());
+        let secret = fields.iter().any(|(k, _)| k == "client_secret");
+        let grants_vec: Vec<String> = fields
+            .iter()
+            .filter(|(k, _)| k == "grant_types[]" || k == "grant_types")
+            .map(|(_, v)| v.clone())
+            .collect();
+        let grants = if grants_vec.is_empty() { None } else { Some(grants_vec) };
+        (name, redirects, method, secret, grants)
+    };
+
+    laravel::abort_if(has_secret, 400)?;
+    if let Some(ref m) = auth_method {
+        laravel::abort_unless(m == "none", 400)?;
+    }
+    if let Some(ref grants) = grant_types {
+        laravel::abort_if(grants.is_empty(), 400)?;
+        for g in grants {
+            laravel::abort_unless(matches!(g.as_str(), "authorization_code" | "refresh_token"), 400)?;
+        }
+    }
+
+    laravel::abort_unless(
+        !client_name.is_empty()
+            && client_name.len() <= 100
+            && !client_name.chars().any(char::is_control)
+            && (1..=8).contains(&redirect_uris.len()),
+        400,
+    )?;
+
+    let mut seen = std::collections::BTreeSet::new();
+    for r in &redirect_uris {
+        laravel::abort_unless(valid_dcr_redirect(r) && seen.insert(r.as_str()), 400)?;
+    }
+
+    Ok((client_name, redirect_uris))
+}
+
+async fn register_client(request: Request) -> laravel::Result<Response> {
+    let (client_name, redirect_uris) = parse_dcr_payload(&request)?;
+    let registered = Client::public(&client_name, redirect_uris.iter().cloned())
+        .await
+        .map_err(|_| laravel::abort(400))?;
+    let client_id = registered.client.client_id;
+    laravel::abort_unless(valid_client_id(&client_id), 500)?;
+
+    let payload = json!({
+        "client_id": client_id,
+        "client_name": client_name,
+        "redirect_uris": redirect_uris,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "response_types": ["code"],
+        "token_endpoint_auth_method": "none",
+    });
+
+    let mut response = Response::new(serde_json::to_string(&payload).map_err(|_| laravel::abort(500))?)
+        .with_status(201);
+    response = response
+        .with_header("content-type", "application/json")
+        .with_header("cache-control", "no-store")
+        .with_header("pragma", "no-cache");
+    Ok(response)
 }
 pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
     if !enabled() {
