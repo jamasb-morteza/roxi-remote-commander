@@ -26,10 +26,9 @@ pub async fn list(actor: u64, organization: Option<&str>) -> laravel::Result<Vec
 
 async fn find_project(actor: u64, org: &str, selector: &str) -> laravel::Result<DiscoveredProject> {
     validate_id(org)?;
-    laravel::abort_if(
-        selector.is_empty() || selector.len() > 480 || selector.chars().any(char::is_control),
-        422,
-    )?;
+    if selector.is_empty() || selector.len() > 480 || selector.chars().any(char::is_control) {
+        return Err(laravel::abort_with(422, "invalid_project_selector"));
+    }
     // UUIDs never fall back to a name; exact name matches must be unique.
     let id = uuid::Uuid::parse_str(selector).ok().map(|id| id.to_string());
     let name = if id.is_none() { Some(selector) } else { None };
@@ -45,7 +44,7 @@ async fn find_project(actor: u64, org: &str, selector: &str) -> laravel::Result<
     if rows.len() > 1 {
         return Err(laravel::abort_with(409, "ambiguous_project_use_id"));
     }
-    rows.pop().or_abort(404)
+    rows.pop().ok_or_else(|| laravel::abort_with(404, "project_not_found"))
 }
 
 #[derive(db::FromRow)]
@@ -154,57 +153,121 @@ pub async fn resolve(actor: u64, org: &str, project: &str, target: &TargetSelect
 }
 
 fn resolve_context(context: ProjectContext, target: &TargetSelector) -> laravel::Result<ResolvedTarget> {
-    laravel::abort_if(
-        target.machine.len() > 80
-            || target
-                .workspace
-                .as_deref()
-                .is_some_and(|w| w.is_empty() || w.len() > 480 || w.chars().any(char::is_control)),
-        422,
-    )?;
-    let selector = target.machine.as_str();
-    let id = selector
-        .strip_prefix("id:")
-        .map(|v| {
-            uuid::Uuid::parse_str(v)
-                .map(|id| id.to_string())
-                .map_err(|_| laravel::abort(422))
-        })
-        .transpose()?;
-    let role = selector.strip_prefix("role:");
-    if let Some(role) = role {
-        laravel::abort_unless(super::manage_machine::valid_label(role), 422)?;
-    } else if id.is_none() {
-        laravel::abort_unless(super::manage_machine::valid_label(selector), 422)?;
+    let selector = target.machine.trim();
+    if selector.len() > 120 || selector.chars().any(char::is_control) {
+        return Err(laravel::abort_with(422, "invalid_machine_selector"));
     }
-    let mut matches = context.machines.into_iter().filter(|machine| {
-        if let Some(id) = &id {
-            machine.device_id == *id
-        } else if let Some(role) = role {
-            machine.machine_role.as_deref() == Some(role)
-        } else {
-            machine.alias.as_deref() == Some(selector)
-        }
-    });
-    let machine = matches.next().or_abort(404)?;
-    if matches.next().is_some() {
-        return Err(laravel::abort_with(409, "ambiguous_machine_use_alias"));
-    }
-    // An offline candidate is never skipped in favor of another machine.
-    let workspace_id = target
+    if target
         .workspace
         .as_deref()
+        .is_some_and(|w| w.trim().is_empty() || w.len() > 480 || w.chars().any(char::is_control))
+    {
+        return Err(laravel::abort_with(422, "invalid_workspace_selector"));
+    }
+
+    let machine = if selector.is_empty() {
+        let mut iter = context.machines.into_iter();
+        let first = iter
+            .next()
+            .ok_or_else(|| laravel::abort_with(404, "machine_not_found"))?;
+        if iter.next().is_some() {
+            return Err(laravel::abort_with(409, "ambiguous_machine_use_alias"));
+        }
+        first
+    } else if let Some(raw_id) = selector.strip_prefix("id:") {
+        let parsed = uuid::Uuid::parse_str(raw_id)
+            .map_err(|_| laravel::abort_with(422, "invalid_machine_selector"))?
+            .to_string();
+        context
+            .machines
+            .into_iter()
+            .find(|m| m.device_id == parsed)
+            .ok_or_else(|| laravel::abort_with(404, "machine_not_found"))?
+    } else if let Ok(raw_uuid) = uuid::Uuid::parse_str(selector) {
+        let parsed = raw_uuid.to_string();
+        context
+            .machines
+            .into_iter()
+            .find(|m| m.device_id == parsed)
+            .ok_or_else(|| laravel::abort_with(404, "machine_not_found"))?
+    } else if let Some(role) = selector.strip_prefix("role:") {
+        if !super::manage_machine::valid_label(role) {
+            return Err(laravel::abort_with(422, "invalid_machine_selector"));
+        }
+        let mut matches = context
+            .machines
+            .into_iter()
+            .filter(|m| m.machine_role.as_deref() == Some(role));
+        let first = matches
+            .next()
+            .ok_or_else(|| laravel::abort_with(404, "machine_not_found"))?;
+        if matches.next().is_some() {
+            return Err(laravel::abort_with(409, "ambiguous_machine_use_alias"));
+        }
+        first
+    } else {
+        let machines = context.machines;
+        let pick_unique = |mut list: Vec<ProjectMachine>| -> laravel::Result<Option<ProjectMachine>> {
+            match list.len() {
+                0 => Ok(None),
+                1 => Ok(list.pop()),
+                _ => Err(laravel::abort_with(409, "ambiguous_machine_use_alias")),
+            }
+        };
+        let exact_alias: Vec<_> = machines
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.alias.as_deref() == Some(selector))
+            .map(|(i, _)| i)
+            .collect();
+        let chosen_indices = if !exact_alias.is_empty() {
+            exact_alias
+        } else {
+            let exact_display: Vec<_> = machines
+                .iter()
+                .enumerate()
+                .filter(|(_, m)| m.display_name == selector)
+                .map(|(i, _)| i)
+                .collect();
+            if !exact_display.is_empty() {
+                exact_display
+            } else {
+                machines
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, m)| {
+                        m.alias.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(selector))
+                            || m.display_name.eq_ignore_ascii_case(selector)
+                    })
+                    .map(|(i, _)| i)
+                    .collect()
+            }
+        };
+        let matched: Vec<_> = machines
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| chosen_indices.contains(i))
+            .map(|(_, m)| m)
+            .collect();
+        pick_unique(matched)?.ok_or_else(|| laravel::abort_with(404, "machine_not_found"))?
+    };
+
+    // An offline candidate is never skipped in favor of another machine.
+    let workspace_selector = target.workspace.as_deref().map(str::trim);
+    let workspace_id = workspace_selector
         .and_then(|v| uuid::Uuid::parse_str(v).ok())
         .map(|v| v.to_string());
     let mut workspaces = machine
         .workspaces
         .into_iter()
-        .filter(|w| match (&target.workspace, &workspace_id) {
+        .filter(|w| match (workspace_selector, &workspace_id) {
             (None, _) => true,
             (Some(_), Some(id)) => w.workspace_id == *id,
-            (Some(name), None) => w.workspace_name == *name,
+            (Some(name), None) => w.workspace_name == name,
         });
-    let workspace = workspaces.next().or_abort(404)?;
+    let workspace = workspaces
+        .next()
+        .ok_or_else(|| laravel::abort_with(404, "workspace_not_found"))?;
     if workspaces.next().is_some() {
         return Err(laravel::abort_with(409, "ambiguous_workspace_use_id"));
     }

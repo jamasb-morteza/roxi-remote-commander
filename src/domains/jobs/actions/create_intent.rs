@@ -13,7 +13,7 @@ pub(crate) async fn execute_with_target(
     actor: u64,
     org: &str,
     project: &str,
-    input: CreateIntent,
+    mut input: CreateIntent,
     target: Option<&ResolvedTarget>,
     origin: Option<&crate::domains::jobs::dto::process::OAuthOrigin>,
 ) -> laravel::Result<Intent> {
@@ -22,9 +22,10 @@ pub(crate) async fn execute_with_target(
         .transpose()
         .map_err(|_| laravel::abort(500))?;
 
-    for id in [org, project, &input.binding_id, &input.request_id] {
+    for id in [org, project, &input.binding_id] {
         validate_id(id)?;
     }
+    input.operation.normalize();
     input.operation.validate()?;
     if matches!(
         &input.operation,
@@ -48,16 +49,15 @@ pub(crate) async fn execute_with_target(
     laravel::abort_unless(origin.is_none() || process, 422)?;
     let oauth_binding = origin.map(|o| o.binding_id.as_str());
     let oauth_grant = origin.map(|o| o.grant_id);
-    if process {
-        laravel::abort_unless(
-            crate::config::alpha_web::operations_enabled()
-                && target.is_some_and(|t| {
-                    (t.workspace.requested_capability == "execute"
-                        || t.workspace.requested_capabilities.iter().any(|c| c == "execute"))
-                        && matches!(t.environment.as_deref(), Some("development" | "testing"))
-                }),
-            404,
-        )?;
+    if process
+        && !(crate::config::alpha_web::operations_enabled()
+            && target.is_some_and(|t| {
+                (t.workspace.requested_capability == "execute"
+                    || t.workspace.requested_capabilities.iter().any(|c| c == "execute"))
+                    && matches!(t.environment.as_deref(), Some("development" | "testing"))
+            }))
+    {
+        return Err(laravel::abort_with(404, "execute_permission_required"));
     }
     if matches!(
         &input.operation,
@@ -72,23 +72,30 @@ pub(crate) async fn execute_with_target(
     }
     // Pending mutation contracts are available only when operations are enabled.
     // No unscoped legacy submission or dispatch.
-    if mutation {
-        laravel::abort_unless(
-            crate::config::alpha_web::operations_enabled()
-                && target.is_some_and(|t| {
-                    (t.workspace.requested_capability == "write"
-                        || t.workspace.requested_capabilities.iter().any(|c| c == "write"))
-                        && matches!(t.environment.as_deref(), Some("development" | "testing"))
-                }),
-            404,
-        )?;
+    if mutation
+        && !(crate::config::alpha_web::operations_enabled()
+            && target.is_some_and(|t| {
+                (t.workspace.requested_capability == "write"
+                    || t.workspace.requested_capabilities.iter().any(|c| c == "write"))
+                    && matches!(t.environment.as_deref(), Some("development" | "testing"))
+            }))
+    {
+        return Err(laravel::abort_with(404, "write_permission_required"));
     }
     let operation = serde_json::to_string(&input.operation).map_err(|_| laravel::abort(422))?;
-    laravel::abort_if(operation.len() > 16384, 422)?;
+    if operation.len() > 16384 {
+        return Err(laravel::abort_with(422, "operation_payload_too_large"));
+    }
     let digest = crypto::digest_hex(&operation);
     let binding = uuid::Uuid::parse_str(&input.binding_id).map_err(|_| laravel::abort(422))?;
-    let request = uuid::Uuid::parse_str(&input.request_id).map_err(|_| laravel::abort(422))?;
-    laravel::abort_if(binding.is_nil() || request.is_nil(), 422)?;
+    let request =
+        uuid::Uuid::parse_str(&input.request_id).map_err(|_| laravel::abort_with(422, "invalid_request_id"))?;
+    if binding.is_nil() {
+        return Err(laravel::abort(422));
+    }
+    if request.is_nil() {
+        return Err(laravel::abort_with(422, "invalid_request_id"));
+    }
     let binding = &binding.to_string();
     let request = &request.to_string();
     db::transaction(async |tx|{
@@ -99,16 +106,22 @@ pub(crate) async fn execute_with_target(
     // Recheck the live machine environment under a shared lock; the
     // routing snapshot alone is not current authorization.
     let environment=db::query!(tx,"SELECT c.environment FROM project_machine_context c JOIN devices d ON d.id=c.device_id AND d.organization_id=c.organization_id JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id JOIN organization_memberships om ON om.organization_id=c.organization_id AND om.user_id={actor} WHERE c.organization_id=CAST({org} AS uuid) AND c.project_id=CAST({project} AS uuid) AND c.device_id=CAST({device} AS uuid) AND p.revoked_at IS NULL FOR SHARE OF c,p,om").scalar::<String>().await?.or_abort(404)?;
-    laravel::abort_unless(matches!(environment.as_str(),"development"|"testing"),404)?;
+    if !matches!(environment.as_str(),"development"|"testing") {
+        return Err(laravel::abort_with(404, "execute_permission_required"));
+    }
   }
   request_quota::lock(tx,org,actor).await?;
   let prior:Option<Intent>=db::query!(tx,"SELECT id::text AS id,state,binding_id::text AS binding_id,request_id::text AS request_id,operation_digest,project_target FROM remote_job_intents WHERE organization_id=CAST({org} AS uuid) AND project_id=CAST({project} AS uuid) AND actor_id={actor} AND request_id=CAST({request} AS uuid)").select_one_as().await?;
   if let Some(prior)=prior{
-    laravel::abort_unless(prior.binding_id==*binding && prior.operation_digest==digest,409)?;
+    if !(prior.binding_id==*binding && prior.operation_digest==digest) {
+        return Err(laravel::abort_with(409, "request_id_conflict"));
+    }
     if process {
         let id=&prior.id;
         let same=db::query!(tx,"SELECT process_oauth_binding_id IS NOT DISTINCT FROM CAST({oauth_binding} AS uuid) AND process_oauth_grant_id IS NOT DISTINCT FROM CAST({oauth_grant} AS bigint) FROM remote_job_intents WHERE id=CAST({id} AS uuid)").scalar::<bool>().await?.unwrap_or(false);
-        laravel::abort_unless(same,409)?;
+        if !same {
+            return Err(laravel::abort_with(409, "request_id_conflict"));
+        }
     }
     return Ok(prior)
   }

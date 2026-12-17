@@ -1,5 +1,5 @@
 //! Testing-only process admission; MCP never executes a process directly.
-use super::read_pilot::{self, scope, scoped};
+use super::read_pilot::{self, resolve_request_id, scope_opt, scoped};
 use crate::domains::{
     jobs::{
         actions::{
@@ -16,11 +16,11 @@ use serde_json::json;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StartInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     recipe: ProcessRecipe,
     cwd: String,
     runtime_ms: u32,
@@ -36,11 +36,11 @@ struct StartInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ServiceInspectInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     service: String,
     scope: Option<String>,
     log_lines: Option<u32>,
@@ -50,11 +50,11 @@ struct ServiceInspectInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct VerifyInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     cwd: Option<String>,
     kind: Option<String>,
     target: Option<String>,
@@ -64,11 +64,11 @@ struct VerifyInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GitSmartDiffInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     cwd: Option<String>,
     base: Option<String>,
     path: Option<String>,
@@ -80,11 +80,11 @@ struct GitSmartDiffInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GitCheckpointInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     cwd: Option<String>,
     action: String,
     label: Option<String>,
@@ -95,11 +95,11 @@ struct GitCheckpointInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchVerifyInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     cwd: Option<String>,
     edits: Vec<crate::domains::jobs::dto::intent::BatchEditSpec>,
     kind: Option<String>,
@@ -110,13 +110,13 @@ struct PatchVerifyInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project_id: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OutputInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project_id: String,
     job_id: String,
     stream: Stream,
@@ -140,7 +140,7 @@ pub fn register() {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InteractionInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project_id: String,
     job_id: String,
     interaction: crate::domains::jobs::dto::process::Interaction,
@@ -150,7 +150,7 @@ struct InteractionInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct KillInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project_id: String,
     job_id: String,
 }
@@ -163,21 +163,21 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
     #[cfg(feature = "local-mcp-oauth")]
     if local_enabled {
         ::mcp::register(::mcp::Tool::new("kill_process","Request stop of your own approved hold, manifest-check or executable job after GO. Uses the job UUID, never a host PID. Request acceptance does not prove termination.")
-            .text("organization_id","Organization UUID").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
+            .optional_text("organization_id","Optional organization UUID; defaults to authenticated organization").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
             .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
             .handle_with(|i:KillInput|async move{
                 scoped("process.request",async |p|{
-                    crate::domains::jobs::actions::interact_process::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project_id,&i.job_id,crate::domains::jobs::dto::process::Interaction::Stop).await
+                    crate::domains::jobs::actions::interact_process::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&i.project_id,&i.job_id,crate::domains::jobs::dto::process::Interaction::Stop).await
                 }).await
             }));
         for name in ["interact_process", "interact_with_process"] {
             ::mcp::register(::mcp::Tool::new(name,"Request continue of your own approved hold probe, or stop of a hold, manifest check or executable after GO. A request is not proof of exit or stop. No free-form input or host PID.")
-            .text("organization_id","Organization UUID").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
+            .optional_text("organization_id","Optional organization UUID; defaults to authenticated organization").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
             .argument("interaction",json!({"type":"string","enum":["continue","stop"]}),true)
             .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
             .handle_with(|i:InteractionInput|async move{
                 scoped("process.request",async |p|{
-                    crate::domains::jobs::actions::interact_process::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project_id,&i.job_id,i.interaction).await
+                    crate::domains::jobs::actions::interact_process::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&i.project_id,&i.job_id,i.interaction).await
                 }).await
             }));
         }
@@ -206,11 +206,11 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                 "run_verify",
                 "Run a structured cross-platform project verifier (auto, cargo_check, cargo_test, tsc, npm_test, pytest, go_test) and return a compact JSON summary with parsed errors/diagnostics instead of raw build logs. Poll get_job_result or read_process_output.",
             )
-            .text("organization_id", "Organization UUID")
+            .optional_text("organization_id", "Optional organization UUID; defaults to authenticated organization")
             .text("project", "Project UUID or exact unique name")
-            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("machine", "Machine alias, display name, device UUID, id:<UUID>, or role:<role>; optional when project has one machine")
             .optional_text("workspace", "Granted workspace UUID or exact name")
-            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .optional_text("request_id", "Optional idempotency key (UUID or short string; auto-generated if omitted)")
             .optional_text("cwd", "Workspace-relative directory (default: '.')")
             .argument(
                 "kind",
@@ -230,7 +230,7 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .closed_world()
             .handle_with(|i: VerifyInput| async move {
                 scoped("process.request", async |p| {
-                    let actor = scope(&p, &i.organization_id)?;
+                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
                     let origin =
                         crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
                     create_project_intent::execute_with_origin(
@@ -238,10 +238,10 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                         &p.organization_id,
                         &i.project,
                         TargetSelector {
-                            machine: i.machine,
+                            machine: i.machine.unwrap_or_default(),
                             workspace: i.workspace,
                         },
-                        i.request_id,
+                        resolve_request_id(i.request_id)?,
                         Operation::StartProcess {
                             recipe: ProcessRecipe::VerifyV1,
                             cwd: i.cwd.unwrap_or_else(|| ".".into()),
@@ -269,11 +269,11 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                 "git_smart_diff",
                 "Return a compact structured git diff summary (branch, status, per-file +/- stats, and filtered diff patch automatically excluding noisy lockfiles and minified bundles). Poll get_job_result.",
             )
-            .text("organization_id", "Organization UUID")
+            .optional_text("organization_id", "Optional organization UUID; defaults to authenticated organization")
             .text("project", "Project UUID or exact unique name")
-            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("machine", "Machine alias, display name, device UUID, id:<UUID>, or role:<role>; optional when project has one machine")
             .optional_text("workspace", "Granted workspace UUID or exact name")
-            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .optional_text("request_id", "Optional idempotency key (UUID or short string; auto-generated if omitted)")
             .optional_text("cwd", "Workspace-relative directory (default: '.')")
             .optional_text("base", "Optional git ref to diff against (e.g. 'HEAD', 'main', 'HEAD~1')")
             .optional_text("path", "Optional relative file or directory path filter")
@@ -299,7 +299,7 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .closed_world()
             .handle_with(|i: GitSmartDiffInput| async move {
                 scoped("process.request", async |p| {
-                    let actor = scope(&p, &i.organization_id)?;
+                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
                     let origin =
                         crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
                     create_project_intent::execute_with_origin(
@@ -307,10 +307,10 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                         &p.organization_id,
                         &i.project,
                         TargetSelector {
-                            machine: i.machine,
+                            machine: i.machine.unwrap_or_default(),
                             workspace: i.workspace,
                         },
-                        i.request_id,
+                        resolve_request_id(i.request_id)?,
                         Operation::StartProcess {
                             recipe: ProcessRecipe::GitOpsV1,
                             cwd: i.cwd.unwrap_or_else(|| ".".into()),
@@ -343,11 +343,11 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                 "git_checkpoint",
                 "Create, list, or restore safe git workspace snapshots stored under refs/roxi-checkpoints/* without mutating git history or stash. Poll get_job_result.",
             )
-            .text("organization_id", "Organization UUID")
+            .optional_text("organization_id", "Optional organization UUID; defaults to authenticated organization")
             .text("project", "Project UUID or exact unique name")
-            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("machine", "Machine alias, display name, device UUID, id:<UUID>, or role:<role>; optional when project has one machine")
             .optional_text("workspace", "Granted workspace UUID or exact name")
-            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .optional_text("request_id", "Optional idempotency key (UUID or short string; auto-generated if omitted)")
             .optional_text("cwd", "Workspace-relative directory (default: '.')")
             .argument(
                 "action",
@@ -372,9 +372,9 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                         "create" => "checkpoint_create",
                         "list" => "checkpoint_list",
                         "restore" => "checkpoint_restore",
-                        _ => return Err(laravel::abort(422)),
+                        _ => return Err(laravel::abort_with(422, "invalid_process_parameters")),
                     };
-                    let actor = scope(&p, &i.organization_id)?;
+                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
                     let origin =
                         crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
                     create_project_intent::execute_with_origin(
@@ -382,10 +382,10 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                         &p.organization_id,
                         &i.project,
                         TargetSelector {
-                            machine: i.machine,
+                            machine: i.machine.unwrap_or_default(),
                             workspace: i.workspace,
                         },
-                        i.request_id,
+                        resolve_request_id(i.request_id)?,
                         Operation::StartProcess {
                             recipe: ProcessRecipe::GitOpsV1,
                             cwd: i.cwd.unwrap_or_else(|| ".".into()),
@@ -418,11 +418,11 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                 "patch_and_verify",
                 "Apply up to 16 revision-guarded edits and immediately run a structured verifier in one round-trip, optionally rolling back all edited files if verification fails. Requires local write and process approval. Poll get_job_result.",
             )
-            .text("organization_id", "Organization UUID")
+            .optional_text("organization_id", "Optional organization UUID; defaults to authenticated organization")
             .text("project", "Project UUID or exact unique name")
-            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("machine", "Machine alias, display name, device UUID, id:<UUID>, or role:<role>; optional when project has one machine")
             .optional_text("workspace", "Granted workspace UUID or exact name")
-            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .optional_text("request_id", "Optional idempotency key (UUID or short string; auto-generated if omitted)")
             .optional_text("cwd", "Workspace-relative directory for verification (default: '.')")
             .argument(
                 "edits",
@@ -468,7 +468,7 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .closed_world()
             .handle_with(|i: PatchVerifyInput| async move {
                 scoped("process.request", async |p| {
-                    let actor = scope(&p, &i.organization_id)?;
+                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
                     let origin =
                         crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
                     create_project_intent::execute_with_origin(
@@ -476,10 +476,10 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                         &p.organization_id,
                         &i.project,
                         TargetSelector {
-                            machine: i.machine,
+                            machine: i.machine.unwrap_or_default(),
                             workspace: i.workspace,
                         },
-                        i.request_id,
+                        resolve_request_id(i.request_id)?,
                         Operation::StartProcess {
                             recipe: ProcessRecipe::PatchVerifyV1,
                             cwd: i.cwd.unwrap_or_else(|| ".".into()),
@@ -511,11 +511,11 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                 "inspect_service",
                 "Inspect a host service's health, PID, memory usage, restart count, and recent error/journal logs (systemd on Linux, Service Control Manager + Event Log on Windows). Read-only. Poll get_job_result.",
             )
-            .text("organization_id", "Organization UUID")
+            .optional_text("organization_id", "Optional organization UUID; defaults to authenticated organization")
             .text("project", "Project UUID or exact unique name")
-            .text("machine", "Alias, role:<role>, or id:<UUID>")
+            .optional_text("machine", "Machine alias, display name, device UUID, id:<UUID>, or role:<role>; optional when project has one machine")
             .optional_text("workspace", "Granted workspace UUID or exact name")
-            .text("request_id", "Client-generated UUID; reuse only for identical request")
+            .optional_text("request_id", "Optional idempotency key (UUID or short string; auto-generated if omitted)")
             .text("service", "Service name (e.g. 'roxi-alpha-web.service' on Linux or 'Spooler' on Windows)")
             .argument(
                 "scope",
@@ -539,7 +539,7 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .closed_world()
             .handle_with(|i: ServiceInspectInput| async move {
                 scoped("process.request", async |p| {
-                    let actor = scope(&p, &i.organization_id)?;
+                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
                     let origin =
                         crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
                     create_project_intent::execute_with_origin(
@@ -547,10 +547,10 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
                         &p.organization_id,
                         &i.project,
                         TargetSelector {
-                            machine: i.machine,
+                            machine: i.machine.unwrap_or_default(),
                             workspace: i.workspace,
                         },
-                        i.request_id,
+                        resolve_request_id(i.request_id)?,
                         Operation::StartProcess {
                             recipe: ProcessRecipe::ServiceInspectV1,
                             cwd: ".".into(),
@@ -576,11 +576,11 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         );
     }
     ::mcp::register(::mcp::Tool::new("start_process","Submit a pending request for a reviewed workspace recipe (probe, JSON manifest validation or isolated executable/argv). Returns a pending job; only an explicitly enabled native test Runner with local consent can execute it. The executable recipe requires exact local image and argv approval; no host shell or stdin.")
-        .text("organization_id","Organization UUID")
+        .optional_text("organization_id","Optional organization UUID; defaults to authenticated organization")
         .text("project","Project UUID or exact unique name")
-        .text("machine","Alias, role:<role>, or id:<UUID>")
+        .optional_text("machine","Machine alias, display name, device UUID, id:<UUID>, or role:<role>; optional when project has one machine")
         .optional_text("workspace","Granted workspace UUID or exact name")
-        .text("request_id","Client-generated UUID; reuse only for identical request")
+        .optional_text("request_id","Optional idempotency key (UUID or short string; auto-generated if omitted)")
         .argument("recipe",json!({"type":"string","enum":recipes}),true)
         .text("cwd","Workspace-relative directory or '.'")
         .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":60000}),true)
@@ -591,23 +591,25 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).only_adds().idempotent().closed_world()
         .handle_with(|i:StartInput|async move{
             scoped("process.request",async |p|{
-                let actor=scope(&p,&i.organization_id)?;
+                let actor=scope_opt(&p,i.organization_id.as_deref())?;
+                let req_id=resolve_request_id(i.request_id)?;
+                let target=TargetSelector{machine:i.machine.unwrap_or_default(),workspace:i.workspace};
                 #[cfg(feature="local-mcp-oauth")]
                 if crate::mcp::local_oauth::enabled(){
                     let origin=crate::domains::identity::actions::local_mcp::process_origin(actor,&p.organization_id).await?;
                     return create_project_intent::execute_with_origin(actor,&p.organization_id,&i.project,
-                        TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
+                        target,req_id,
                         Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify,service_inspect:i.service_inspect},
                         Some(&origin)).await;
                 }
                 laravel::abort_unless(i.recipe==ProcessRecipe::WorkspaceProbeV1,403)?;
                 create_project_intent::execute(actor,&p.organization_id,&i.project,
-                    TargetSelector{machine:i.machine,workspace:i.workspace},i.request_id,
+                    target,req_id,
                     Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify,service_inspect:i.service_inspect}).await
             }).await
         }));
     ::mcp::register(::mcp::Tool::new("read_process_output", "Read a bounded UTF-8 page from your own observed process output or final receipt. Follow next_cursor on the same stream. A live or partial observed prefix does not prove process completion. No arbitrary terminal access.")
-        .text("organization_id", "Organization UUID")
+        .optional_text("organization_id", "Optional organization UUID; defaults to authenticated organization")
         .text("project_id", "Resolved project UUID")
         .text("job_id", "Process request UUID")
         .argument("stream", json!({"type":"string","enum":["stdout","stderr"]}), true)
@@ -616,16 +618,16 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).idempotent().closed_world()
         .handle_with(|i: OutputInput| async move {
             scoped("process.request", async |p| {
-                read_process_output::execute(scope(&p, &i.organization_id)?, &p.organization_id, &i.project_id,
+                read_process_output::execute(scope_opt(&p, i.organization_id.as_deref())?, &p.organization_id, &i.project_id,
                     &i.job_id, i.stream, i.cursor, i.max_bytes.unwrap_or(4096)).await
             }).await
         }));
     ::mcp::register(::mcp::Tool::new("list_processes","List at most 100 own process requests in a granted project. This is not a host process list.")
-        .text("organization_id","Organization UUID").text("project_id","Resolved project UUID")
+        .optional_text("organization_id","Optional organization UUID; defaults to authenticated organization").text("project_id","Resolved project UUID")
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).idempotent().closed_world()
         .handle_with(|i:ListInput|async move{
             scoped("process.request",async |p|{
-                Ok(json!({"requests":list_process_intents::execute(scope(&p,&i.organization_id)?,&p.organization_id,&i.project_id).await?,
+                Ok(json!({"requests":list_process_intents::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&i.project_id).await?,
                     "execution_enabled":false,"production_execution_enabled":false,"isolated_managed_pilot":read_pilot::local_process_interaction_enabled(),"isolated_executable_pilot":read_pilot::local_process_interaction_enabled(),"requires_local_approval":true}))
             }).await
         }));

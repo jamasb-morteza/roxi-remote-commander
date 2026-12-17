@@ -30,10 +30,28 @@ fn actor() -> Result<u64, String> {
     Ok(actor)
 }
 fn safe_error(e: laravel::Error) -> String {
+    let message = e.to_string();
     match e.status().as_u16() {
-        404 => "Project or target not found".into(),
+        404 => {
+            if message.contains("project_not_found") {
+                "Project not found or not authorized (project_not_found)".into()
+            } else {
+                "Project or target not found".into()
+            }
+        }
         409 => "Ambiguous project; use its stable ID".into(),
-        422 => "Invalid selector or discovery limit exceeded".into(),
+        422 => {
+            if message.contains("project_discovery_limit_choose_organization") {
+                "Project discovery limit exceeded (project_discovery_limit_choose_organization); pass organization_id."
+                    .into()
+            } else if message.contains("project_context_limit_exceeded") {
+                "Project context limit exceeded (project_context_limit_exceeded)".into()
+            } else if message.contains("invalid_project_selector") {
+                "Invalid project selector (invalid_project_selector)".into()
+            } else {
+                "Invalid selector parameters".into()
+            }
+        }
         _ => "Project context unavailable".into(),
     }
 }

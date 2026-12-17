@@ -71,14 +71,165 @@ pub(super) fn scope(p: &Principal, org: &str) -> laravel::Result<u64> {
     laravel::abort_unless(id.to_string() == p.organization_id, 404)?;
     u64::try_from(p.actor_id).map_err(|_| laravel::abort(401))
 }
+pub(super) fn scope_opt(p: &Principal, org: Option<&str>) -> laravel::Result<u64> {
+    match org.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(org) => scope(p, org),
+        None => u64::try_from(p.actor_id).map_err(|_| laravel::abort(401)),
+    }
+}
+pub(super) fn resolve_request_id(raw: Option<String>) -> laravel::Result<String> {
+    let Some(value) = raw else {
+        return Ok(uuid::Uuid::new_v4().to_string());
+    };
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(uuid::Uuid::new_v4().to_string());
+    }
+    if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+        return Err(laravel::abort_with(422, "invalid_request_id"));
+    }
+    if let Ok(parsed) = uuid::Uuid::parse_str(trimmed) {
+        if parsed.is_nil() {
+            return Err(laravel::abort_with(422, "invalid_request_id"));
+        }
+        return Ok(parsed.to_string());
+    }
+    // Deterministically map arbitrary client request keys (e.g. "req-roxi-brief-001")
+    // to a valid RFC 4122 UUID so retries remain strictly idempotent.
+    let digest =
+        crate::domains::devices::services::enrollment_crypto::digest_hex(&format!("roxi-mcp-request-id:v1:{trimmed}"));
+    let mut bytes = [0u8; 16];
+    for (i, slot) in bytes.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&digest[i * 2..i * 2 + 2], 16).map_err(|_| laravel::abort(500))?;
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(uuid::Uuid::from_bytes(bytes).to_string())
+}
 fn safe_error(e: laravel::Error) -> String {
+    let message = e.to_string();
     match e.status().as_u16() {
         401 | 403 => "MCP authorization denied".into(),
-        404 => "Project, job or target not found".into(),
-        409 => "Request conflict, ambiguous or unavailable target; use explicit stable IDs".into(),
-        422 => "Invalid input or discovery limit exceeded".into(),
+        404 => {
+            for (reason, text) in [
+                (
+                    "project_not_found",
+                    "Project not found or not authorized (project_not_found); call list_projects to see available projects.",
+                ),
+                (
+                    "machine_not_found",
+                    "Machine not found in project (machine_not_found); call get_project_context and pass a valid alias, display_name, or device_id (or omit machine when only one exists).",
+                ),
+                (
+                    "workspace_not_found",
+                    "Workspace not found on machine (workspace_not_found); call get_project_context to see granted workspace IDs/names.",
+                ),
+                (
+                    "write_permission_required",
+                    "Write permission is not granted on this workspace or machine environment is not development/testing (write_permission_required).",
+                ),
+                (
+                    "execute_permission_required",
+                    "Execute permission is not granted on this workspace or machine environment is not development/testing (execute_permission_required).",
+                ),
+            ] {
+                if message.contains(reason) {
+                    return text.into();
+                }
+            }
+            "Project, job or target not found".into()
+        }
+        409 => {
+            for (reason, text) in [
+                (
+                    "target_runner_offline",
+                    "Target machine runner is offline (target_runner_offline).",
+                ),
+                (
+                    "ambiguous_project_use_id",
+                    "Multiple projects match that name (ambiguous_project_use_id); pass project UUID.",
+                ),
+                (
+                    "ambiguous_machine_use_alias",
+                    "Multiple machines match (ambiguous_machine_use_alias); pass explicit machine alias or device_id.",
+                ),
+                (
+                    "ambiguous_workspace_use_id",
+                    "Multiple workspaces exist on this machine (ambiguous_workspace_use_id); pass explicit workspace UUID or name.",
+                ),
+                (
+                    "request_id_conflict",
+                    "request_id was already used for a different operation or workspace (request_id_conflict); omit request_id or use a fresh value.",
+                ),
+            ] {
+                if message.contains(reason) {
+                    return text.into();
+                }
+            }
+            "Request conflict, ambiguous or unavailable target; use explicit stable IDs".into()
+        }
+        422 => {
+            for (reason, text) in [
+                (
+                    "invalid_machine_selector",
+                    "Invalid machine selector (invalid_machine_selector); pass alias, display_name, device UUID, id:<UUID>, or role:<role>.",
+                ),
+                (
+                    "invalid_workspace_selector",
+                    "Invalid workspace selector (invalid_workspace_selector); pass granted workspace UUID or name.",
+                ),
+                (
+                    "invalid_project_selector",
+                    "Invalid project selector (invalid_project_selector); pass project UUID or exact name.",
+                ),
+                (
+                    "invalid_request_id",
+                    "Invalid request_id (invalid_request_id); omit it or pass a non-empty string up to 128 characters.",
+                ),
+                (
+                    "invalid_path",
+                    "Invalid relative path (invalid_path); use a workspace-relative path without '..' or leading '/'.",
+                ),
+                (
+                    "invalid_search_query",
+                    "Invalid search parameters (invalid_search_query); check query, search_type ('content'|'files'), file_pattern, and max_results (1-200).",
+                ),
+                (
+                    "invalid_revision",
+                    "Invalid expected_revision (invalid_revision); pass the 64-character lowercase SHA-256 revision from read_file or get_file_info.",
+                ),
+                (
+                    "invalid_edit_parameters",
+                    "Invalid edit parameters (invalid_edit_parameters); ensure old_text is non-empty, differs from new_text, and payload <= 16 KiB.",
+                ),
+                (
+                    "invalid_read_parameters",
+                    "Invalid read/list parameters (invalid_read_parameters); check depth, offset, length, or symbol bounds.",
+                ),
+                (
+                    "invalid_process_parameters",
+                    "Invalid process parameters (invalid_process_parameters); check recipe, cwd, runtime_ms, and output_limit_bytes.",
+                ),
+                (
+                    "operation_payload_too_large",
+                    "Operation payload exceeds 16 KiB limit (operation_payload_too_large).",
+                ),
+                (
+                    "project_discovery_limit_choose_organization",
+                    "Project discovery limit exceeded (project_discovery_limit_choose_organization); pass organization_id.",
+                ),
+                (
+                    "project_context_limit_exceeded",
+                    "Project context binding limit exceeded (project_context_limit_exceeded).",
+                ),
+            ] {
+                if message.contains(reason) {
+                    return text.into();
+                }
+            }
+            "Invalid input parameters".into()
+        }
         429 => {
-            let message = e.to_string();
             for reason in [
                 "request_quota_exhausted",
                 "pending_request_capacity_exceeded",
@@ -117,7 +268,7 @@ where
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
 }
 #[derive(Deserialize)]
@@ -128,11 +279,11 @@ struct ListInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     path: String,
     offset: Option<i64>,
     length: Option<u32>,
@@ -140,63 +291,63 @@ struct ReadInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListDirectoryInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     path: String,
     depth: Option<u8>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadMultipleInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     paths: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileInfoInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     path: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepoBriefInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     path: Option<String>,
     max_depth: Option<u8>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CodeOutlineInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     path: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadSymbolInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     path: String,
     symbol: String,
     include_doc: Option<bool>,
@@ -204,11 +355,11 @@ struct ReadSymbolInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SearchInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
-    machine: String,
+    machine: Option<String>,
     workspace: Option<String>,
-    request_id: String,
+    request_id: Option<String>,
     paths: Vec<String>,
     query: String,
     search_type: Option<String>,
@@ -220,14 +371,14 @@ struct SearchInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project_id: String,
     job_id: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct QueryOutputInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project_id: String,
     job_id: String,
     stream: Option<String>,
@@ -243,7 +394,7 @@ struct QueryOutputInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CompareMachinesInput {
-    organization_id: String,
+    organization_id: Option<String>,
     project: String,
     machines: Option<Vec<String>>,
     workspace: Option<String>,
@@ -257,28 +408,43 @@ fn base(name: &str, description: &str) -> ::mcp::Tool {
 }
 fn context_base(name: &str, description: &str) -> ::mcp::Tool {
     base(name, description)
-        .text("organization_id", "Organization UUID from list_projects")
+        .optional_text(
+            "organization_id",
+            "Optional organization UUID; defaults to the authenticated organization",
+        )
         .text("project", "Project UUID or exact unique name")
         .requires("projects.read")
         .meta(crate::mcp::oauth_http::tool_metadata("projects.read"))
 }
 fn submit_base(name: &str, description: &str) -> ::mcp::Tool {
     base(name, description)
-        .text("organization_id", "Organization UUID")
+        .optional_text(
+            "organization_id",
+            "Optional organization UUID; defaults to the authenticated organization",
+        )
         .text("project", "Project UUID or exact unique name")
-        .text("machine", "Alias, role:<role>, or id:<UUID>")
+        .optional_text(
+            "machine",
+            "Machine alias, display name, device UUID, id:<UUID>, or role:<role>; optional when project has one machine",
+        )
         .optional_text(
             "workspace",
             "Granted workspace UUID or exact name; optional only if unique",
         )
-        .text("request_id", "Client-generated UUID; reuse on retry")
+        .optional_text(
+            "request_id",
+            "Optional idempotency key (UUID or short string; auto-generated if omitted; reuse on retry)",
+        )
         .requires("jobs.submit")
         .meta(crate::mcp::oauth_http::tool_metadata("jobs.submit"))
         .only_adds()
 }
 fn job_base(name: &str, description: &str) -> ::mcp::Tool {
     base(name, description)
-        .text("organization_id", "Organization UUID from submission")
+        .optional_text(
+            "organization_id",
+            "Optional organization UUID; defaults to the authenticated organization",
+        )
         .text("project_id", "Resolved project UUID")
         .text("job_id", "Job UUID from submission")
 }
@@ -309,7 +475,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .meta(crate::mcp::oauth_http::tool_metadata("projects.read"))
         .handle_with(|i: ListInput| async move {
             scoped("projects.read", async |p| {
-                let actor = scope(&p, i.organization_id.as_deref().unwrap_or(&p.organization_id))?;
+                let actor = scope_opt(&p, i.organization_id.as_deref())?;
                 Ok(json!({"projects":project_context::list(actor,Some(&p.organization_id)).await?}))
             })
             .await
@@ -325,7 +491,12 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         ::mcp::register(
             context_base(name, description).handle_with(|i: ContextInput| async move {
                 scoped("projects.read", async |p| {
-                    project_context::get(scope(&p, &i.organization_id)?, &p.organization_id, &i.project).await
+                    project_context::get(
+                        scope_opt(&p, i.organization_id.as_deref())?,
+                        &p.organization_id,
+                        &i.project,
+                    )
+                    .await
                 })
                 .await
             }),
@@ -345,14 +516,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: ListDirectoryInput| async move {
             scoped("jobs.submit", async |p| {
                 create_project_intent::execute(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project,
                     TargetSelector {
-                        machine: i.machine,
+                        machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
                     },
-                    i.request_id,
+                    resolve_request_id(i.request_id)?,
                     Operation::ListDirectory {
                         path: i.path,
                         depth: i.depth,
@@ -382,14 +553,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: ReadInput| async move {
             scoped("jobs.submit", async |p| {
                 create_project_intent::execute(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project,
                     TargetSelector {
-                        machine: i.machine,
+                        machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
                     },
-                    i.request_id,
+                    resolve_request_id(i.request_id)?,
                     Operation::ReadFile {
                         path: i.path,
                         offset: i.offset,
@@ -414,14 +585,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: ReadMultipleInput| async move {
             scoped("jobs.submit", async |p| {
                 create_project_intent::execute(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project,
                     TargetSelector {
-                        machine: i.machine,
+                        machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
                     },
-                    i.request_id,
+                    resolve_request_id(i.request_id)?,
                     Operation::ReadMultipleFiles { paths: i.paths },
                 )
                 .await
@@ -438,14 +609,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: FileInfoInput| async move {
             scoped("jobs.submit", async |p| {
                 create_project_intent::execute(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project,
                     TargetSelector {
-                        machine: i.machine,
+                        machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
                     },
-                    i.request_id,
+                    resolve_request_id(i.request_id)?,
                     Operation::GetFileInfo { path: i.path },
                 )
                 .await
@@ -467,14 +638,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: RepoBriefInput| async move {
             scoped("jobs.submit", async |p| {
                 create_project_intent::execute(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project,
                     TargetSelector {
-                        machine: i.machine,
+                        machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
                     },
-                    i.request_id,
+                    resolve_request_id(i.request_id)?,
                     Operation::GetRepoBrief {
                         path: i.path.unwrap_or_else(|| ".".into()),
                         max_depth: i.max_depth,
@@ -494,14 +665,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: CodeOutlineInput| async move {
             scoped("jobs.submit", async |p| {
                 create_project_intent::execute(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project,
                     TargetSelector {
-                        machine: i.machine,
+                        machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
                     },
-                    i.request_id,
+                    resolve_request_id(i.request_id)?,
                     Operation::GetCodeOutline { path: i.path },
                 )
                 .await
@@ -524,14 +695,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: ReadSymbolInput| async move {
             scoped("jobs.submit", async |p| {
                 create_project_intent::execute(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project,
                     TargetSelector {
-                        machine: i.machine,
+                        machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
                     },
-                    i.request_id,
+                    resolve_request_id(i.request_id)?,
                     Operation::ReadSymbol {
                         path: i.path,
                         symbol: i.symbol,
@@ -546,7 +717,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "start_search",
-            "Submit bounded recursive file or content search in relative paths (files or directories, including '.'). Supports search_type ('content'|'files'), ignore_case, file_pattern globs, max_results, and offset pagination. Local Runner consent required. Poll get_job_result.",
+            "Submit bounded recursive file or content search in relative paths (files or directories, including '.'). Use search_type='files' to find/list files by name/glob (e.g. '*' or '*.rs'), or search_type='content' (default) to search text inside files. Local Runner consent required. Poll get_job_result.",
         )
         .argument(
             "paths",
@@ -581,14 +752,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: SearchInput| async move {
             scoped("jobs.submit", async |p| {
                 create_project_intent::execute(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project,
                     TargetSelector {
-                        machine: i.machine,
+                        machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
                     },
-                    i.request_id,
+                    resolve_request_id(i.request_id)?,
                     Operation::SearchFiles {
                         paths: i.paths,
                         query: i.query,
@@ -614,7 +785,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: JobInput| async move {
             scoped("jobs.read", async |p| {
                 get_project_job::status(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project_id,
                     &i.job_id,
@@ -638,7 +809,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                         process.actor_id == p.actor_id && process.organization_id == p.organization_id
                     });
                 get_project_job::mcp_result(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project_id,
                     &i.job_id,
@@ -659,7 +830,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .writes()
         .handle_with(|i: JobInput| async move {
             scoped("jobs.cancel", async |p| {
-                let actor = scope(&p, &i.organization_id)?;
+                let actor = scope_opt(&p, i.organization_id.as_deref())?;
                 get_project_job::status(actor, &p.organization_id, &i.project_id, &i.job_id).await?;
                 cancel_intent::execute(actor, &p.organization_id, &i.project_id, &i.job_id).await?;
                 get_project_job::status(actor, &p.organization_id, &i.project_id, &i.job_id).await
@@ -725,7 +896,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                         process.actor_id == p.actor_id && process.organization_id == p.organization_id
                     });
                 crate::domains::jobs::actions::query_output::execute(
-                    scope(&p, &i.organization_id)?,
+                    scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
                     &i.project_id,
                     &i.job_id,
@@ -750,9 +921,12 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         base(
             "compare_machines",
-            "Compare repository state (git branch/commit/stack) or a specific file's revision/size across multiple machines. Pass request_id (+ optional machines) to fan out in one call, then pass job_ids to collect & diff.",
+            "Compare repository state (git branch/commit/stack) or a specific file's revision/size across multiple machines. Omit job_ids to fan out in one call, then pass job_ids to collect & diff.",
         )
-        .text("organization_id", "Organization UUID")
+        .optional_text(
+            "organization_id",
+            "Optional organization UUID; defaults to the authenticated organization",
+        )
         .text("project", "Project UUID or exact unique name")
         .argument(
             "machines",
@@ -760,7 +934,10 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .optional_text("workspace", "Optional workspace UUID or exact name")
-        .optional_text("request_id", "Client UUID for fan-out submission phase")
+        .optional_text(
+            "request_id",
+            "Optional idempotency key for fan-out phase (UUID or short string; auto-generated if omitted)",
+        )
         .argument(
             "kind",
             json!({"type":"string","enum":["repo_brief","file_info"],"description":"Comparison kind (default: 'repo_brief')"}),
@@ -776,7 +953,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .meta(crate::mcp::oauth_http::tool_metadata("jobs.submit"))
         .handle_with(|i: CompareMachinesInput| async move {
             scoped("jobs.submit", async |p| {
-                let actor = scope(&p, &i.organization_id)?;
+                let actor = scope_opt(&p, i.organization_id.as_deref())?;
                 if let Some(job_ids) = i.job_ids {
                     let project_id = if uuid::Uuid::parse_str(&i.project).is_ok() {
                         i.project
@@ -795,7 +972,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                     .await?;
                     serde_json::to_value(res).map_err(|_| laravel::abort(500))
                 } else {
-                    let req_id = i.request_id.ok_or_else(|| laravel::abort(422))?;
+                    let req_id = resolve_request_id(i.request_id)?;
                     let kind = i.kind.unwrap_or_else(|| "repo_brief".into());
                     let res = crate::domains::jobs::actions::compare_machines::fanout(
                         actor,

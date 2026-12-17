@@ -139,6 +139,74 @@ impl Operation {
                 | Self::ListDirectory { .. }
         )
     }
+    pub fn normalize(&mut self) {
+        fn clean_rel(path: &str, allow_dot: bool) -> String {
+            if path.starts_with('/') {
+                return path.to_string();
+            }
+            let mut s = path;
+            while let Some(rest) = s.strip_prefix("./") {
+                s = rest;
+            }
+            if s.len() > 1 {
+                s = s.trim_end_matches('/');
+            }
+            if s.is_empty() && path.starts_with("./") && allow_dot {
+                return ".".to_string();
+            }
+            s.to_string()
+        }
+        match self {
+            Self::StartProcess {
+                cwd,
+                git_ops,
+                patch_verify,
+                ..
+            } => {
+                *cwd = clean_rel(cwd, true);
+                if let Some(ops) = git_ops
+                    && let Some(path) = ops.path.as_mut()
+                {
+                    *path = clean_rel(path, true);
+                }
+                if let Some(pv) = patch_verify {
+                    for edit in &mut pv.edits {
+                        edit.path = clean_rel(&edit.path, false);
+                    }
+                }
+            }
+            Self::ListDirectory { path, .. } | Self::GetFileInfo { path } | Self::GetRepoBrief { path, .. } => {
+                *path = clean_rel(path, true);
+            }
+            Self::CreateDirectory { path, .. }
+            | Self::ReadFile { path, .. }
+            | Self::GetCodeOutline { path }
+            | Self::ReadSymbol { path, .. }
+            | Self::WriteFile { path, .. }
+            | Self::EditFile { path, .. } => {
+                *path = clean_rel(path, false);
+            }
+            Self::Move { path, destination } => {
+                *path = clean_rel(path, false);
+                *destination = clean_rel(destination, false);
+            }
+            Self::ReadMultipleFiles { paths } => {
+                for p in paths {
+                    *p = clean_rel(p, false);
+                }
+            }
+            Self::SearchFiles { paths, .. } => {
+                for p in paths {
+                    *p = clean_rel(p, true);
+                }
+            }
+            Self::ApplyBatchEdits { edits } => {
+                for edit in edits {
+                    edit.path = clean_rel(&edit.path, false);
+                }
+            }
+        }
+    }
     pub fn validate(&self) -> laravel::Result<()> {
         let valid = |p: &str| {
             !p.is_empty()
@@ -149,6 +217,13 @@ impl Operation {
         let revision = |r: &str| r.len() == 64 && r.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'));
         let directory_path =
             |p: &str| valid(p) && p.split('/').all(|c| c.len() <= 255 && !c.starts_with(".roxi-edit-"));
+        let ensure = |cond: bool, code: &'static str| -> laravel::Result<()> {
+            if cond {
+                Ok(())
+            } else {
+                Err(laravel::abort_with(422, code))
+            }
+        };
         match self {
             Self::StartProcess {
                 recipe,
@@ -163,7 +238,7 @@ impl Operation {
                 service_inspect,
             } => {
                 if *recipe == super::process::ProcessRecipe::WorkspaceExecutableV1 {
-                    return laravel::abort_unless(
+                    return ensure(
                         shell_command.is_none()
                             && verify.is_none()
                             && git_ops.is_none()
@@ -174,11 +249,11 @@ impl Operation {
                             && runtime_ms % 1000 == 0
                             && (1..=super::process::EXECUTABLE_OUTPUT_BYTES).contains(output_limit_bytes)
                             && executable.as_ref().is_some_and(super::process::ExecutableSpec::valid),
-                        422,
+                        "invalid_process_parameters",
                     );
                 }
                 if *recipe == super::process::ProcessRecipe::OwnerShellV1 {
-                    return laravel::abort_unless(
+                    return ensure(
                         executable.is_none()
                             && verify.is_none()
                             && git_ops.is_none()
@@ -190,11 +265,11 @@ impl Operation {
                             && shell_command
                                 .as_deref()
                                 .is_some_and(super::process::valid_shell_command),
-                        422,
+                        "invalid_process_parameters",
                     );
                 }
                 if *recipe == super::process::ProcessRecipe::VerifyV1 {
-                    return laravel::abort_unless(
+                    return ensure(
                         executable.is_none()
                             && shell_command.is_none()
                             && git_ops.is_none()
@@ -204,11 +279,11 @@ impl Operation {
                             && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
                             && verify.as_ref().is_some_and(super::process::VerifySpec::valid),
-                        422,
+                        "invalid_process_parameters",
                     );
                 }
                 if *recipe == super::process::ProcessRecipe::GitOpsV1 {
-                    return laravel::abort_unless(
+                    return ensure(
                         executable.is_none()
                             && shell_command.is_none()
                             && verify.is_none()
@@ -218,11 +293,11 @@ impl Operation {
                             && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
                             && git_ops.as_ref().is_some_and(super::process::GitOpsSpec::valid),
-                        422,
+                        "invalid_process_parameters",
                     );
                 }
                 if *recipe == super::process::ProcessRecipe::PatchVerifyV1 {
-                    return laravel::abort_unless(
+                    return ensure(
                         executable.is_none()
                             && shell_command.is_none()
                             && verify.is_none()
@@ -234,11 +309,11 @@ impl Operation {
                             && patch_verify
                                 .as_ref()
                                 .is_some_and(super::process::PatchVerifySpec::valid),
-                        422,
+                        "invalid_process_parameters",
                     );
                 }
                 if *recipe == super::process::ProcessRecipe::ServiceInspectV1 {
-                    return laravel::abort_unless(
+                    return ensure(
                         executable.is_none()
                             && shell_command.is_none()
                             && verify.is_none()
@@ -250,106 +325,124 @@ impl Operation {
                             && service_inspect
                                 .as_ref()
                                 .is_some_and(super::process::ServiceInspectSpec::valid),
-                        422,
+                        "invalid_process_parameters",
                     );
                 }
-                laravel::abort_unless(
+                ensure(
                     executable.is_none()
                         && shell_command.is_none()
                         && verify.is_none()
                         && git_ops.is_none()
                         && patch_verify.is_none()
                         && service_inspect.is_none(),
-                    422,
+                    "invalid_process_parameters",
                 )?;
-                super::process::validate_request(cwd, *runtime_ms, *output_limit_bytes)?;
-                laravel::abort_unless(
+                super::process::validate_request(cwd, *runtime_ms, *output_limit_bytes)
+                    .map_err(|_| laravel::abort_with(422, "invalid_process_parameters"))?;
+                ensure(
                     *recipe != super::process::ProcessRecipe::WorkspaceManifestCheckV1
                         || *output_limit_bytes >= super::process::MANIFEST_REPORT_BYTES as u32,
-                    422,
+                    "invalid_process_parameters",
                 )
             }
-            Self::ListDirectory { path, depth } => laravel::abort_unless(
-                (path == "." || directory_path(path)) && depth.is_none_or(|d| (1..=4).contains(&d)),
-                422,
-            ),
-            Self::CreateDirectory { path, recursive: _ } => laravel::abort_unless(directory_path(path), 422),
-            Self::Move { path, destination } => laravel::abort_unless(
+            Self::ListDirectory { path, depth } => {
+                ensure(path == "." || directory_path(path), "invalid_path")?;
+                ensure(depth.is_none_or(|d| (1..=4).contains(&d)), "invalid_read_parameters")
+            }
+            Self::CreateDirectory { path, recursive: _ } => ensure(directory_path(path), "invalid_path"),
+            Self::Move { path, destination } => ensure(
                 directory_path(path)
                     && directory_path(destination)
                     && path != destination
                     && !destination
                         .strip_prefix(path)
                         .is_some_and(|suffix| suffix.starts_with('/')),
-                422,
+                "invalid_path",
             ),
             Self::WriteFile {
                 path,
                 expected_revision,
                 content,
                 mode,
-            } => laravel::abort_unless(
-                valid(path)
-                    && expected_revision.as_deref().is_none_or(revision)
-                    && content.len() <= 16384
-                    && mode.as_deref().is_none_or(|m| matches!(m, "rewrite" | "append"))
-                    && (mode.as_deref() != Some("append") || expected_revision.is_some()),
-                422,
-            ),
+            } => {
+                ensure(valid(path), "invalid_path")?;
+                ensure(expected_revision.as_deref().is_none_or(revision), "invalid_revision")?;
+                ensure(
+                    content.len() <= 16384
+                        && mode.as_deref().is_none_or(|m| matches!(m, "rewrite" | "append"))
+                        && (mode.as_deref() != Some("append") || expected_revision.is_some()),
+                    "invalid_edit_parameters",
+                )
+            }
             Self::EditFile {
                 path,
                 expected_revision,
                 old_text,
                 new_text,
                 expected_replacements,
-            } => laravel::abort_unless(
-                valid(path)
-                    && revision(expected_revision)
-                    && !old_text.is_empty()
-                    && old_text != new_text
-                    && old_text.len() <= 16384
-                    && new_text.len() <= 16384
-                    && expected_replacements.is_none_or(|n| (1..=100).contains(&n)),
-                422,
-            ),
-            Self::ApplyBatchEdits { edits } => laravel::abort_unless(
-                !edits.is_empty()
-                    && edits.len() <= 16
-                    && edits.iter().all(|e| {
-                        valid(&e.path)
-                            && revision(&e.expected_revision)
-                            && !e.old_text.is_empty()
+            } => {
+                ensure(valid(path), "invalid_path")?;
+                ensure(revision(expected_revision), "invalid_revision")?;
+                ensure(
+                    !old_text.is_empty()
+                        && old_text != new_text
+                        && old_text.len() <= 16384
+                        && new_text.len() <= 16384
+                        && expected_replacements.is_none_or(|n| (1..=100).contains(&n)),
+                    "invalid_edit_parameters",
+                )
+            }
+            Self::ApplyBatchEdits { edits } => {
+                ensure(!edits.is_empty() && edits.len() <= 16, "invalid_edit_parameters")?;
+                for e in edits {
+                    ensure(valid(&e.path), "invalid_path")?;
+                    ensure(revision(&e.expected_revision), "invalid_revision")?;
+                    ensure(
+                        !e.old_text.is_empty()
                             && e.old_text != e.new_text
                             && e.old_text.len() <= 16384
                             && e.new_text.len() <= 16384
-                            && e.expected_replacements.is_none_or(|n| (1..=100).contains(&n))
-                    }),
-                422,
-            ),
-            Self::ReadFile { path, offset, length } => laravel::abort_unless(
-                valid(path)
-                    && offset.is_none_or(|v| (-100_000..=1_000_000).contains(&v))
-                    && length.is_none_or(|v| (1..=10_000).contains(&v)),
-                422,
-            ),
-            Self::ReadMultipleFiles { paths } => laravel::abort_unless(
-                !paths.is_empty() && paths.len() <= 16 && paths.iter().all(|p| valid(p)),
-                422,
-            ),
-            Self::GetFileInfo { path } => laravel::abort_unless(path == "." || directory_path(path), 422),
-            Self::GetRepoBrief { path, max_depth } => laravel::abort_unless(
-                (path == "." || directory_path(path)) && max_depth.is_none_or(|d| (1..=3).contains(&d)),
-                422,
-            ),
-            Self::GetCodeOutline { path } => laravel::abort_unless(valid(path), 422),
+                            && e.expected_replacements.is_none_or(|n| (1..=100).contains(&n)),
+                        "invalid_edit_parameters",
+                    )?;
+                }
+                Ok(())
+            }
+            Self::ReadFile { path, offset, length } => {
+                ensure(valid(path), "invalid_path")?;
+                ensure(
+                    offset.is_none_or(|v| (-100_000..=1_000_000).contains(&v))
+                        && length.is_none_or(|v| (1..=10_000).contains(&v)),
+                    "invalid_read_parameters",
+                )
+            }
+            Self::ReadMultipleFiles { paths } => {
+                ensure(!paths.is_empty() && paths.len() <= 16, "invalid_read_parameters")?;
+                for p in paths {
+                    ensure(valid(p), "invalid_path")?;
+                }
+                Ok(())
+            }
+            Self::GetFileInfo { path } => ensure(path == "." || directory_path(path), "invalid_path"),
+            Self::GetRepoBrief { path, max_depth } => {
+                ensure(path == "." || directory_path(path), "invalid_path")?;
+                ensure(
+                    max_depth.is_none_or(|d| (1..=3).contains(&d)),
+                    "invalid_read_parameters",
+                )
+            }
+            Self::GetCodeOutline { path } => ensure(valid(path), "invalid_path"),
             Self::ReadSymbol {
                 path,
                 symbol,
                 include_doc: _,
-            } => laravel::abort_unless(
-                valid(path) && !symbol.is_empty() && symbol.len() <= 160 && !symbol.chars().any(char::is_control),
-                422,
-            ),
+            } => {
+                ensure(valid(path), "invalid_path")?;
+                ensure(
+                    !symbol.is_empty() && symbol.len() <= 160 && !symbol.chars().any(char::is_control),
+                    "invalid_read_parameters",
+                )
+            }
             Self::SearchFiles {
                 paths,
                 query,
@@ -358,21 +451,24 @@ impl Operation {
                 file_pattern,
                 max_results,
                 offset,
-            } => laravel::abort_unless(
-                !paths.is_empty()
-                    && paths.len() <= 32
-                    && paths.iter().all(|p| p == "." || valid(p))
-                    && !query.is_empty()
-                    && query.len() <= 256
-                    && !query.chars().any(char::is_control)
-                    && search_type.as_deref().is_none_or(|t| matches!(t, "content" | "files"))
-                    && file_pattern
-                        .as_deref()
-                        .is_none_or(|pat| !pat.is_empty() && pat.len() <= 256 && !pat.chars().any(char::is_control))
-                    && max_results.is_none_or(|n| (1..=200).contains(&n))
-                    && offset.is_none_or(|n| n <= 10_000),
-                422,
-            ),
+            } => {
+                ensure(!paths.is_empty() && paths.len() <= 32, "invalid_path")?;
+                for p in paths {
+                    ensure(p == "." || valid(p), "invalid_path")?;
+                }
+                ensure(
+                    !query.is_empty()
+                        && query.len() <= 256
+                        && !query.chars().any(char::is_control)
+                        && search_type.as_deref().is_none_or(|t| matches!(t, "content" | "files"))
+                        && file_pattern.as_deref().is_none_or(|pat| {
+                            !pat.is_empty() && pat.len() <= 256 && !pat.chars().any(char::is_control)
+                        })
+                        && max_results.is_none_or(|n| (1..=200).contains(&n))
+                        && offset.is_none_or(|n| n <= 10_000),
+                    "invalid_search_query",
+                )
+            }
         }
     }
 }

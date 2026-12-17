@@ -448,6 +448,116 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
     let job = body["result"]["structuredContent"]["intent"]["id"].as_str().unwrap();
     let replay = app.post(PATH).header("authorization", good).json(&input).await;
     assert_eq!(replay.json()["result"]["structuredContent"]["intent"]["id"], job);
+
+    // Priority 1 & 2 MCP ergonomics: optional organization_id, optional machine (auto-picked when unique),
+    // raw device UUID in machine, deterministic non-UUID request_id, ./ path normalization, and granular errors.
+    let ctx_no_org = tool("get_project_context", json!({"project": pa}));
+    let ctx_res = app.post(PATH).header("authorization", good).json(&ctx_no_org).await;
+    ctx_res.assert_ok();
+    let device_uuid = ctx_res.json()["result"]["structuredContent"]["machines"][0]["device_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let ergonomic_req = tool(
+        "read_file",
+        json!({"project": pa, "machine": device_uuid, "request_id": "req-roxi-brief-001", "path": "./README.md"}),
+    );
+    let erg_first = app.post(PATH).header("authorization", good).json(&ergonomic_req).await;
+    erg_first.assert_ok();
+    let erg_body = erg_first.json();
+    assert_eq!(
+        erg_body["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+        "{erg_body}"
+    );
+    let erg_job = erg_body["result"]["structuredContent"]["intent"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // Same non-UUID request_id replays idempotently.
+    let erg_replay = app.post(PATH).header("authorization", good).json(&ergonomic_req).await;
+    assert_eq!(
+        erg_replay.json()["result"]["structuredContent"]["intent"]["id"],
+        erg_job
+    );
+    // Reusing the same non-UUID request_id with a different operation yields explicit request_id_conflict.
+    let erg_conflict = app
+        .post(PATH)
+        .header("authorization", good)
+        .json(&tool(
+            "read_file",
+            json!({"project": pa, "request_id": "req-roxi-brief-001", "path": "Cargo.toml"}),
+        ))
+        .await
+        .json();
+    assert_eq!(erg_conflict["result"]["isError"], true, "{erg_conflict}");
+    assert!(
+        erg_conflict["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("request_id_conflict"),
+        "{erg_conflict}"
+    );
+    // Omitting organization_id, machine, and request_id succeeds when project has a single machine.
+    let minimal_req = app
+        .post(PATH)
+        .header("authorization", good)
+        .json(&tool("read_file", json!({"project": pa, "path": "./README.md"})))
+        .await;
+    minimal_req.assert_ok();
+    let minimal_body = minimal_req.json();
+    assert_eq!(
+        minimal_body["result"]["structuredContent"]["intent"]["state"], "pending_approval",
+        "{minimal_body}"
+    );
+    // Granular error codes replace the generic "discovery limit exceeded" message.
+    let bad_path = app
+        .post(PATH)
+        .header("authorization", good)
+        .json(&tool("read_file", json!({"project": pa, "path": "../etc/passwd"})))
+        .await
+        .json();
+    assert_eq!(bad_path["result"]["isError"], true, "{bad_path}");
+    let bad_path_msg = bad_path["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(bad_path_msg.contains("invalid_path"), "{bad_path}");
+    assert!(!bad_path_msg.contains("discovery limit"), "{bad_path}");
+
+    let bad_machine = app
+        .post(PATH)
+        .header("authorization", good)
+        .json(&tool(
+            "read_file",
+            json!({"project": pa, "machine": "id:not-a-uuid", "path": "README.md"}),
+        ))
+        .await
+        .json();
+    assert_eq!(bad_machine["result"]["isError"], true, "{bad_machine}");
+    assert!(
+        bad_machine["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("invalid_machine_selector"),
+        "{bad_machine}"
+    );
+
+    let missing_machine = app
+        .post(PATH)
+        .header("authorization", good)
+        .json(&tool(
+            "read_file",
+            json!({"project": pa, "machine": "nonexistent-host", "path": "README.md"}),
+        ))
+        .await
+        .json();
+    assert_eq!(missing_machine["result"]["isError"], true, "{missing_machine}");
+    assert!(
+        missing_machine["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("machine_not_found"),
+        "{missing_machine}"
+    );
+
     let status = tool(
         "get_job_result",
         json!({"organization_id":org_a,"project_id":pa,"job_id":job}),
@@ -471,7 +581,7 @@ async fn oauth_resource_server_checks_tls_token_claims_and_local_account_scope(
         app::domains::quota::actions::request_quota::own_usage(alice.id, &org_a)
             .await?
             .used,
-        quota + 1
+        quota + 3
     );
     if let Some(material) = wire_material.as_ref() {
         let before = app::domains::quota::actions::request_quota::own_usage(alice.id, &org_a)
