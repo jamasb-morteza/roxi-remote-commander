@@ -107,7 +107,10 @@ fn base(name: &str, description: &str) -> ::mcp::Tool {
             "Optional idempotency key (UUID or short string; auto-generated if omitted; reuse only for identical operation)",
         )
         .argument("wait_ms", wait_ms_schema(), false)
-        .text("path", "Relative path in the granted workspace")
+        .optional_text(
+            "path",
+            "Required relative path in the granted workspace (aliases: file_path, filePath)",
+        )
         .requires("files.write")
         .meta(crate::mcp::oauth_http::tool_metadata("files.write"))
         .destructive()
@@ -159,8 +162,8 @@ pub(super) fn register_tools() {
         }));
     ::mcp::register(base("edit_file","Apply a surgical exact literal edit to a file (similar to edit_block). expected_revision is optional (defaults to CAS on current file revision). Returns surrounding context snippet on success and character-level diff on mismatch. Waits briefly for inline completion when runner is online.")
         .optional_text("expected_revision","Optional lowercase SHA-256 of existing file for strict optimistic locking")
-        .text("old_text","Exact literal text to replace (aliases: old_string)")
-        .text("new_text","Replacement UTF-8 text (aliases: new_string)")
+        .optional_text("old_text","Required exact literal text to replace (aliases: old_string, oldString)")
+        .optional_text("new_text","Required replacement UTF-8 text (aliases: new_string, newString)")
         .argument("expected_replacements",serde_json::json!({"type":"integer","minimum":1,"maximum":100,"description":"Optional exact number of occurrences to replace (default: 1)"}),false)
         .handle_with(|i:EditInput|async move{
             scoped_submit("files.write",i.wait_ms,async |p|{

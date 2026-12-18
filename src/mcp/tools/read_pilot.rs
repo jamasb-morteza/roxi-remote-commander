@@ -708,7 +708,10 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "list_directory",
             "Submit a bounded directory listing; root is '.'. Optional depth (1-4) enables recursive listing. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
-        .text("path", "Relative directory path or '.' for workspace root")
+        .optional_text(
+            "path",
+            "Required relative directory path or '.' for workspace root (aliases: file_path, filePath)",
+        )
         .argument(
             "depth",
             json!({"type":"integer","minimum":1,"maximum":4,"description":"Optional recursion depth (1 = direct children only, up to 4)"}),
@@ -741,7 +744,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "read_file",
             "Submit bounded file read with optional line range or negative tail offset. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
-        .text("path", "Relative file path")
+        .optional_text("path", "Required relative file path (aliases: file_path, filePath)")
         .argument(
             "offset",
             json!({"type":"integer","minimum":-100000,"maximum":1000000,"description":"Optional 0-based start line, or negative value to read last N lines (tail)"}),
@@ -809,7 +812,10 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "get_file_info",
             "Submit a bounded metadata lookup for a relative file or directory (size, permissions, timestamps, UTF-8 line count, and SHA-256 revision). Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
-        .text("path", "Relative file or directory path, or '.' for workspace root")
+        .optional_text(
+            "path",
+            "Required relative file or directory path, or '.' for workspace root (aliases: file_path, filePath)",
+        )
         .handle_with(|i: FileInfoInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 let project = i.project.unwrap_or_default();
@@ -867,7 +873,10 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "get_code_outline",
             "Submit a structural symbol outline for a source file (Rust, TypeScript/JS, Python, Go, PHP) returning symbol names, kinds, signatures, and 1-based line ranges without reading the full file body. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
-        .text("path", "Relative source file path")
+        .optional_text(
+            "path",
+            "Required relative source file path (aliases: file_path, filePath)",
+        )
         .handle_with(|i: CodeOutlineInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 let project = i.project.unwrap_or_default();
@@ -892,7 +901,10 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "read_symbol",
             "Submit a targeted read of a single named symbol (function, struct, class, method, trait, interface, type) from a source file along with its line range and file SHA-256 revision. Saves up to 90% tokens compared to read_file. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
-        .text("path", "Relative source file path")
+        .optional_text(
+            "path",
+            "Required relative source file path (aliases: file_path, filePath)",
+        )
         .text("symbol", "Exact symbol name (or Parent::method / Parent.method)")
         .argument(
             "include_doc",
@@ -932,7 +944,10 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,"description":"Relative file or directory paths ('.' for workspace root)"}),
             true,
         )
-        .text("query", "Search query (content substring or filename substring/glob; alias: pattern)")
+        .optional_text(
+            "query",
+            "Required search query (content substring or filename substring/glob; alias: pattern)",
+        )
         .argument(
             "search_type",
             json!({"type":"string","enum":["content","files"],"description":"'content' (default) searches file text; 'files' finds files/directories by name"}),
