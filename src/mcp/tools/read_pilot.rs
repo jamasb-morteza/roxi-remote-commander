@@ -77,13 +77,21 @@ pub(super) fn scope_opt(p: &Principal, org: Option<&str>) -> laravel::Result<u64
         None => u64::try_from(p.actor_id).map_err(|_| laravel::abort(401)),
     }
 }
+fn random_uuid_v4() -> laravel::Result<String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = [0u8; 16];
+    SystemRandom::new().fill(&mut bytes).map_err(|_| laravel::abort(500))?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Ok(uuid::Uuid::from_bytes(bytes).to_string())
+}
 pub(super) fn resolve_request_id(raw: Option<String>) -> laravel::Result<String> {
     let Some(value) = raw else {
-        return Ok(uuid::Uuid::new_v4().to_string());
+        return random_uuid_v4();
     };
     let trimmed = value.trim();
     if trimmed.is_empty() {
-        return Ok(uuid::Uuid::new_v4().to_string());
+        return random_uuid_v4();
     }
     if trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
         return Err(laravel::abort_with(422, "invalid_request_id"));

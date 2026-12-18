@@ -2,7 +2,7 @@ use crate::domains::{
     connections::{actions::session_liveness, dto::session::SessionIdentity},
     projects::{dto::context::*, policies::project::validate_id},
 };
-use laravel::{db, prelude::*};
+use laravel::db;
 use std::collections::BTreeMap;
 
 const MAX_PROJECTS: usize = 200;
