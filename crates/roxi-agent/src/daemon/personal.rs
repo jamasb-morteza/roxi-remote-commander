@@ -406,6 +406,8 @@ async fn execute_mutation(
 
     let root = local_root.to_path_buf();
     let op = offer.operation.clone();
+    let diag_root = root.clone();
+    let diag_op = op.clone();
     let outcome = tokio::task::spawn_blocking(move || apply_workspace_mutation(&root, &op))
         .await
         .map_err(|_| Error::MutationOutcomeUnknown)?;
@@ -418,6 +420,27 @@ async fn execute_mutation(
             stderr: String::new(),
             truncated: false,
         },
+        Err(Error::Conflict) => {
+            let detail = tokio::task::spawn_blocking(move || {
+                Workspace::open(&diag_root)
+                    .ok()
+                    .and_then(|ws| diag_op.diagnose_conflict(&ws))
+            })
+            .await
+            .ok()
+            .flatten();
+            let stderr = match detail {
+                Some(msg) if !msg.is_empty() => format!("Mutation failed: {msg}"),
+                _ => "Mutation failed".into(),
+            };
+            Receipt {
+                state: TerminalState::Failed,
+                exit_code: Some(1),
+                stdout: String::new(),
+                stderr,
+                truncated: false,
+            }
+        }
         _ => Receipt {
             state: TerminalState::Failed,
             exit_code: Some(1),

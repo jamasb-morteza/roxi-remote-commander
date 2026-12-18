@@ -30,7 +30,7 @@ impl ProcessOffer {
         laravel::abort_unless(operation.is_process(), 404)?;
         let body = serde_json::to_string(&operation).map_err(|_| laravel::abort(500))?;
         laravel::abort_unless(
-            body.len() <= 16384 && crypto::digest_hex(&body) == row.operation_digest,
+            body.len() <= 65536 && crypto::digest_hex(&body) == row.operation_digest,
             409,
         )?;
         Ok(Self {

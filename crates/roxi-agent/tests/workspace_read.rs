@@ -129,13 +129,14 @@ fn typed_mutation_preserves_revision_and_rejects_ambiguous_edits() {
     .unwrap();
     let changed = Mutation::EditFile {
         path: "a.txt".into(),
-        expected_revision: first.revision.clone(),
+        expected_revision: Some(first.revision.clone()),
         old_text: "سلام".into(),
         new_text: "درود".into(),
         expected_replacements: None,
     }
     .apply_local(&ws)
     .unwrap();
+    assert!(changed.snippet.as_deref().unwrap_or("").contains("درود"));
     assert_eq!(ws.read("a.txt").unwrap().content, "درود\nhello\n");
     assert_eq!(ws.read("a.txt").unwrap().revision, changed.revision);
     assert!(matches!(
@@ -161,7 +162,7 @@ fn typed_mutation_preserves_revision_and_rejects_ambiguous_edits() {
     ));
     assert_eq!(ws.read("a.txt").unwrap().revision, changed.revision);
     assert!(
-        serde_json::from_str::<Mutation>(r#"{"kind":"edit_file","path":"a","old_text":"a","new_text":"b"}"#).is_err()
+        serde_json::from_str::<Mutation>(r#"{"kind":"edit_file","path":"a","old_text":"a","new_text":"b"}"#).is_ok()
     );
     assert!(
         serde_json::from_str::<Mutation>(
@@ -218,7 +219,7 @@ fn typed_local_cli_writes_and_edits_real_files_without_echoing_content() {
         fs::read_to_string(temp.path().join("file.txt")).unwrap(),
         "updated fixture"
     );
-    let oversized = run(json!({"kind":"write_file","path":"large.txt","content":"a".repeat(16384)}));
+    let oversized = run(json!({"kind":"write_file","path":"large.txt","content":"a".repeat(65536)}));
     assert!(!oversized.status.success());
     assert!(!temp.path().join("large.txt").exists());
     assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
@@ -426,7 +427,7 @@ fn edit_file_supports_exact_expected_replacements() {
     // Exact count succeeds via Mutation::EditFile
     let updated = Mutation::EditFile {
         path: "multi.txt".into(),
-        expected_revision: created.revision.clone(),
+        expected_revision: Some(created.revision.clone()),
         old_text: "foo".into(),
         new_text: "bar".into(),
         expected_replacements: Some(3),
@@ -594,7 +595,10 @@ fn repo_brief_detects_stack_tree_git_and_readme_without_shell() {
 
 #[test]
 fn apply_batch_edits_is_all_or_nothing_on_validation_and_supports_multi_file() {
-    use roxi_agent::{Error, filesystem::BatchEditSpec};
+    use roxi_agent::{
+        Error,
+        filesystem::{BatchEditSpec, Mutation},
+    };
     use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     fs::set_permissions(temp.path(), fs::Permissions::from_mode(0o700)).unwrap();
@@ -606,14 +610,14 @@ fn apply_batch_edits_is_all_or_nothing_on_validation_and_supports_multi_file() {
     let fail = ws.apply_batch_edits_local(&[
         BatchEditSpec {
             path: "a.txt".into(),
-            expected_revision: a.revision.clone(),
+            expected_revision: Some(a.revision.clone()),
             old_text: "alpha".into(),
             new_text: "ALPHA".into(),
             expected_replacements: None,
         },
         BatchEditSpec {
             path: "b.txt".into(),
-            expected_revision: b.revision.clone(),
+            expected_revision: Some(b.revision.clone()),
             old_text: "missing".into(),
             new_text: "TWO".into(),
             expected_replacements: None,
@@ -622,26 +626,26 @@ fn apply_batch_edits_is_all_or_nothing_on_validation_and_supports_multi_file() {
     assert!(matches!(fail, Err(Error::Conflict)));
     assert_eq!(ws.read("a.txt").unwrap().content, "alpha\nbeta\n");
 
-    // Multiple sequential edits on a.txt + multi-replacement on b.txt succeed together
+    // Multiple sequential edits on a.txt + multi-replacement on b.txt succeed together (including optional revision)
     let receipt = ws
         .apply_batch_edits_local(&[
             BatchEditSpec {
                 path: "a.txt".into(),
-                expected_revision: a.revision.clone(),
+                expected_revision: Some(a.revision.clone()),
                 old_text: "alpha".into(),
                 new_text: "ALPHA".into(),
                 expected_replacements: None,
             },
             BatchEditSpec {
                 path: "a.txt".into(),
-                expected_revision: a.revision.clone(),
+                expected_revision: None,
                 old_text: "beta".into(),
                 new_text: "BETA".into(),
                 expected_replacements: None,
             },
             BatchEditSpec {
                 path: "b.txt".into(),
-                expected_revision: b.revision.clone(),
+                expected_revision: Some(b.revision.clone()),
                 old_text: "one".into(),
                 new_text: "two".into(),
                 expected_replacements: Some(2),
@@ -650,6 +654,31 @@ fn apply_batch_edits_is_all_or_nothing_on_validation_and_supports_multi_file() {
         .unwrap();
     assert_eq!(receipt.count, 3);
     assert_eq!(receipt.edits.len(), 2);
+    assert!(receipt.edits[0].snippet.as_deref().unwrap_or("").contains("ALPHA"));
     assert_eq!(ws.read("a.txt").unwrap().content, "ALPHA\nBETA\n");
     assert_eq!(ws.read("b.txt").unwrap().content, "two\ntwo\n");
+
+    // EditFile without expected_revision succeeds and returns snippet; mismatch produces char-level diff
+    let no_rev = Mutation::EditFile {
+        path: "a.txt".into(),
+        expected_revision: None,
+        old_text: "BETA".into(),
+        new_text: "GAMMA".into(),
+        expected_replacements: None,
+    }
+    .apply_local(&ws)
+    .unwrap();
+    assert!(no_rev.snippet.as_deref().unwrap_or("").contains("GAMMA"));
+    assert_eq!(ws.read("a.txt").unwrap().content, "ALPHA\nGAMMA\n");
+
+    let mismatch = Mutation::EditFile {
+        path: "a.txt".into(),
+        expected_revision: None,
+        old_text: "ALPHX".into(),
+        new_text: "OMEGA".into(),
+        expected_replacements: None,
+    };
+    assert!(matches!(mismatch.apply_local(&ws), Err(Error::Conflict)));
+    let diag = mismatch.diagnose_conflict(&ws).unwrap_or_default();
+    assert!(diag.contains("{-A-}{+X+}"), "unexpected diag: {diag}");
 }

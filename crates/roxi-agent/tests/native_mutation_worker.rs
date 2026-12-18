@@ -64,7 +64,7 @@ async fn isolated_mutation_has_durable_separate_receipts_and_no_replay() {
     let edited = identity();
     let edit = Mutation::EditFile {
         path: "src/file.txt".into(),
-        expected_revision: revision.clone(),
+        expected_revision: Some(revision.clone()),
         old_text: "world".into(),
         new_text: "Roxi".into(),
         expected_replacements: None,

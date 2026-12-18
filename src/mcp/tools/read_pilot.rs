@@ -208,7 +208,7 @@ fn safe_error(e: laravel::Error) -> String {
                 ),
                 (
                     "invalid_edit_parameters",
-                    "Invalid edit parameters (invalid_edit_parameters); ensure old_text is non-empty, differs from new_text, and payload <= 16 KiB.",
+                    "Invalid edit parameters (invalid_edit_parameters); ensure old_text is non-empty, differs from new_text, and payload <= 64 KiB.",
                 ),
                 (
                     "invalid_read_parameters",
@@ -224,7 +224,7 @@ fn safe_error(e: laravel::Error) -> String {
                 ),
                 (
                     "operation_payload_too_large",
-                    "Operation payload exceeds 16 KiB limit (operation_payload_too_large).",
+                    "Operation payload exceeds 64 KiB limit (operation_payload_too_large).",
                 ),
                 (
                     "project_discovery_limit_choose_organization",
@@ -423,7 +423,7 @@ where
 #[serde(deny_unknown_fields)]
 struct ContextInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -434,11 +434,14 @@ struct ListInput {
 #[serde(deny_unknown_fields)]
 struct ReadInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
+    #[serde(alias = "device_id", alias = "deviceId")]
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    #[serde(alias = "timeout_ms")]
     wait_ms: Option<u64>,
+    #[serde(alias = "file_path", alias = "filePath")]
     path: String,
     offset: Option<i64>,
     length: Option<u32>,
@@ -447,11 +450,14 @@ struct ReadInput {
 #[serde(deny_unknown_fields)]
 struct ListDirectoryInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
+    #[serde(alias = "device_id", alias = "deviceId")]
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    #[serde(alias = "timeout_ms")]
     wait_ms: Option<u64>,
+    #[serde(alias = "file_path", alias = "filePath")]
     path: String,
     depth: Option<u8>,
 }
@@ -459,10 +465,12 @@ struct ListDirectoryInput {
 #[serde(deny_unknown_fields)]
 struct ReadMultipleInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
+    #[serde(alias = "device_id", alias = "deviceId")]
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    #[serde(alias = "timeout_ms")]
     wait_ms: Option<u64>,
     paths: Vec<String>,
 }
@@ -470,22 +478,28 @@ struct ReadMultipleInput {
 #[serde(deny_unknown_fields)]
 struct FileInfoInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
+    #[serde(alias = "device_id", alias = "deviceId")]
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    #[serde(alias = "timeout_ms")]
     wait_ms: Option<u64>,
+    #[serde(alias = "file_path", alias = "filePath")]
     path: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RepoBriefInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
+    #[serde(alias = "device_id", alias = "deviceId")]
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    #[serde(alias = "timeout_ms")]
     wait_ms: Option<u64>,
+    #[serde(alias = "file_path", alias = "filePath")]
     path: Option<String>,
     max_depth: Option<u8>,
 }
@@ -493,22 +507,28 @@ struct RepoBriefInput {
 #[serde(deny_unknown_fields)]
 struct CodeOutlineInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
+    #[serde(alias = "device_id", alias = "deviceId")]
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    #[serde(alias = "timeout_ms")]
     wait_ms: Option<u64>,
+    #[serde(alias = "file_path", alias = "filePath")]
     path: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReadSymbolInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
+    #[serde(alias = "device_id", alias = "deviceId")]
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    #[serde(alias = "timeout_ms")]
     wait_ms: Option<u64>,
+    #[serde(alias = "file_path", alias = "filePath")]
     path: String,
     symbol: String,
     include_doc: Option<bool>,
@@ -517,16 +537,23 @@ struct ReadSymbolInput {
 #[serde(deny_unknown_fields)]
 struct SearchInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
+    #[serde(alias = "device_id", alias = "deviceId")]
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    #[serde(alias = "timeout_ms")]
     wait_ms: Option<u64>,
     paths: Vec<String>,
+    #[serde(alias = "pattern")]
     query: String,
+    #[serde(alias = "searchType")]
     search_type: Option<String>,
+    #[serde(alias = "ignoreCase")]
     ignore_case: Option<bool>,
+    #[serde(alias = "filePattern")]
     file_pattern: Option<String>,
+    #[serde(alias = "maxResults")]
     max_results: Option<u32>,
     offset: Option<u32>,
 }
@@ -546,6 +573,7 @@ struct QueryOutputInput {
     stream: Option<String>,
     mode: Option<String>,
     pattern: Option<String>,
+    #[serde(alias = "ignoreCase")]
     ignore_case: Option<bool>,
     context_lines: Option<usize>,
     max_matches: Option<usize>,
@@ -557,12 +585,14 @@ struct QueryOutputInput {
 #[serde(deny_unknown_fields)]
 struct CompareMachinesInput {
     organization_id: Option<String>,
-    project: String,
+    project: Option<String>,
     machines: Option<Vec<String>>,
     workspace: Option<String>,
     request_id: Option<String>,
+    #[serde(alias = "timeout_ms")]
     wait_ms: Option<u64>,
     kind: Option<String>,
+    #[serde(alias = "file_path", alias = "filePath")]
     path: Option<String>,
     job_ids: Option<Vec<String>>,
 }
@@ -575,7 +605,10 @@ fn context_base(name: &str, description: &str) -> ::mcp::Tool {
             "organization_id",
             "Optional organization UUID; defaults to the authenticated organization",
         )
-        .text("project", "Project UUID or exact unique name")
+        .optional_text(
+            "project",
+            "Project UUID or exact unique name; optional when organization has one project",
+        )
         .requires("projects.read")
         .meta(crate::mcp::oauth_http::tool_metadata("projects.read"))
 }
@@ -585,7 +618,10 @@ fn submit_base(name: &str, description: &str) -> ::mcp::Tool {
             "organization_id",
             "Optional organization UUID; defaults to the authenticated organization",
         )
-        .text("project", "Project UUID or exact unique name")
+        .optional_text(
+            "project",
+            "Project UUID or exact unique name; optional when organization has one project",
+        )
         .optional_text(
             "machine",
             "Machine alias, display name, device UUID, id:<UUID>, or role:<role>; optional when project has one machine",
@@ -655,10 +691,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         ::mcp::register(
             context_base(name, description).handle_with(|i: ContextInput| async move {
                 scoped("projects.read", async |p| {
+                    let project = i.project.unwrap_or_default();
                     project_context::get(
                         scope_opt(&p, i.organization_id.as_deref())?,
                         &p.organization_id,
-                        &i.project,
+                        &project,
                     )
                     .await
                 })
@@ -679,10 +716,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         )
         .handle_with(|i: ListDirectoryInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
+                let project = i.project.unwrap_or_default();
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
-                    &i.project,
+                    &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
@@ -716,10 +754,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         )
         .handle_with(|i: ReadInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
+                let project = i.project.unwrap_or_default();
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
-                    &i.project,
+                    &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
@@ -748,10 +787,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         )
         .handle_with(|i: ReadMultipleInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
+                let project = i.project.unwrap_or_default();
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
-                    &i.project,
+                    &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
@@ -772,10 +812,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .text("path", "Relative file or directory path, or '.' for workspace root")
         .handle_with(|i: FileInfoInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
+                let project = i.project.unwrap_or_default();
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
-                    &i.project,
+                    &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
@@ -801,10 +842,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         )
         .handle_with(|i: RepoBriefInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
+                let project = i.project.unwrap_or_default();
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
-                    &i.project,
+                    &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
@@ -828,10 +870,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .text("path", "Relative source file path")
         .handle_with(|i: CodeOutlineInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
+                let project = i.project.unwrap_or_default();
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
-                    &i.project,
+                    &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
@@ -858,10 +901,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         )
         .handle_with(|i: ReadSymbolInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
+                let project = i.project.unwrap_or_default();
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
-                    &i.project,
+                    &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
@@ -881,14 +925,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "start_search",
-            "Submit bounded recursive file or content search in relative paths (files or directories, including '.'). Use search_type='files' to find/list files by name/glob (e.g. '*' or '*.rs'), or search_type='content' (default) to search text inside files. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
+            "Submit bounded recursive file or content search in relative paths (files or directories, including '.'). Use search_type='files' to find/list files by name/glob (e.g. '*' or '*.rs'), or search_type='content' (default) to search text inside files. Case-insensitive by default (ignore_case=true). Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
         .argument(
             "paths",
             json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":32,"description":"Relative file or directory paths ('.' for workspace root)"}),
             true,
         )
-        .text("query", "Search query (content substring or filename substring/glob)")
+        .text("query", "Search query (content substring or filename substring/glob; alias: pattern)")
         .argument(
             "search_type",
             json!({"type":"string","enum":["content","files"],"description":"'content' (default) searches file text; 'files' finds files/directories by name"}),
@@ -896,7 +940,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         )
         .argument(
             "ignore_case",
-            json!({"type":"boolean","description":"Case-insensitive matching (default: false)"}),
+            json!({"type":"boolean","description":"Case-insensitive matching (default: true)"}),
             false,
         )
         .optional_text(
@@ -915,10 +959,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         )
         .handle_with(|i: SearchInput| async move {
             scoped_submit("jobs.submit", i.wait_ms, async |p| {
+                let project = i.project.unwrap_or_default();
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
-                    &i.project,
+                    &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
                         workspace: i.workspace,
@@ -928,7 +973,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                         paths: i.paths,
                         query: i.query,
                         search_type: i.search_type,
-                        ignore_case: i.ignore_case,
+                        ignore_case: Some(i.ignore_case.unwrap_or(true)),
                         file_pattern: i.file_pattern,
                         max_results: i.max_results,
                         offset: i.offset,
@@ -1091,7 +1136,10 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "organization_id",
             "Optional organization UUID; defaults to the authenticated organization",
         )
-        .text("project", "Project UUID or exact unique name")
+        .optional_text(
+            "project",
+            "Project UUID or exact unique name; optional when organization has one project",
+        )
         .argument(
             "machines",
             json!({"type":"array","items":{"type":"string"},"minItems":1,"maxItems":5,"description":"Optional machine aliases/IDs to compare (defaults to all online machines in project)"}),
@@ -1123,10 +1171,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                 let actor = scope_opt(&p, i.organization_id.as_deref())?;
                 let actor_id = p.actor_id;
                 let org_id = p.organization_id.clone();
-                let project_id = if uuid::Uuid::parse_str(&i.project).is_ok() {
-                    i.project.clone()
+                let project_selector = i.project.unwrap_or_default();
+                let project_id = if uuid::Uuid::parse_str(&project_selector).is_ok() {
+                    project_selector.clone()
                 } else {
-                    project_context::get(actor, &org_id, &i.project).await?.project.id
+                    project_context::get(actor, &org_id, &project_selector)
+                        .await?
+                        .project
+                        .id
                 };
                 if let Some(job_ids) = i.job_ids {
                     let res = crate::domains::jobs::actions::compare_machines::collect(
@@ -1148,7 +1200,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                     let res = crate::domains::jobs::actions::compare_machines::fanout(
                         actor,
                         &org_id,
-                        &i.project,
+                        &project_id,
                         i.machines,
                         i.workspace,
                         &req_id,

@@ -1059,6 +1059,8 @@ pub struct EditReceipt {
     pub path: String,
     pub bytes: usize,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
 struct Staged<'a> {
     parent: &'a File,
@@ -1277,6 +1279,7 @@ impl Workspace {
             path: path.into(),
             bytes: content.len(),
             revision: hex::encode(ring::digest::digest(&ring::digest::SHA256, content.as_bytes())),
+            snippet: None,
         })
     }
 }

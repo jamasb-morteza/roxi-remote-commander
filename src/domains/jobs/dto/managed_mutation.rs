@@ -30,7 +30,7 @@ impl MutationOffer {
         laravel::abort_unless(operation.is_mutation(), 404)?;
         let body = serde_json::to_string(&operation).map_err(|_| laravel::abort(500))?;
         laravel::abort_unless(
-            body.len() <= 16384 && crypto::digest_hex(&body) == row.operation_digest,
+            body.len() <= 65536 && crypto::digest_hex(&body) == row.operation_digest,
             409,
         )?;
         Ok(Self {
@@ -66,7 +66,9 @@ impl MutationOffer {
         receipt.validate()?;
         laravel::abort_unless(!receipt.truncated, 422)?;
         if receipt.state == "failed" {
-            laravel::abort_unless(receipt.stderr == "Mutation failed", 422)?;
+            let valid_stderr = receipt.stderr == "Mutation failed"
+                || (receipt.stderr.starts_with("Mutation failed: ") && receipt.stderr.len() <= 4096);
+            laravel::abort_unless(valid_stderr, 422)?;
             return Ok(());
         }
         if matches!(
@@ -111,6 +113,8 @@ impl MutationOffer {
                 path: String,
                 bytes: usize,
                 revision: String,
+                #[serde(default)]
+                snippet: Option<String>,
             }
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
@@ -127,6 +131,7 @@ impl MutationOffer {
                     && meta.edits.iter().all(|e| {
                         expected_paths.contains(e.path.as_str())
                             && e.bytes <= 1048576
+                            && e.snippet.as_deref().is_none_or(|s| s.len() <= 4096)
                             && e.revision.len() == 64
                             && e.revision
                                 .bytes()
@@ -141,6 +146,8 @@ impl MutationOffer {
             path: String,
             bytes: usize,
             revision: String,
+            #[serde(default)]
+            snippet: Option<String>,
         }
         let meta: Metadata = serde_json::from_str(&receipt.stdout).map_err(|_| laravel::abort(422))?;
         let path = match &self.operation {
@@ -163,6 +170,7 @@ impl MutationOffer {
         laravel::abort_unless(
             meta.path == *path
                 && meta.bytes <= 1048576
+                && meta.snippet.as_deref().is_none_or(|s| s.len() <= 4096)
                 && meta.revision.len() == 64
                 && meta
                     .revision

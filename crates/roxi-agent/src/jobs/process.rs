@@ -154,11 +154,11 @@ impl PatchVerifySpec {
             && self.edits.len() <= 16
             && self.edits.iter().all(|e| {
                 valid_path(&e.path)
-                    && valid_rev(&e.expected_revision)
+                    && e.expected_revision.as_deref().is_none_or(valid_rev)
                     && !e.old_text.is_empty()
                     && e.old_text != e.new_text
-                    && e.old_text.len() <= 16384
-                    && e.new_text.len() <= 16384
+                    && e.old_text.len() <= 65536
+                    && e.new_text.len() <= 65536
                     && e.expected_replacements.is_none_or(|n| (1..=100).contains(&n))
             })
     }
@@ -735,7 +735,7 @@ impl ManagedOffer {
         }
         self.operation.validate()?;
         let body = serde_json::to_vec(&self.operation).map_err(|_| Error::Invalid)?;
-        if body.len() > 16384 || digest(&body) != self.operation_digest {
+        if body.len() > 65536 || digest(&body) != self.operation_digest {
             return Err(Error::Authentication);
         }
         Ok(())

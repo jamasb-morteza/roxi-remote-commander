@@ -931,12 +931,12 @@ async fn filesystem_mutation_admission_is_explicit_scoped_and_never_read_dispatc
         Operation::WriteFile {
             path: "src/a".into(),
             expected_revision: None,
-            content: "x".repeat(16384),
+            content: "x".repeat(65536),
             mode: None,
         },
         Operation::EditFile {
             path: "src/a".into(),
-            expected_revision: "a".repeat(64),
+            expected_revision: Some("a".repeat(64)),
             old_text: "".into(),
             new_text: "x".into(),
             expected_replacements: None,
@@ -992,7 +992,7 @@ async fn filesystem_mutation_admission_is_explicit_scoped_and_never_read_dispatc
     assert_eq!(retry.intent.id, first.intent.id);
     let changed = Operation::EditFile {
         path: "src/a.txt".into(),
-        expected_revision: "b".repeat(64),
+        expected_revision: Some("b".repeat(64)),
         old_text: "fixture".into(),
         new_text: "new".into(),
         expected_replacements: None,

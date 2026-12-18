@@ -73,6 +73,8 @@ pub struct EditReceipt {
     pub path: String,
     pub bytes: usize,
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1153,6 +1155,7 @@ impl Workspace {
             path: path.into(),
             bytes: content.len(),
             revision: sha256_hex(content.as_bytes()),
+            snippet: None,
         })
     }
 

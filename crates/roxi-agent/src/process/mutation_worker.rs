@@ -28,7 +28,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const PAYLOAD_MAX: usize = 16384;
+const PAYLOAD_MAX: usize = 65536;
 
 #[derive(Default)]
 pub struct MutationControl(AtomicU8);

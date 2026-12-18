@@ -155,7 +155,7 @@ impl ManagedOffer {
             return Err(Error::Authentication);
         }
         let body = serde_json::to_vec(&self.operation).map_err(|_| Error::Invalid)?;
-        if body.len() > 16384 || digest(&body) != self.operation_digest {
+        if body.len() > 65536 || digest(&body) != self.operation_digest {
             return Err(Error::Authentication);
         }
         Ok(())

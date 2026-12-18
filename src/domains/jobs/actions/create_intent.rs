@@ -83,7 +83,7 @@ pub(crate) async fn execute_with_target(
         return Err(laravel::abort_with(404, "write_permission_required"));
     }
     let operation = serde_json::to_string(&input.operation).map_err(|_| laravel::abort(422))?;
-    if operation.len() > 16384 {
+    if operation.len() > 65536 {
         return Err(laravel::abort_with(422, "operation_payload_too_large"));
     }
     let digest = crypto::digest_hex(&operation);

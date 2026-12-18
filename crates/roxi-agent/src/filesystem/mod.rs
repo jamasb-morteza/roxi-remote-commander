@@ -24,7 +24,7 @@ pub use code_outline::{CodeOutline, SymbolEntry, SymbolRead};
 mod mutation;
 #[cfg(target_os = "linux")]
 pub(crate) use mutation::MutationReceipt;
-pub use mutation::{BatchEditReceipt, BatchEditSpec, Mutation};
+pub use mutation::{BatchEditReceipt, BatchEditSpec, Mutation, diagnose_batch_conflict};
 
 #[cfg(target_os = "linux")]
 pub(crate) mod staging;

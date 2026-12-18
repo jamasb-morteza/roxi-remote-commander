@@ -10,11 +10,15 @@ pub struct CreateIntent {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BatchEditSpec {
+    #[serde(alias = "file_path", alias = "filePath")]
     pub path: String,
-    pub expected_revision: String,
-    pub old_text: String,
-    pub new_text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<String>,
+    #[serde(alias = "old_string", alias = "oldString")]
+    pub old_text: String,
+    #[serde(alias = "new_string", alias = "newString")]
+    pub new_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "expectedReplacements")]
     pub expected_replacements: Option<u32>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -102,7 +106,8 @@ pub enum Operation {
     },
     EditFile {
         path: String,
-        expected_revision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<String>,
         old_text: String,
         new_text: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -368,9 +373,7 @@ impl Operation {
                 ensure(valid(path), "invalid_path")?;
                 ensure(expected_revision.as_deref().is_none_or(revision), "invalid_revision")?;
                 ensure(
-                    content.len() <= 16384
-                        && mode.as_deref().is_none_or(|m| matches!(m, "rewrite" | "append"))
-                        && (mode.as_deref() != Some("append") || expected_revision.is_some()),
+                    content.len() <= 65536 && mode.as_deref().is_none_or(|m| matches!(m, "rewrite" | "append")),
                     "invalid_edit_parameters",
                 )
             }
@@ -382,12 +385,12 @@ impl Operation {
                 expected_replacements,
             } => {
                 ensure(valid(path), "invalid_path")?;
-                ensure(revision(expected_revision), "invalid_revision")?;
+                ensure(expected_revision.as_deref().is_none_or(revision), "invalid_revision")?;
                 ensure(
                     !old_text.is_empty()
                         && old_text != new_text
-                        && old_text.len() <= 16384
-                        && new_text.len() <= 16384
+                        && old_text.len() <= 65536
+                        && new_text.len() <= 65536
                         && expected_replacements.is_none_or(|n| (1..=100).contains(&n)),
                     "invalid_edit_parameters",
                 )
@@ -396,12 +399,12 @@ impl Operation {
                 ensure(!edits.is_empty() && edits.len() <= 16, "invalid_edit_parameters")?;
                 for e in edits {
                     ensure(valid(&e.path), "invalid_path")?;
-                    ensure(revision(&e.expected_revision), "invalid_revision")?;
+                    ensure(e.expected_revision.as_deref().is_none_or(revision), "invalid_revision")?;
                     ensure(
                         !e.old_text.is_empty()
                             && e.old_text != e.new_text
-                            && e.old_text.len() <= 16384
-                            && e.new_text.len() <= 16384
+                            && e.old_text.len() <= 65536
+                            && e.new_text.len() <= 65536
                             && e.expected_replacements.is_none_or(|n| (1..=100).contains(&n)),
                         "invalid_edit_parameters",
                     )?;

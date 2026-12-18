@@ -26,8 +26,24 @@ pub async fn list(actor: u64, organization: Option<&str>) -> laravel::Result<Vec
 
 async fn find_project(actor: u64, org: &str, selector: &str) -> laravel::Result<DiscoveredProject> {
     validate_id(org)?;
-    if selector.is_empty() || selector.len() > 480 || selector.chars().any(char::is_control) {
+    let selector = selector.trim();
+    if selector.len() > 480 || selector.chars().any(char::is_control) {
         return Err(laravel::abort_with(422, "invalid_project_selector"));
+    }
+    if selector.is_empty() {
+        let mut rows: Vec<DiscoveredProject> = db::query!(
+            "SELECT p.id::text AS id,p.name,m.role,p.organization_id::text AS organization_id,o.name AS organization_name
+            FROM project_memberships m JOIN projects p ON p.organization_id=m.organization_id AND p.id=m.project_id
+            JOIN organizations o ON o.id=p.organization_id JOIN users u ON u.id=m.user_id
+            WHERE p.organization_id=CAST({org} AS uuid) AND m.user_id={actor} AND u.email_verified_at IS NOT NULL
+            ORDER BY p.id LIMIT 2"
+        )
+        .select_as()
+        .await?;
+        if rows.len() > 1 {
+            return Err(laravel::abort_with(409, "ambiguous_project_use_id"));
+        }
+        return rows.pop().ok_or_else(|| laravel::abort_with(404, "project_not_found"));
     }
     // UUIDs never fall back to a name; exact name matches must be unique.
     let id = uuid::Uuid::parse_str(selector).ok().map(|id| id.to_string());

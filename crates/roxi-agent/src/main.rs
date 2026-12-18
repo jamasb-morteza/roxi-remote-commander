@@ -722,8 +722,8 @@ async fn run() -> Result<()> {
                 actor_id: actor.parse().map_err(|_| Error::Invalid)?,
             };
             let mut input = Vec::new();
-            std::io::stdin().take(16385).read_to_end(&mut input)?;
-            if input.len() > 16384 {
+            std::io::stdin().take(65537).read_to_end(&mut input)?;
+            if input.len() > 65536 {
                 return Err(Error::Capacity);
             }
             let operation: roxi_agent::filesystem::Mutation =
@@ -750,8 +750,8 @@ async fn run() -> Result<()> {
             use std::io::Read;
             let ws = roxi_agent::filesystem::Workspace::open(Path::new(root))?;
             let mut input = Vec::new();
-            std::io::stdin().take(16385).read_to_end(&mut input)?;
-            if input.len() > 16384 {
+            std::io::stdin().take(65537).read_to_end(&mut input)?;
+            if input.len() > 65536 {
                 return Err(Error::Capacity);
             }
             let mutation: roxi_agent::filesystem::Mutation =

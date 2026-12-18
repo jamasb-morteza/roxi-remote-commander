@@ -114,20 +114,26 @@ pub async fn run(
     // Phase 1: snapshot originals & apply all-or-nothing batch edits in blocking pool
     let root_owned = root.to_path_buf();
     let edits_owned = spec.edits.clone();
-    let patch_stage = tokio::task::spawn_blocking(move || -> Result<(BatchEditReceipt, HashMap<String, String>)> {
-        let ws = Workspace::open(&root_owned)?;
-        let mut originals = HashMap::new();
-        if rollback {
-            for e in &edits_owned {
-                if !originals.contains_key(&e.path) {
-                    let page = ws.read(&e.path)?;
-                    originals.insert(e.path.clone(), page.content);
+    let patch_stage = tokio::task::spawn_blocking(
+        move || -> std::result::Result<(BatchEditReceipt, HashMap<String, String>), String> {
+            let ws = Workspace::open(&root_owned).map_err(|e| e.to_string())?;
+            let mut originals = HashMap::new();
+            if rollback {
+                for e in &edits_owned {
+                    if !originals.contains_key(&e.path) {
+                        let page = ws.read(&e.path).map_err(|err| err.to_string())?;
+                        originals.insert(e.path.clone(), page.content);
+                    }
                 }
             }
-        }
-        let receipt = ws.apply_batch_edits_local(&edits_owned)?;
-        Ok((receipt, originals))
-    })
+            match ws.apply_batch_edits_local(&edits_owned) {
+                Ok(receipt) => Ok((receipt, originals)),
+                Err(Error::Conflict) => Err(crate::filesystem::diagnose_batch_conflict(&ws, &edits_owned)
+                    .unwrap_or_else(|| Error::Conflict.to_string())),
+                Err(err) => Err(err.to_string()),
+            }
+        },
+    )
     .await
     .map_err(|_| Error::Invalid)?;
 
@@ -139,7 +145,7 @@ pub async fn run(
                 edits_applied: 0,
                 rolled_back: false,
                 patch: None,
-                patch_error: Some(err.to_string()),
+                patch_error: Some(err),
                 verify: None,
                 truncated: false,
             };

@@ -1226,6 +1226,67 @@ async fn personal_daemon_auto_executes_read_write_edit_and_owner_shell_over_mcp(
         "hello personal-mvp\nline two sync"
     );
 
+    // 4b. Desktop-Commander-style ergonomics: optional project (unique in org), optional expected_revision,
+    // parameter aliases (file_path, old_string, new_string, pattern), edit snippet, char-level diff, and ignore_case=true default.
+    let alias_edit = mcp_call(
+        "edit_file",
+        json!({
+            "file_path": "./hello.txt",
+            "old_string": "line two sync",
+            "new_string": "line two ERGONOMIC",
+            "wait_ms": 5000
+        }),
+    )
+    .await;
+    assert_eq!(alias_edit["completed"], true, "alias edit failed: {alias_edit}");
+    assert_eq!(alias_edit["status"]["state"], "succeeded");
+    let alias_edit_body: Value = serde_json::from_str(alias_edit["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert!(
+        alias_edit_body["snippet"]
+            .as_str()
+            .unwrap_or("")
+            .contains("line two ERGONOMIC"),
+        "expected snippet in edit receipt: {alias_edit_body}"
+    );
+
+    let mismatch_edit = mcp_call(
+        "edit_file",
+        json!({
+            "file_path": "hello.txt",
+            "old_string": "line two ERGONXMIC",
+            "new_string": "never",
+            "wait_ms": 5000
+        }),
+    )
+    .await;
+    assert_eq!(
+        mismatch_edit["completed"], true,
+        "mismatch edit did not complete: {mismatch_edit}"
+    );
+    assert_eq!(mismatch_edit["status"]["state"], "failed");
+    let mismatch_stderr = mismatch_edit["receipt"]["stderr"].as_str().unwrap_or("");
+    assert!(
+        mismatch_stderr.starts_with("Mutation failed: ") && mismatch_stderr.contains("{-O-}{+X+}"),
+        "expected char-level diff in stderr, got: {mismatch_stderr}"
+    );
+
+    let alias_search = mcp_call(
+        "start_search",
+        json!({
+            "paths": ["hello.txt"],
+            "pattern": "ergonomic",
+            "wait_ms": 5000
+        }),
+    )
+    .await;
+    assert_eq!(alias_search["completed"], true, "alias search failed: {alias_search}");
+    assert_eq!(alias_search["status"]["state"], "succeeded");
+    let alias_search_body: Value = serde_json::from_str(alias_search["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    assert!(
+        !alias_search_body["hits"].as_array().unwrap().is_empty(),
+        "expected case-insensitive default hit: {alias_search_body}"
+    );
+
     let sync_proc = mcp_call(
         "start_process",
         json!({
