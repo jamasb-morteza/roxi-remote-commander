@@ -1172,6 +1172,136 @@ async fn personal_daemon_auto_executes_read_write_edit_and_owner_shell_over_mcp(
     assert_eq!(svc_payload["platform"], "linux");
     assert_eq!(svc_payload["active_state"], "active");
 
+    // 4. Priority 3 Sync-First Bounded Wait: read_file, edit_file, start_process, and compare_machines
+    // complete inline in a single MCP call when wait_ms > 0.
+    let combined_caps = vec!["read".to_string(), "write".to_string(), "execute".to_string()];
+    manage_grant::set_capabilities(
+        user.id,
+        &org,
+        &project,
+        &binding_id,
+        &user.id.to_string(),
+        None,
+        Some(&combined_caps),
+    )
+    .await?;
+    let sync_read = mcp_call(
+        "read_file",
+        json!({
+            "project": project,
+            "path": "./hello.txt",
+            "wait_ms": 5000
+        }),
+    )
+    .await;
+    assert_eq!(
+        sync_read["completed"], true,
+        "sync read did not complete inline: {sync_read}"
+    );
+    assert_eq!(sync_read["intent"]["state"], "succeeded");
+    assert_eq!(sync_read["status"]["state"], "succeeded");
+    let sync_read_body: Value = serde_json::from_str(sync_read["receipt"]["stdout"].as_str().unwrap()).unwrap();
+    let sync_rev = sync_read_body["revision"].as_str().unwrap().to_owned();
+    assert_eq!(sync_read_body["content"], "hello personal-mvp\nline two");
+
+    let sync_edit = mcp_call(
+        "edit_file",
+        json!({
+            "project": project,
+            "path": "hello.txt",
+            "expected_revision": sync_rev,
+            "old_text": "line two",
+            "new_text": "line two sync",
+            "wait_ms": 5000
+        }),
+    )
+    .await;
+    assert_eq!(
+        sync_edit["completed"], true,
+        "sync edit did not complete inline: {sync_edit}"
+    );
+    assert_eq!(sync_edit["status"]["state"], "succeeded");
+    assert_eq!(
+        std::fs::read_to_string(canonical_ws.join("hello.txt")).unwrap(),
+        "hello personal-mvp\nline two sync"
+    );
+
+    let sync_proc = mcp_call(
+        "start_process",
+        json!({
+            "project": project,
+            "recipe": "owner_shell_v1",
+            "cwd": ".",
+            "runtime_ms": 5000,
+            "output_limit_bytes": 4096,
+            "shell_command": "printf sync-shell-ok",
+            "wait_ms": 5000
+        }),
+    )
+    .await;
+    assert_eq!(
+        sync_proc["completed"], true,
+        "sync process did not complete inline: {sync_proc}"
+    );
+    assert_eq!(sync_proc["status"]["state"], "succeeded");
+    assert_eq!(sync_proc["receipt"]["stdout"], "sync-shell-ok");
+
+    let sync_cmp = mcp_call(
+        "compare_machines",
+        json!({
+            "project": project,
+            "machines": ["laptop"],
+            "kind": "file_info",
+            "path": "hello.txt",
+            "wait_ms": 5000
+        }),
+    )
+    .await;
+    assert_eq!(
+        sync_cmp["phase"], "compared",
+        "sync compare_machines did not auto-collect: {sync_cmp}"
+    );
+    assert_eq!(sync_cmp["all_completed"], true);
+    assert_eq!(sync_cmp["in_sync"], true);
+
+    // wait_ms=0 returns immediately without waiting.
+    let async_read = mcp_call(
+        "read_file",
+        json!({
+            "project": project,
+            "path": "hello.txt",
+            "wait_ms": 0
+        }),
+    )
+    .await;
+    assert_eq!(async_read["completed"], false);
+    assert!(async_read["receipt"].is_null());
+
+    // wait_ms above maximum (10000) is rejected with invalid_wait_ms.
+    let invalid_wait_res = app
+        .post("/api/mcp/projects")
+        .header("authorization", format!("Bearer {mcp_token}"))
+        .header("accept", "application/json, text/event-stream")
+        .json(json!({
+            "jsonrpc": "2.0",
+            "id": 999,
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": {
+                    "project": project,
+                    "path": "hello.txt",
+                    "wait_ms": 20000
+                }
+            }
+        }))
+        .await;
+    let invalid_wait_json = invalid_wait_res.json();
+    assert!(
+        invalid_wait_json.get("error").is_some() || invalid_wait_json["result"]["isError"] == true,
+        "expected invalid wait_ms rejection: {invalid_wait_json}"
+    );
+
     let _ = stop_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(5), daemon_task).await;
     issuer_task.abort();

@@ -219,6 +219,10 @@ fn safe_error(e: laravel::Error) -> String {
                     "Invalid process parameters (invalid_process_parameters); check recipe, cwd, runtime_ms, and output_limit_bytes.",
                 ),
                 (
+                    "invalid_wait_ms",
+                    "Invalid wait_ms (invalid_wait_ms); pass an integer between 0 and 10000 milliseconds.",
+                ),
+                (
                     "operation_payload_too_large",
                     "Operation payload exceeds 16 KiB limit (operation_payload_too_large).",
                 ),
@@ -252,6 +256,42 @@ fn safe_error(e: laravel::Error) -> String {
         _ => "Project operation unavailable".into(),
     }
 }
+const MAX_SYNC_WAIT_MS: u64 = 10_000;
+const DEFAULT_PROD_SYNC_WAIT_MS: u64 = 4_000;
+const SYNC_POLL_INTERVAL_MS: u64 = 120;
+
+pub(super) fn wait_ms_schema() -> serde_json::Value {
+    json!({
+        "type": "integer",
+        "minimum": 0,
+        "maximum": MAX_SYNC_WAIT_MS,
+        "description": "Optional bounded wait in milliseconds for inline completion before returning a pending job_id (default: 4000 in production operations, 0 in testing; max 10000; pass 0 to return immediately)"
+    })
+}
+
+fn effective_wait_ms(requested: Option<u64>) -> laravel::Result<u64> {
+    match requested {
+        Some(ms) if ms <= MAX_SYNC_WAIT_MS => Ok(ms),
+        Some(_) => Err(laravel::abort_with(422, "invalid_wait_ms")),
+        None => Ok(if crate::config::alpha_web::production_operations_enabled() {
+            DEFAULT_PROD_SYNC_WAIT_MS
+        } else {
+            0
+        }),
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct SubmittedResponse {
+    intent: crate::domains::jobs::dto::intent::Intent,
+    target: crate::domains::projects::dto::context::ResolvedTarget,
+    completed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status: Option<get_project_job::Status>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt: Option<crate::domains::jobs::dto::read_lease::ReadReceipt>,
+}
+
 pub(super) async fn scoped<T, F>(ability: &str, f: F) -> Result<::mcp::Reply, String>
 where
     T: serde::Serialize,
@@ -273,6 +313,112 @@ where
     }
 }
 
+pub(super) async fn scoped_submit<F>(ability: &str, wait_ms: Option<u64>, f: F) -> Result<::mcp::Reply, String>
+where
+    F: AsyncFnOnce(Principal) -> laravel::Result<create_project_intent::RoutedIntent>,
+{
+    let wait_ms = effective_wait_ms(wait_ms).map_err(safe_error)?;
+    let submitted = db::transaction(async |_tx| {
+        let p = principal(ability).await?;
+        let actor_id = p.actor_id;
+        let org_id = p.organization_id.clone();
+        let can_read_jobs = ::mcp::caller().is_some_and(|c| c.can("jobs.read"))
+            && principal("jobs.read")
+                .await
+                .is_ok_and(|rp| rp.actor_id == actor_id && rp.organization_id == org_id);
+        let can_read_process = ability == "process.request"
+            || (::mcp::caller().is_some_and(|c| c.can("process.request"))
+                && principal("process.request")
+                    .await
+                    .is_ok_and(|pp| pp.actor_id == actor_id && pp.organization_id == org_id));
+        let routed = f(p).await?;
+        Ok((actor_id, org_id, can_read_jobs, can_read_process, routed))
+    })
+    .await;
+
+    let (actor_id, org_id, can_read_jobs, can_read_process, routed) = match submitted {
+        Ok(value) => value,
+        Err(error) if error.status().as_u16() == 401 && super::oauth::selected() => {
+            return crate::mcp::oauth_http::invalid_token_reply(ability).ok_or_else(|| safe_error(error));
+        }
+        Err(error) => return Err(safe_error(error)),
+    };
+
+    let mut response = SubmittedResponse {
+        intent: routed.intent,
+        target: routed.target,
+        completed: false,
+        status: None,
+        receipt: None,
+    };
+
+    if wait_ms > 0
+        && can_read_jobs
+        && let Ok(actor) = u64::try_from(actor_id)
+    {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+        let mut check_immediately = matches!(
+            response.intent.state.as_str(),
+            "succeeded" | "failed" | "cancelled" | "unknown"
+        );
+        loop {
+            if !check_immediately {
+                let now = tokio::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let sleep_for = std::time::Duration::from_millis(SYNC_POLL_INTERVAL_MS).min(deadline - now);
+                tokio::time::sleep(sleep_for).await;
+            }
+            check_immediately = false;
+
+            let polled = db::transaction(async |_tx| {
+                let read_ok = ::mcp::caller().is_some_and(|c| c.can("jobs.read"))
+                    && principal("jobs.read")
+                        .await
+                        .is_ok_and(|rp| rp.actor_id == actor_id && rp.organization_id == org_id);
+                if !read_ok {
+                    return Err(laravel::abort(403));
+                }
+                let live_can_read_process = can_read_process
+                    && ::mcp::caller().is_some_and(|c| c.can("process.request"))
+                    && principal("process.request")
+                        .await
+                        .is_ok_and(|pp| pp.actor_id == actor_id && pp.organization_id == org_id);
+                get_project_job::mcp_result(
+                    actor,
+                    &org_id,
+                    &response.target.project_id,
+                    &response.intent.id,
+                    live_can_read_process,
+                )
+                .await
+            })
+            .await;
+
+            match polled {
+                Ok(page) => {
+                    if matches!(
+                        page.status.state.as_str(),
+                        "succeeded" | "failed" | "cancelled" | "unknown"
+                    ) {
+                        response.intent.state = page.status.state.clone();
+                        response.completed = true;
+                        response.status = Some(page.status);
+                        response.receipt = page.receipt;
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    }
+
+    serde_json::to_value(response)
+        .map(::mcp::Reply::structured)
+        .map_err(|_| "Response unavailable".into())
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ContextInput {
@@ -292,6 +438,7 @@ struct ReadInput {
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    wait_ms: Option<u64>,
     path: String,
     offset: Option<i64>,
     length: Option<u32>,
@@ -304,6 +451,7 @@ struct ListDirectoryInput {
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    wait_ms: Option<u64>,
     path: String,
     depth: Option<u8>,
 }
@@ -315,6 +463,7 @@ struct ReadMultipleInput {
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    wait_ms: Option<u64>,
     paths: Vec<String>,
 }
 #[derive(Deserialize)]
@@ -325,6 +474,7 @@ struct FileInfoInput {
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    wait_ms: Option<u64>,
     path: String,
 }
 #[derive(Deserialize)]
@@ -335,6 +485,7 @@ struct RepoBriefInput {
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    wait_ms: Option<u64>,
     path: Option<String>,
     max_depth: Option<u8>,
 }
@@ -346,6 +497,7 @@ struct CodeOutlineInput {
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    wait_ms: Option<u64>,
     path: String,
 }
 #[derive(Deserialize)]
@@ -356,6 +508,7 @@ struct ReadSymbolInput {
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    wait_ms: Option<u64>,
     path: String,
     symbol: String,
     include_doc: Option<bool>,
@@ -368,6 +521,7 @@ struct SearchInput {
     machine: Option<String>,
     workspace: Option<String>,
     request_id: Option<String>,
+    wait_ms: Option<u64>,
     paths: Vec<String>,
     query: String,
     search_type: Option<String>,
@@ -407,6 +561,7 @@ struct CompareMachinesInput {
     machines: Option<Vec<String>>,
     workspace: Option<String>,
     request_id: Option<String>,
+    wait_ms: Option<u64>,
     kind: Option<String>,
     path: Option<String>,
     job_ids: Option<Vec<String>>,
@@ -443,6 +598,7 @@ fn submit_base(name: &str, description: &str) -> ::mcp::Tool {
             "request_id",
             "Optional idempotency key (UUID or short string; auto-generated if omitted; reuse on retry)",
         )
+        .argument("wait_ms", wait_ms_schema(), false)
         .requires("jobs.submit")
         .meta(crate::mcp::oauth_http::tool_metadata("jobs.submit"))
         .only_adds()
@@ -513,7 +669,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "list_directory",
-            "Submit a bounded directory listing; root is '.'. Optional depth (1-4) enables recursive listing. Local consent required. Returns pending job; poll get_job_result.",
+            "Submit a bounded directory listing; root is '.'. Optional depth (1-4) enables recursive listing. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
         .text("path", "Relative directory path or '.' for workspace root")
         .argument(
@@ -522,7 +678,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: ListDirectoryInput| async move {
-            scoped("jobs.submit", async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
@@ -545,7 +701,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "read_file",
-            "Submit bounded file read with optional line range or negative tail offset; returns a pending job, not file contents. Local Runner consent is required. Poll get_job_result.",
+            "Submit bounded file read with optional line range or negative tail offset. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
         .text("path", "Relative file path")
         .argument(
@@ -559,7 +715,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: ReadInput| async move {
-            scoped("jobs.submit", async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
@@ -583,7 +739,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "read_multiple_files",
-            "Submit a bounded batch read of up to 16 relative files in one job; individual file errors do not abort the batch. Local consent required. Poll get_job_result.",
+            "Submit a bounded batch read of up to 16 relative files in one job; individual file errors do not abort the batch. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
         .argument(
             "paths",
@@ -591,7 +747,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             true,
         )
         .handle_with(|i: ReadMultipleInput| async move {
-            scoped("jobs.submit", async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
@@ -611,11 +767,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "get_file_info",
-            "Submit a bounded metadata lookup for a relative file or directory (size, permissions, timestamps, UTF-8 line count, and SHA-256 revision). Local consent required. Poll get_job_result.",
+            "Submit a bounded metadata lookup for a relative file or directory (size, permissions, timestamps, UTF-8 line count, and SHA-256 revision). Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
         .text("path", "Relative file or directory path, or '.' for workspace root")
         .handle_with(|i: FileInfoInput| async move {
-            scoped("jobs.submit", async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
@@ -635,7 +791,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "get_repo_brief",
-            "Submit a single-call workspace overview returning detected stack/manifests, compact directory tree, README excerpt, and git branch/HEAD commit without invoking a shell. Local consent required. Poll get_job_result.",
+            "Submit a single-call workspace overview returning detected stack/manifests, compact directory tree, README excerpt, and git branch/HEAD commit without invoking a shell. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
         .optional_text("path", "Relative subdirectory or '.' for workspace root (default: '.')")
         .argument(
@@ -644,7 +800,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: RepoBriefInput| async move {
-            scoped("jobs.submit", async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
@@ -667,11 +823,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "get_code_outline",
-            "Submit a structural symbol outline for a source file (Rust, TypeScript/JS, Python, Go, PHP) returning symbol names, kinds, signatures, and 1-based line ranges without reading the full file body. Local consent required. Poll get_job_result.",
+            "Submit a structural symbol outline for a source file (Rust, TypeScript/JS, Python, Go, PHP) returning symbol names, kinds, signatures, and 1-based line ranges without reading the full file body. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
         .text("path", "Relative source file path")
         .handle_with(|i: CodeOutlineInput| async move {
-            scoped("jobs.submit", async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
@@ -691,7 +847,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "read_symbol",
-            "Submit a targeted read of a single named symbol (function, struct, class, method, trait, interface, type) from a source file along with its line range and file SHA-256 revision. Saves up to 90% tokens compared to read_file. Local consent required. Poll get_job_result.",
+            "Submit a targeted read of a single named symbol (function, struct, class, method, trait, interface, type) from a source file along with its line range and file SHA-256 revision. Saves up to 90% tokens compared to read_file. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
         .text("path", "Relative source file path")
         .text("symbol", "Exact symbol name (or Parent::method / Parent.method)")
@@ -701,7 +857,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: ReadSymbolInput| async move {
-            scoped("jobs.submit", async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
@@ -725,7 +881,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         submit_base(
             "start_search",
-            "Submit bounded recursive file or content search in relative paths (files or directories, including '.'). Use search_type='files' to find/list files by name/glob (e.g. '*' or '*.rs'), or search_type='content' (default) to search text inside files. Local Runner consent required. Poll get_job_result.",
+            "Submit bounded recursive file or content search in relative paths (files or directories, including '.'). Use search_type='files' to find/list files by name/glob (e.g. '*' or '*.rs'), or search_type='content' (default) to search text inside files. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.",
         )
         .argument(
             "paths",
@@ -758,7 +914,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: SearchInput| async move {
-            scoped("jobs.submit", async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |p| {
                 create_project_intent::execute(
                     scope_opt(&p, i.organization_id.as_deref())?,
                     &p.organization_id,
@@ -929,7 +1085,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         base(
             "compare_machines",
-            "Compare repository state (git branch/commit/stack) or a specific file's revision/size across multiple machines. Omit job_ids to fan out in one call, then pass job_ids to collect & diff.",
+            "Compare repository state (git branch/commit/stack) or a specific file's revision/size across multiple machines. Omit job_ids to fan out in one call (waits briefly for inline comparison when runners are online), or pass job_ids to collect & diff.",
         )
         .optional_text(
             "organization_id",
@@ -946,6 +1102,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "request_id",
             "Optional idempotency key for fan-out phase (UUID or short string; auto-generated if omitted)",
         )
+        .argument("wait_ms", wait_ms_schema(), false)
         .argument(
             "kind",
             json!({"type":"string","enum":["repo_brief","file_info"],"description":"Comparison kind (default: 'repo_brief')"}),
@@ -960,31 +1117,37 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .requires("jobs.submit")
         .meta(crate::mcp::oauth_http::tool_metadata("jobs.submit"))
         .handle_with(|i: CompareMachinesInput| async move {
-            scoped("jobs.submit", async |p| {
+            let wait_ms = effective_wait_ms(i.wait_ms).map_err(safe_error)?;
+            let phase = db::transaction(async |_tx| {
+                let p = principal("jobs.submit").await?;
                 let actor = scope_opt(&p, i.organization_id.as_deref())?;
+                let actor_id = p.actor_id;
+                let org_id = p.organization_id.clone();
+                let project_id = if uuid::Uuid::parse_str(&i.project).is_ok() {
+                    i.project.clone()
+                } else {
+                    project_context::get(actor, &org_id, &i.project).await?.project.id
+                };
                 if let Some(job_ids) = i.job_ids {
-                    let project_id = if uuid::Uuid::parse_str(&i.project).is_ok() {
-                        i.project
-                    } else {
-                        project_context::get(actor, &p.organization_id, &i.project)
-                            .await?
-                            .project
-                            .id
-                    };
                     let res = crate::domains::jobs::actions::compare_machines::collect(
                         actor,
-                        &p.organization_id,
+                        &org_id,
                         &project_id,
                         &job_ids,
                     )
                     .await?;
-                    serde_json::to_value(res).map_err(|_| laravel::abort(500))
+                    let value = serde_json::to_value(res).map_err(|_| laravel::abort(500))?;
+                    Ok((actor_id, org_id, project_id, false, None, value))
                 } else {
+                    let can_read_jobs = ::mcp::caller().is_some_and(|c| c.can("jobs.read"))
+                        && principal("jobs.read")
+                            .await
+                            .is_ok_and(|rp| rp.actor_id == actor_id && rp.organization_id == org_id);
                     let req_id = resolve_request_id(i.request_id)?;
                     let kind = i.kind.unwrap_or_else(|| "repo_brief".into());
                     let res = crate::domains::jobs::actions::compare_machines::fanout(
                         actor,
-                        &p.organization_id,
+                        &org_id,
                         &i.project,
                         i.machines,
                         i.workspace,
@@ -993,10 +1156,66 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                         i.path,
                     )
                     .await?;
-                    serde_json::to_value(res).map_err(|_| laravel::abort(500))
+                    let ids = if !res.job_ids.is_empty() {
+                        Some(res.job_ids.clone())
+                    } else {
+                        None
+                    };
+                    let value = serde_json::to_value(res).map_err(|_| laravel::abort(500))?;
+                    Ok((actor_id, org_id, project_id, can_read_jobs, ids, value))
                 }
             })
-            .await
+            .await;
+
+            let (actor_id, org_id, project_id, can_read_jobs, job_ids, mut value) = match phase {
+                Ok(v) => v,
+                Err(error) if error.status().as_u16() == 401 && super::oauth::selected() => {
+                    return crate::mcp::oauth_http::invalid_token_reply("jobs.submit")
+                        .ok_or_else(|| safe_error(error));
+                }
+                Err(error) => return Err(safe_error(error)),
+            };
+
+            if wait_ms > 0
+                && can_read_jobs
+                && let Some(ids) = job_ids
+                && let Ok(actor) = u64::try_from(actor_id)
+            {
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    let sleep_for = std::time::Duration::from_millis(SYNC_POLL_INTERVAL_MS).min(deadline - now);
+                    tokio::time::sleep(sleep_for).await;
+
+                    let polled = db::transaction(async |_tx| {
+                        let read_ok = ::mcp::caller().is_some_and(|c| c.can("jobs.read"))
+                            && principal("jobs.read")
+                                .await
+                                .is_ok_and(|rp| rp.actor_id == actor_id && rp.organization_id == org_id);
+                        if !read_ok {
+                            return Err(laravel::abort(403));
+                        }
+                        crate::domains::jobs::actions::compare_machines::collect(actor, &org_id, &project_id, &ids)
+                            .await
+                    })
+                    .await;
+                    match polled {
+                        Ok(agg) if agg.all_completed => {
+                            if let Ok(v) = serde_json::to_value(agg) {
+                                value = v;
+                            }
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+            }
+
+            Ok(::mcp::Reply::structured(value))
         }),
     );
     let mut tools = vec![
