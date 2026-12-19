@@ -74,13 +74,22 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                 laravel::abort_unless(offer.state=="pending_approval"&&offer.dispatch_id.is_none(),409)?;
                 local_mcp::verify_process_origin(&id).await?;
                 crypto::verify(&key,&signature,&offer.proof_message())?;
+                let lease_secs: i32 = if offer.owner_shell() {
+                    if let crate::domains::jobs::dto::intent::Operation::StartProcess { runtime_ms, .. } = &offer.operation {
+                        (((*runtime_ms as i32) + 999) / 1000 + 90).max(120)
+                    } else {
+                        120
+                    }
+                } else {
+                    120
+                };
                 let dispatch_id=db::query!(tx,"UPDATE remote_job_intents SET state='claimed',process_managed=true,
                     managed_session_id=CAST({session} AS uuid),dispatch_id=gen_random_uuid(),claimed_at=statement_timestamp(),
-                    lease_expires_at=statement_timestamp()+interval '120 seconds'
+                    lease_expires_at=statement_timestamp()+make_interval(secs => CAST({lease_secs} AS double precision))
                     WHERE id=CAST({id} AS uuid) AND state='pending_approval' AND created_at>clock_timestamp()-interval '24 hours'
                     RETURNING dispatch_id::text").scalar::<String>().await?.or_abort(409)?;
                 audit(tx,&id,"claimed").await?;
-                Ok(Outcome::Lease(Lease{dispatch_id,expires_in:120}))
+                Ok(Outcome::Lease(Lease{dispatch_id,expires_in:lease_secs as u32}))
             },
             Command::Check{dispatch_id,..}=>{
                 let dispatch=dispatch_id.to_string();
@@ -111,7 +120,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
                 let action=db::query!(tx,"SELECT COALESCE(process_control_request,'current') FROM remote_job_intents
                     WHERE id=CAST({id} AS uuid) AND state='claimed' AND process_managed
                     AND operation->>'recipe' IN ('workspace_probe_hold_v1','workspace_manifest_check_v1','workspace_executable_v1','owner_shell_v1','verify_v1','git_ops_v1','patch_verify_v1','service_inspect_v1') AND process_authorized_at IS NOT NULL
-                    AND dispatch_id=CAST({dispatch} AS uuid) AND managed_session_id=CAST({session} AS uuid)
+                    AND dispatch_id=CAST({dispatch} AS uuid) AND (managed_session_id=CAST({session} AS uuid) OR operation->>'recipe'='owner_shell_v1')
                     AND lease_expires_at>clock_timestamp()").scalar::<String>().await?.or_abort(409)?;
                 Ok(match action.as_str(){"continue"=>Outcome::ContinueRequested,"stop"=>Outcome::StopRequested,"current"=>Outcome::Current,_=>return Err(laravel::abort(409))})
             },

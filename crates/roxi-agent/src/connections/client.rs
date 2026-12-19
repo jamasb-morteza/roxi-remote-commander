@@ -15,7 +15,9 @@ use tokio_tungstenite::{
 use url::Url;
 use uuid::Uuid;
 pub(super) const LIMIT: usize = 256 * 1024;
+pub(super) const OPS_LIMIT: usize = 2_621_440;
 pub(super) const WAIT: Duration = Duration::from_secs(8);
+pub(super) const OPS_WAIT: Duration = Duration::from_secs(15);
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Welcome {
@@ -156,12 +158,17 @@ pub(super) async fn connect_session(
     );
     req.headers_mut()
         .insert("sec-websocket-protocol", protocol.parse().map_err(|_| Error::Invalid)?);
+    let max_frame = if protocol == super::managed_ops::OPS_SUBPROTOCOL {
+        OPS_LIMIT
+    } else {
+        LIMIT
+    };
     let config = WebSocketConfig::default()
         .read_buffer_size(4096)
         .write_buffer_size(4096)
-        .max_write_buffer_size(LIMIT + 8192)
-        .max_message_size(Some(LIMIT))
-        .max_frame_size(Some(LIMIT));
+        .max_write_buffer_size(max_frame + 8192)
+        .max_message_size(Some(max_frame))
+        .max_frame_size(Some(max_frame));
     let (mut socket, response) = match timeout(WAIT, client_async_with_config(req, tls, Some(config))).await {
         Ok(Ok(v)) => v,
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(r))) if matches!(r.status().as_u16(), 401 | 403) => {

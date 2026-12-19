@@ -235,8 +235,8 @@ fn owner_shell_contract_is_identical_at_hub_and_agent() {
         "kind": "start_process",
         "recipe": "owner_shell_v1",
         "cwd": "src/app",
-        "runtime_ms": 60000,
-        "output_limit_bytes": 32768,
+        "runtime_ms": 600000,
+        "output_limit_bytes": 1048576,
         "shell_command": "git status -sb && echo سلام"
     });
     let hub: Operation = serde_json::from_value(input.clone()).unwrap();
@@ -249,11 +249,11 @@ fn owner_shell_contract_is_identical_at_hub_and_agent() {
         ("shell_command", json!("")),
         ("shell_command", json!("   \t\n ")),
         ("shell_command", json!("echo bad\0cmd")),
-        ("shell_command", json!("x".repeat(4097))),
+        ("shell_command", json!("x".repeat(16385))),
         ("shell_command", Value::Null),
-        ("runtime_ms", json!(60001)),
+        ("runtime_ms", json!(600001)),
         ("runtime_ms", json!(99)),
-        ("output_limit_bytes", json!(32769)),
+        ("output_limit_bytes", json!(1048577)),
         ("cwd", json!("../escape")),
         ("recipe", json!("workspace_probe_v1")),
         (
@@ -749,6 +749,136 @@ async fn ops_subprotocol_multiplexes_heartbeat_list_pending_and_owner_shell_life
     assert_eq!(stderr_page["result"]["structuredContent"]["data"], "warn\n");
     assert_eq!(stderr_page["result"]["structuredContent"]["source"], "receipt");
     assert_eq!(stderr_page["result"]["structuredContent"]["eof"], true);
+
+    // 7. Verify `run_command` ergonomics, raised owner_shell_v1 limits (10 min / 1 MiB / 32 KiB chunks),
+    //    dynamic lease (>120s), and 16 KiB output pagination past 64 KiB.
+    let big_cmd_res = mcp_call(
+        "run_command",
+        json!({
+            "project": project,
+            "cmd": "head -c 98304 /dev/zero | tr '\\0' 'z'",
+            "timeout_ms": 300_000,
+            "output_limit_bytes": 1_048_576,
+            "wait_ms": 0
+        }),
+    )
+    .await;
+    let big_job_id = big_cmd_res["result"]["structuredContent"]["intent"]["id"]
+        .as_str()
+        .expect("run_command intent id")
+        .to_owned();
+
+    let big_offer_reply = send_ops(
+        &mut ws,
+        session_id,
+        generation,
+        &mut seq,
+        json!({"lane": "process", "command": {"kind": "offer", "job_id": big_job_id}}),
+    )
+    .await;
+    assert_eq!(big_offer_reply["result"]["kind"], "offer");
+    let big_offer: ProcessOffer = serde_json::from_value(big_offer_reply["result"]["data"].clone()).unwrap();
+    assert!(big_offer.owner_shell());
+
+    let big_sig = hex::encode(device_key.sign(big_offer.proof_message().as_bytes()).as_ref());
+    let big_claim = send_ops(
+        &mut ws,
+        session_id,
+        generation,
+        &mut seq,
+        json!({
+            "lane": "process",
+            "command": {"kind": "claim", "job_id": big_job_id, "signature": big_sig}
+        }),
+    )
+    .await;
+    assert_eq!(big_claim["result"]["kind"], "lease");
+    assert_eq!(
+        big_claim["result"]["data"]["expires_in"], 390,
+        "expected dynamic lease 300s + 90s = 390s"
+    );
+    let big_dispatch = big_claim["result"]["data"]["dispatch_id"].as_str().unwrap().to_owned();
+
+    let big_auth = send_ops(
+        &mut ws,
+        session_id,
+        generation,
+        &mut seq,
+        json!({
+            "lane": "process",
+            "command": {"kind": "authorize", "job_id": big_job_id, "dispatch_id": big_dispatch}
+        }),
+    )
+    .await;
+    assert_eq!(big_auth["result"]["kind"], "authorized");
+
+    // Stream three 32 KiB chunks (98,304 bytes total > 64 KiB).
+    let chunk_32k = "z".repeat(32_768);
+    for idx in 0u32..3 {
+        let out = send_ops(
+            &mut ws,
+            session_id,
+            generation,
+            &mut seq,
+            json!({
+                "lane": "process",
+                "command": {
+                    "kind": "output",
+                    "job_id": big_job_id,
+                    "dispatch_id": big_dispatch,
+                    "stderr": false,
+                    "cursor": idx * 32_768,
+                    "data": chunk_32k
+                }
+            }),
+        )
+        .await;
+        assert_eq!(out["result"]["kind"], "output_accepted");
+    }
+
+    let big_stdout = "z".repeat(98_304);
+    let big_comp = send_ops(
+        &mut ws,
+        session_id,
+        generation,
+        &mut seq,
+        json!({
+            "lane": "process",
+            "command": {
+                "kind": "complete",
+                "job_id": big_job_id,
+                "dispatch_id": big_dispatch,
+                "receipt": {
+                    "state": "succeeded",
+                    "exit_code": 0,
+                    "stdout": big_stdout,
+                    "stderr": "",
+                    "truncated": false
+                }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(big_comp["result"]["kind"], "completion");
+    assert_eq!(big_comp["result"]["data"]["state"], "succeeded");
+
+    let tail_page = mcp_call(
+        "read_process_output",
+        json!({
+            "organization_id": org,
+            "project_id": project,
+            "job_id": big_job_id,
+            "stream": "stdout",
+            "cursor": 81_920,
+            "max_bytes": 16_384
+        }),
+    )
+    .await;
+    assert_eq!(
+        tail_page["result"]["structuredContent"]["data"].as_str().unwrap().len(),
+        16_384
+    );
+    assert_eq!(tail_page["result"]["structuredContent"]["eof"], true);
 
     let _ = ws.close(None).await;
     server.abort();

@@ -46,9 +46,14 @@ pub struct Receipt {
     pub stderr: String,
     pub truncated: bool,
 }
+const DEFAULT_MAX_RECEIPT_BYTES: usize = 65_536;
+
 impl Receipt {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.stdout.len() + self.stderr.len() > 65536 {
+        self.validate_with_limit(DEFAULT_MAX_RECEIPT_BYTES)
+    }
+    pub(crate) fn validate_with_limit(&self, max_bytes: usize) -> Result<()> {
+        if self.stdout.len() + self.stderr.len() > max_bytes {
             return Err(Error::Capacity);
         }
         if self.state == TerminalState::Succeeded && self.exit_code != Some(0)
@@ -77,14 +82,21 @@ pub(crate) struct SandboxRuntime {
 pub struct Journal {
     pool: SqlitePool,
     profile: Uuid,
+    max_receipt_bytes: usize,
     _lock: File,
 }
 impl Journal {
     pub async fn open(dir: &Path, profile: Uuid) -> Result<Self> {
-        Self::open_named(dir, profile, "journal.sqlite").await
+        Self::open_named(dir, profile, "journal.sqlite", DEFAULT_MAX_RECEIPT_BYTES).await
     }
     pub async fn open_process(dir: &Path, profile: Uuid) -> Result<Self> {
-        let journal = Self::open_named(dir, profile, "process-journal.sqlite").await?;
+        let journal = Self::open_named(
+            dir,
+            profile,
+            "process-journal.sqlite",
+            crate::jobs::process::OWNER_SHELL_MAX_OUTPUT_BYTES as usize,
+        )
+        .await?;
         let mut tx = journal.pool.begin().await?;
         let version: i64 = sqlx::query_scalar("PRAGMA user_version").fetch_one(&mut *tx).await?;
         if version == 0 {
@@ -109,7 +121,20 @@ impl Journal {
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("PRAGMA user_version=2").execute(&mut *tx).await?;
-        } else if version != 2 {
+        }
+        if version <= 2 {
+            sqlx::query("CREATE TABLE job_receipts_v3 (job_id TEXT PRIMARY KEY REFERENCES jobs(id),body TEXT NOT NULL CHECK(length(body)<=2621440))")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO job_receipts_v3 SELECT job_id,body FROM job_receipts")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DROP TABLE job_receipts").execute(&mut *tx).await?;
+            sqlx::query("ALTER TABLE job_receipts_v3 RENAME TO job_receipts")
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("PRAGMA user_version=3").execute(&mut *tx).await?;
+        } else if version != 3 {
             return Err(Error::Invalid);
         }
         sqlx::query("CREATE TABLE IF NOT EXISTS process_sandbox_runtime(job_id TEXT PRIMARY KEY REFERENCES jobs(id),run_id TEXT UNIQUE NOT NULL,phase TEXT NOT NULL CHECK(phase IN ('staging','creating','created')),container_id TEXT,CHECK((phase='created' AND container_id IS NOT NULL AND length(container_id)=64) OR (phase<>'created' AND container_id IS NULL)))").execute(&mut *tx).await?;
@@ -266,7 +291,7 @@ impl Journal {
             .bind(job.id.to_string()).bind(job.project_id.to_string()).bind(job.workspace_id.to_string()).bind(actor).bind(digest).fetch_optional(&self.pool).await?)
     }
     pub async fn open_mutation(dir: &Path, profile: Uuid) -> Result<Self> {
-        let journal = Self::open_named(dir, profile, "mutation-journal.sqlite").await?;
+        let journal = Self::open_named(dir, profile, "mutation-journal.sqlite", DEFAULT_MAX_RECEIPT_BYTES).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS mutation_commit_grants (job_id TEXT PRIMARY KEY REFERENCES jobs(id),created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))")
             .execute(&journal.pool).await?;
         sqlx::query("CREATE TABLE IF NOT EXISTS mutation_staging (job_id TEXT PRIMARY KEY REFERENCES jobs(id),body TEXT NOT NULL CHECK(length(body)<=16384))")
@@ -342,7 +367,7 @@ impl Journal {
             Ok(count)
         }
     }
-    async fn open_named(dir: &Path, profile: Uuid, filename: &str) -> Result<Self> {
+    async fn open_named(dir: &Path, profile: Uuid, filename: &str, max_receipt_bytes: usize) -> Result<Self> {
         platform::check_private_dir(dir)?;
         if dir.file_name().and_then(|v| v.to_str()) != Some(profile.to_string().as_str()) {
             return Err(Error::Invalid);
@@ -398,6 +423,7 @@ impl Journal {
         Ok(Self {
             pool,
             profile,
+            max_receipt_bytes,
             _lock: f,
         })
     }
@@ -510,7 +536,7 @@ impl Journal {
     /// Unknown outcomes cannot be overwritten by this method.
     pub async fn complete(&self, job: JobIdentity, receipt: &Receipt) -> Result<()> {
         let actor = job.validate()?;
-        receipt.validate()?;
+        receipt.validate_with_limit(self.max_receipt_bytes)?;
         let mut tx = self.pool.begin().await?;
         let state: Option<String> =
             sqlx::query_scalar("SELECT state FROM jobs WHERE id=? AND project_id=? AND workspace_id=? AND actor_id=?")

@@ -38,6 +38,26 @@ struct StartInput {
 #[cfg(feature = "local-mcp-oauth")]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct RunCommandInput {
+    organization_id: Option<String>,
+    project: Option<String>,
+    #[serde(alias = "device_id", alias = "deviceId")]
+    machine: Option<String>,
+    workspace: Option<String>,
+    request_id: Option<String>,
+    #[serde(alias = "cmd", alias = "shell_command", alias = "shellCommand")]
+    command: String,
+    #[serde(alias = "working_dir", alias = "workdir")]
+    cwd: Option<String>,
+    #[serde(alias = "runtime_ms", alias = "runtimeMs", alias = "timeoutMs")]
+    timeout_ms: Option<u32>,
+    #[serde(alias = "max_output_bytes", alias = "outputLimitBytes")]
+    output_limit_bytes: Option<u32>,
+    wait_ms: Option<u64>,
+}
+#[cfg(feature = "local-mcp-oauth")]
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ServiceInspectInput {
     organization_id: Option<String>,
     project: Option<String>,
@@ -222,6 +242,70 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
     };
     #[cfg(feature = "local-mcp-oauth")]
     if local_enabled {
+        ::mcp::register(
+            ::mcp::Tool::new(
+                "run_command",
+                "Run a shell command inside a granted project workspace (requires explicit local allow_owner_shell policy). Defaults: cwd='.', timeout_ms=60000 (up to 600000ms / 10 min), output_limit_bytes=262144 (up to 1048576 / 1 MiB). Waits briefly for inline completion; for longer commands poll get_job_result, query_output, read_process_output, or stop with kill_process.",
+            )
+            .optional_text("organization_id", "Optional organization UUID; defaults to authenticated organization")
+            .optional_text("project", "Project UUID or exact unique name; optional when organization has one project")
+            .optional_text("machine", "Machine alias, display name, device UUID, id:<UUID>, or role:<role>; optional when project has one machine")
+            .optional_text("workspace", "Granted workspace UUID or exact name")
+            .optional_text("request_id", "Optional idempotency key (UUID or short string; auto-generated if omitted)")
+            .optional_text("command", "Required shell command to execute (up to 16 KiB; aliases: cmd, shell_command, shellCommand)")
+            .optional_text("cwd", "Workspace-relative directory (default: '.'; aliases: working_dir, workdir)")
+            .argument(
+                "timeout_ms",
+                json!({"type":"integer","minimum":100,"maximum":600000,"description":"Command timeout in milliseconds (default: 60000; max: 600000 / 10 minutes; alias: runtime_ms)"}),
+                false,
+            )
+            .argument(
+                "output_limit_bytes",
+                json!({"type":"integer","minimum":1,"maximum":1048576,"description":"Combined stdout/stderr capture limit in bytes (default: 262144 / 256 KiB; max: 1048576 / 1 MiB; alias: max_output_bytes)"}),
+                false,
+            )
+            .argument("wait_ms", wait_ms_schema(), false)
+            .requires("process.request")
+            .meta(crate::mcp::oauth_http::tool_metadata("process.request"))
+            .only_adds()
+            .idempotent()
+            .closed_world()
+            .handle_with(|i: RunCommandInput| async move {
+                scoped_submit("process.request", i.wait_ms, async |scope| {
+                    let project = i.project.unwrap_or_default();
+                    let org_id = scope
+                        .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                        .await?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(scope.actor, &org_id).await?;
+                    create_project_intent::execute_with_origin(
+                        scope.actor,
+                        &org_id,
+                        &project,
+                        TargetSelector {
+                            machine: i.machine.unwrap_or_default(),
+                            workspace: i.workspace,
+                        },
+                        resolve_request_id(i.request_id)?,
+                        Operation::StartProcess {
+                            recipe: ProcessRecipe::OwnerShellV1,
+                            cwd: i.cwd.unwrap_or_else(|| ".".into()),
+                            runtime_ms: i.timeout_ms.unwrap_or(60_000),
+                            output_limit_bytes: i.output_limit_bytes.unwrap_or(262_144),
+                            executable: None,
+                            shell_command: Some(i.command),
+                            verify: None,
+                            git_ops: None,
+                            patch_verify: None,
+                            service_inspect: None,
+                        },
+                        Some(&origin),
+                    )
+                    .await
+                })
+                .await
+            }),
+        );
         ::mcp::register(
             ::mcp::Tool::new(
                 "run_verify",
@@ -625,10 +709,10 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         .argument("wait_ms", wait_ms_schema(), false)
         .argument("recipe",json!({"type":"string","enum":recipes}),true)
         .text("cwd","Workspace-relative directory or '.'")
-        .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":60000}),true)
-        .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":32768,"description":"Combined stdout/stderr byte budget. Manifest check requires at least 128 bytes."}),true)
+        .argument("runtime_ms",json!({"type":"integer","minimum":100,"maximum":600000,"description":"Timeout in milliseconds (up to 600000 for owner_shell_v1, 60000 for structured recipes)"}),true)
+        .argument("output_limit_bytes",json!({"type":"integer","minimum":1,"maximum":1048576,"description":"Combined stdout/stderr byte budget (up to 1048576 / 1 MiB for owner_shell_v1, 32768 for other recipes). Manifest check requires at least 128 bytes."}),true)
         .argument("executable",json!({"type":"object","additionalProperties":false,"required":["image","entry","argv"],"properties":{"image":{"type":"string","description":"Pinned local sha256 image ID"},"entry":{"type":"string","description":"Absolute executable path in approved image"},"argv":{"type":"array","maxItems":64,"items":{"type":"string"}}}}),false)
-        .optional_text("shell_command","Shell command for owner_shell_v1 (requires explicit local allow_owner_shell policy)")
+        .optional_text("shell_command","Shell command for owner_shell_v1 (up to 16 KiB; requires explicit local allow_owner_shell policy)")
         .argument("verify",json!({"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"type":"string","enum":["auto","cargo_check","cargo_test","tsc","npm_test","pytest","go_test"]},"target":{"type":"string"}}}),false)
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).only_adds().idempotent().closed_world()
         .handle_with(|i:StartInput|async move{
@@ -656,8 +740,8 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         .text("project_id", "Resolved project UUID")
         .text("job_id", "Process request UUID")
         .argument("stream", json!({"type":"string","enum":["stdout","stderr"]}), true)
-        .argument("cursor", json!({"type":"integer","minimum":0,"maximum":32768}), false)
-        .argument("max_bytes", json!({"type":"integer","minimum":4,"maximum":4096}), false)
+        .argument("cursor", json!({"type":"integer","minimum":0,"maximum":1048576}), false)
+        .argument("max_bytes", json!({"type":"integer","minimum":4,"maximum":16384}), false)
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).idempotent().closed_world()
         .handle_with(|i: OutputInput| async move {
             scoped("process.request", async |scope| {

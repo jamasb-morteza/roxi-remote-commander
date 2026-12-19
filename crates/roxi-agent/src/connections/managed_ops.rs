@@ -3,7 +3,7 @@
 use crate::{
     Error, Result,
     connections::{
-        client::{self, Body, Frame, LIMIT, Socket, WAIT, Welcome},
+        client::{self, Body, Frame, OPS_LIMIT, OPS_WAIT, Socket, Welcome},
         credentials::{Access, Principal},
         managed_process::ControlRequest,
     },
@@ -135,6 +135,13 @@ enum ProcessCmd<'a> {
         dispatch_id: Uuid,
     },
     Output {
+        job_id: Uuid,
+        dispatch_id: Uuid,
+        stderr: bool,
+        cursor: u32,
+        data: &'a str,
+    },
+    RecoverOutput {
         job_id: Uuid,
         dispatch_id: Uuid,
         stderr: bool,
@@ -315,23 +322,23 @@ impl ManagedOpsSession {
         }
         self.pace().await;
         let body = serde_json::to_string(frame).map_err(|_| Error::Invalid)?;
-        if body.len() > LIMIT {
+        if body.len() > OPS_LIMIT {
             return Err(Error::Capacity);
         }
         self.usable = false;
-        timeout(WAIT, self.socket.send(Message::Text(body.into())))
+        timeout(OPS_WAIT, self.socket.send(Message::Text(body.into())))
             .await
             .map_err(|_| Error::Transport)?
             .map_err(|_| Error::Transport)?;
         let msg = loop {
-            let incoming = timeout(WAIT, self.socket.next())
+            let incoming = timeout(OPS_WAIT, self.socket.next())
                 .await
                 .map_err(|_| Error::Transport)?
                 .ok_or(Error::Transport)?
                 .map_err(|_| Error::Transport)?;
             match incoming {
                 Message::Ping(_) => {
-                    timeout(WAIT, self.socket.flush())
+                    timeout(OPS_WAIT, self.socket.flush())
                         .await
                         .map_err(|_| Error::Transport)?
                         .map_err(|_| Error::Transport)?;
@@ -592,7 +599,7 @@ impl ManagedOpsSession {
             .await?
         {
             OpsOutcome::Process(ProcessOutcome::Lease(lease))
-                if !lease.dispatch_id.is_nil() && lease.expires_in == 120 =>
+                if !lease.dispatch_id.is_nil() && (120..=720).contains(&lease.expires_in) =>
             {
                 Ok(lease)
             }
@@ -633,6 +640,33 @@ impl ManagedOpsSession {
     ) -> Result<u32> {
         match self
             .call(OpsCommand::Process(ProcessCmd::Output {
+                job_id,
+                dispatch_id,
+                stderr,
+                cursor,
+                data,
+            }))
+            .await?
+        {
+            OpsOutcome::Process(ProcessOutcome::OutputAccepted { next_cursor })
+                if next_cursor == cursor.saturating_add(data.len() as u32) =>
+            {
+                Ok(next_cursor)
+            }
+            _ => Err(Error::Authentication),
+        }
+    }
+
+    pub async fn process_recover_output(
+        &mut self,
+        job_id: Uuid,
+        dispatch_id: Uuid,
+        stderr: bool,
+        cursor: u32,
+        data: &str,
+    ) -> Result<u32> {
+        match self
+            .call(OpsCommand::Process(ProcessCmd::RecoverOutput {
                 job_id,
                 dispatch_id,
                 stderr,

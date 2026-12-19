@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub const OPS_SUBPROTOCOL: &str = "roxi.device.ops.v1";
+pub const OPS_MAX_FRAME_BYTES: usize = 2_621_440;
 
 #[derive(Clone, Debug, Serialize, Deserialize, db::FromRow)]
 #[serde(deny_unknown_fields)]

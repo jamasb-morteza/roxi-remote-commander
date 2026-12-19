@@ -1362,6 +1362,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         ]);
         if local_interaction {
             tools.extend([
+                "run_command",
                 "interact_process",
                 "interact_with_process",
                 "kill_process",

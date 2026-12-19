@@ -266,7 +266,7 @@ impl Operation {
                             && service_inspect.is_none()
                             && (cwd == "." || directory_path(cwd))
                             && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
-                            && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
+                            && (1..=super::process::OWNER_SHELL_MAX_OUTPUT_BYTES).contains(output_limit_bytes)
                             && shell_command
                                 .as_deref()
                                 .is_some_and(super::process::valid_shell_command),
@@ -281,7 +281,7 @@ impl Operation {
                             && patch_verify.is_none()
                             && service_inspect.is_none()
                             && (cwd == "." || directory_path(cwd))
-                            && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
+                            && (100..=super::process::TOOL_PROCESS_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
                             && verify.as_ref().is_some_and(super::process::VerifySpec::valid),
                         "invalid_process_parameters",
@@ -295,7 +295,7 @@ impl Operation {
                             && patch_verify.is_none()
                             && service_inspect.is_none()
                             && (cwd == "." || directory_path(cwd))
-                            && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
+                            && (100..=super::process::TOOL_PROCESS_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
                             && git_ops.as_ref().is_some_and(super::process::GitOpsSpec::valid),
                         "invalid_process_parameters",
@@ -309,7 +309,7 @@ impl Operation {
                             && git_ops.is_none()
                             && service_inspect.is_none()
                             && (cwd == "." || directory_path(cwd))
-                            && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
+                            && (100..=super::process::TOOL_PROCESS_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
                             && patch_verify
                                 .as_ref()
@@ -325,7 +325,7 @@ impl Operation {
                             && git_ops.is_none()
                             && patch_verify.is_none()
                             && cwd == "."
-                            && (100..=super::process::OWNER_SHELL_MAX_RUNTIME_MS).contains(runtime_ms)
+                            && (100..=super::process::TOOL_PROCESS_MAX_RUNTIME_MS).contains(runtime_ms)
                             && (1..=super::process::MAX_OUTPUT_BYTES).contains(output_limit_bytes)
                             && service_inspect
                                 .as_ref()

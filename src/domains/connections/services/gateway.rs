@@ -44,6 +44,7 @@ use uuid::Uuid;
 pub const SUBPROTOCOL: &str = "roxi.device.v1";
 pub const MAX_CONNECTIONS: usize = 32;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const OPS_IO_TIMEOUT: Duration = Duration::from_secs(15);
 type Socket = WebSocketStream<TlsStream<TcpStream>>;
 // No wire command can configure faults. The separate loopback test listener
 // receives a process-local, single-job fault plan only in the QA feature build.
@@ -454,12 +455,17 @@ async fn handle_connection(
     let mut negotiated_mutation = false;
     let mut negotiated_process = false;
     let mut negotiated_ops = false;
+    let ws_max_frame = if read_pilot && mutation_pilot {
+        crate::domains::jobs::dto::managed_ops::OPS_MAX_FRAME_BYTES
+    } else {
+        MAX_FRAME_BYTES
+    };
     let config = WebSocketConfig::default()
         .read_buffer_size(4096)
         .write_buffer_size(4096)
-        .max_write_buffer_size(MAX_FRAME_BYTES + 8192)
-        .max_message_size(Some(MAX_FRAME_BYTES))
-        .max_frame_size(Some(MAX_FRAME_BYTES));
+        .max_write_buffer_size(ws_max_frame + 8192)
+        .max_message_size(Some(ws_max_frame))
+        .max_frame_size(Some(ws_max_frame));
     let handshake = accept_hdr_async_with_config(
         stream,
         |req: &Request, mut resp: Response| {
@@ -622,8 +628,9 @@ async fn run_session(
           match incoming {
            Some(Ok(Message::Text(text)))=>{
             if !fence.is_online(Instant::now()){return "timeout";}
+            if ops_peer.is_none() && text.len()>MAX_FRAME_BYTES {return "protocol_error";}
             if let Some(peer)=ops_peer {
-                use crate::domains::jobs::dto::managed_ops::{Command as OpsCommand, Outcome as OpsOutcome, Reply as OpsReply, Request as OpsRequest};
+                use crate::domains::jobs::dto::managed_ops::{Command as OpsCommand, OPS_MAX_FRAME_BYTES, Outcome as OpsOutcome, Reply as OpsReply, Request as OpsRequest};
                 if let Ok(req)=serde_json::from_str::<OpsRequest>(&text) {
                     if req.session_id!=session_id || req.generation!=generation || req.request_id.is_nil()
                         || read_sequence.checked_add(1)!=Some(req.sequence) || fence.last_sequence()==0 {
@@ -632,31 +639,31 @@ async fn run_session(
                     read_sequence=req.sequence;
                     let ops_result=match req.ops {
                         OpsCommand::ListPending=>{
-                            match timeout(IO_TIMEOUT,job_database(crate::domains::jobs::actions::list_pending_device::execute(s,peer))).await {
+                            match timeout(OPS_IO_TIMEOUT,job_database(crate::domains::jobs::actions::list_pending_device::execute(s,peer))).await {
                                 Ok(Ok(jobs))=>OpsOutcome::Pending(jobs),
                                 Ok(Err(_))=>OpsOutcome::Rejected,
                                 Err(_)=>return "transport_error",
                             }
                         }
                         OpsCommand::ListBindings=>{
-                            match timeout(IO_TIMEOUT,job_database(crate::domains::jobs::actions::list_device_bindings::execute(s,peer))).await {
+                            match timeout(OPS_IO_TIMEOUT,job_database(crate::domains::jobs::actions::list_device_bindings::execute(s,peer))).await {
                                 Ok(Ok(bindings))=>OpsOutcome::Bindings(bindings),
                                 Ok(Err(_))=>OpsOutcome::Rejected,
                                 Err(_)=>return "transport_error",
                             }
                         }
-                        OpsCommand::Read(cmd)=>match timeout(IO_TIMEOUT,dispatch_read(s,peer,req.request_id,cmd)).await {
+                        OpsCommand::Read(cmd)=>match timeout(OPS_IO_TIMEOUT,dispatch_read(s,peer,req.request_id,cmd)).await {
                             Ok(Ok(out))=>OpsOutcome::Read(out),
                             Ok(Err(_))|Err(_)=>return "transport_error",
                         },
-                        OpsCommand::Mutation(cmd)=>match timeout(IO_TIMEOUT,dispatch_mutation(s,peer,req.request_id,cmd)).await {
+                        OpsCommand::Mutation(cmd)=>match timeout(OPS_IO_TIMEOUT,dispatch_mutation(s,peer,req.request_id,cmd)).await {
                             Ok(Ok(out))=>OpsOutcome::Mutation(out),
                             Ok(Err(_))|Err(_)=>return "transport_error",
                         },
                         OpsCommand::Process(_cmd)=>{
                             #[cfg(feature="local-mcp-oauth")]
                             if _ops_process {
-                                match timeout(IO_TIMEOUT,dispatch_process(s,peer,req.request_id,_cmd)).await {
+                                match timeout(OPS_IO_TIMEOUT,dispatch_process(s,peer,req.request_id,_cmd)).await {
                                     Ok(Ok(out))=>OpsOutcome::Process(out),
                                     Ok(Err(_))|Err(_)=>return "transport_error",
                                 }
@@ -671,9 +678,10 @@ async fn run_session(
                     };
                     let reply=OpsReply{session_id,generation,sequence:read_sequence,request_id:req.request_id,ops_result};
                     let Ok(reply)=serde_json::to_string(&reply) else{return "protocol_error"};
-                    if reply.len()>MAX_FRAME_BYTES || !matches!(timeout(IO_TIMEOUT,socket.send(Message::Text(reply.into()))).await,Ok(Ok(()))){return "transport_error";}
+                    if reply.len()>OPS_MAX_FRAME_BYTES || !matches!(timeout(OPS_IO_TIMEOUT,socket.send(Message::Text(reply.into()))).await,Ok(Ok(()))){return "transport_error";}
                     continue;
                 }
+                if text.len()>MAX_FRAME_BYTES {return "protocol_error";}
             }
             #[cfg(feature="local-mcp-oauth")]
             if let Some(peer)=_process_peer {

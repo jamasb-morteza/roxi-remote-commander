@@ -6,7 +6,9 @@
 use crate::{
     Error, Result,
     filesystem::Workspace,
-    jobs::process::{EXECUTABLE_CHUNK_BYTES, EXECUTABLE_OUTPUT_BYTES, OWNER_SHELL_MAX_RUNTIME_MS, valid_shell_command},
+    jobs::process::{
+        OWNER_SHELL_CHUNK_BYTES, OWNER_SHELL_MAX_OUTPUT_BYTES, OWNER_SHELL_MAX_RUNTIME_MS, valid_shell_command,
+    },
     journal::TerminalState,
 };
 use std::{
@@ -139,7 +141,7 @@ pub async fn run(
 ) -> Result<OwnerShellOutcome> {
     if !valid_shell_command(command)
         || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime_ms)
-        || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output_limit_bytes)
+        || !(1..=OWNER_SHELL_MAX_OUTPUT_BYTES).contains(&output_limit_bytes)
     {
         return Err(Error::Invalid);
     }
@@ -183,7 +185,7 @@ pub async fn run(
         let mut pipe = stdout_pipe;
         let tx = raw_tx.clone();
         async move {
-            let mut buf = [0u8; 2048];
+            let mut buf = [0u8; 16384];
             loop {
                 match pipe.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
@@ -200,7 +202,7 @@ pub async fn run(
         let mut pipe = stderr_pipe;
         let tx = raw_tx;
         async move {
-            let mut buf = [0u8; 2048];
+            let mut buf = [0u8; 16384];
             loop {
                 match pipe.read(&mut buf).await {
                     Ok(0) | Err(_) => break,
@@ -282,7 +284,7 @@ pub async fn run(
                             if let Some(tx) = &chunk_tx {
                                 let mut slice = piece.as_str();
                                 while !slice.is_empty() {
-                                    let part = truncate_utf8_prefix(slice, EXECUTABLE_CHUNK_BYTES);
+                                    let part = truncate_utf8_prefix(slice, OWNER_SHELL_CHUNK_BYTES);
                                     let _ = tx.send(ShellChunk { stderr: is_err, data: part.to_owned() }).await;
                                     slice = &slice[part.len()..];
                                 }
@@ -300,7 +302,7 @@ pub async fn run(
             if let Some(tx) = &chunk_tx {
                 let mut slice = piece.as_str();
                 while !slice.is_empty() {
-                    let part = truncate_utf8_prefix(slice, EXECUTABLE_CHUNK_BYTES);
+                    let part = truncate_utf8_prefix(slice, OWNER_SHELL_CHUNK_BYTES);
                     let _ = tx
                         .send(ShellChunk {
                             stderr: is_err,
@@ -390,5 +392,40 @@ mod tests {
 
         let (_tx4, rx4) = watch::channel(false);
         assert!(run(&root, "../etc", "echo hi", 5000, 1024, rx4, None).await.is_err());
+
+        // Large output (>64 KiB) with 32 KiB chunks and >4 KiB shell command
+        let (_tx5, rx5) = watch::channel(false);
+        let (chunk_tx, mut chunk_rx) = mpsc::channel::<ShellChunk>(64);
+        let pad = "# ".to_owned() + &"a".repeat(5000) + "\n";
+        let big_cmd = format!("{pad}head -c 98304 /dev/zero | tr '\\0' 'x'");
+        assert!(big_cmd.len() > 4096 && big_cmd.len() <= crate::jobs::process::OWNER_SHELL_MAX_COMMAND_BYTES);
+        let big_task = tokio::spawn(async move {
+            let mut total = 0usize;
+            let mut max_chunk = 0usize;
+            while let Some(c) = chunk_rx.recv().await {
+                assert!(!c.stderr);
+                total += c.data.len();
+                max_chunk = max_chunk.max(c.data.len());
+            }
+            (total, max_chunk)
+        });
+        let big = run(
+            &root,
+            ".",
+            &big_cmd,
+            crate::jobs::process::OWNER_SHELL_MAX_RUNTIME_MS,
+            131_072,
+            rx5,
+            Some(chunk_tx),
+        )
+        .await
+        .unwrap();
+        let (streamed, max_chunk) = big_task.await.unwrap();
+        assert_eq!(big.state, TerminalState::Succeeded);
+        assert_eq!(big.exit_code, 0);
+        assert_eq!(big.stdout.len(), 98_304);
+        assert_eq!(streamed, 98_304);
+        assert!(max_chunk <= crate::jobs::process::OWNER_SHELL_CHUNK_BYTES);
+        assert!(!big.truncated);
     }
 }

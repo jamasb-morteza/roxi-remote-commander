@@ -217,8 +217,11 @@ impl ExecutableSpec {
 }
 pub const EXECUTABLE_CHUNK_BYTES: usize = 4096;
 pub const EXECUTABLE_OUTPUT_BYTES: u32 = 32768;
-pub const OWNER_SHELL_MAX_RUNTIME_MS: u32 = 60_000;
-pub const OWNER_SHELL_MAX_COMMAND_BYTES: usize = 4096;
+pub const TOOL_PROCESS_MAX_RUNTIME_MS: u32 = 60_000;
+pub const OWNER_SHELL_MAX_RUNTIME_MS: u32 = 600_000;
+pub const OWNER_SHELL_MAX_OUTPUT_BYTES: u32 = 1_048_576;
+pub const OWNER_SHELL_CHUNK_BYTES: usize = 32_768;
+pub const OWNER_SHELL_MAX_COMMAND_BYTES: usize = 16_384;
 
 pub fn valid_shell_command(command: &str) -> bool {
     !command.trim().is_empty() && command.len() <= OWNER_SHELL_MAX_COMMAND_BYTES && !command.contains('\0')
@@ -414,7 +417,7 @@ impl ProcessRequest {
                 || service_inspect.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
                 || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
-                || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
+                || !(1..=OWNER_SHELL_MAX_OUTPUT_BYTES).contains(&output)
                 || !shell_command.as_deref().is_some_and(valid_shell_command)
             {
                 return Err(Error::Invalid);
@@ -428,7 +431,7 @@ impl ProcessRequest {
                 || patch_verify.is_some()
                 || service_inspect.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
-                || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
+                || !(100..=TOOL_PROCESS_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
                 || !verify.as_ref().is_some_and(VerifySpec::valid)
             {
@@ -443,7 +446,7 @@ impl ProcessRequest {
                 || patch_verify.is_some()
                 || service_inspect.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
-                || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
+                || !(100..=TOOL_PROCESS_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
                 || !git_ops.as_ref().is_some_and(GitOpsSpec::valid)
             {
@@ -458,7 +461,7 @@ impl ProcessRequest {
                 || git_ops.is_some()
                 || service_inspect.is_some()
                 || (cwd != "." && !crate::filesystem::valid_directory_path(cwd))
-                || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
+                || !(100..=TOOL_PROCESS_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
                 || !patch_verify.as_ref().is_some_and(PatchVerifySpec::valid)
             {
@@ -473,7 +476,7 @@ impl ProcessRequest {
                 || git_ops.is_some()
                 || patch_verify.is_some()
                 || cwd != "."
-                || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime)
+                || !(100..=TOOL_PROCESS_MAX_RUNTIME_MS).contains(&runtime)
                 || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output)
                 || !service_inspect.as_ref().is_some_and(ServiceInspectSpec::valid)
             {

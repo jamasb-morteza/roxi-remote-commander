@@ -2,8 +2,8 @@ use super::get_project_job;
 use crate::domains::jobs::dto::process::{PROBE_STDERR, PROBE_STDOUT};
 use serde::{Deserialize, Serialize};
 
-const MAX_PAGE: usize = 4096;
-const MAX_OUTPUT: usize = 32768;
+const MAX_PAGE: usize = 16_384;
+const MAX_OUTPUT: usize = crate::domains::jobs::dto::process::OWNER_SHELL_MAX_OUTPUT_BYTES as usize;
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -163,7 +163,7 @@ fn start_personal_profile(
                     );
                     e
                 })?;
-                let mut session = ManagedOpsSession::connect(&local, id, &access, tls)
+                let mut session = ManagedOpsSession::connect(&local, id, &access, tls.clone())
                     .await
                     .map_err(|e| {
                         eprintln!(
@@ -181,9 +181,9 @@ fn start_personal_profile(
                     profile_id: id,
                 };
                 status.send_replace(State::Online);
-                let renew_at =
+                let mut renew_at =
                     Instant::now() + Duration::from_secs(u64::from(access.expires_in.saturating_sub(60).max(30)));
-                run_ops_loop(&local, id, &mut session, &mut binding_rx, renew_at).await
+                run_ops_loop(&local, id, &client, &tls, &mut session, &mut binding_rx, &mut renew_at).await
             }
             .await;
             res
@@ -195,9 +195,11 @@ fn start_personal_profile(
 async fn run_ops_loop(
     store: &Arc<Store>,
     profile_id: Uuid,
+    client: &CredentialClient,
+    tls: &Arc<tokio_rustls::rustls::ClientConfig>,
     session: &mut ManagedOpsSession,
     binding_rx: &mut mpsc::Receiver<BindingQuery>,
-    renew_at: Instant,
+    renew_at: &mut Instant,
 ) -> Result<()> {
     let mut read_journal = Journal::open(&store.profile_dir(profile_id), profile_id).await?;
     read_journal.recover_after_process_restart().await?;
@@ -207,7 +209,7 @@ async fn run_ops_loop(
     let mut proc_journal = Journal::open_process(&store.profile_dir(profile_id), profile_id).await?;
     proc_journal.recover_after_process_restart().await?;
 
-    while Instant::now() < renew_at {
+    while Instant::now() < *renew_at {
         while let Ok(reply_tx) = binding_rx.try_recv() {
             let res = session.list_bindings().await;
             let is_transport = matches!(res, Err(Error::Transport));
@@ -233,7 +235,19 @@ async fn run_ops_loop(
                     "read" => execute_read(store, session, &mut read_journal, job.job_id, &local_root).await,
                     "mutation" => execute_mutation(store, session, &mut mut_journal, job.job_id, &local_root).await,
                     "process" => {
-                        execute_process(store, session, &mut proc_journal, job.job_id, &local_root, &policy).await
+                        execute_process(
+                            store,
+                            profile_id,
+                            client,
+                            tls,
+                            session,
+                            renew_at,
+                            &mut proc_journal,
+                            job.job_id,
+                            &local_root,
+                            &policy,
+                        )
+                        .await
                     }
                     _ => Ok(()),
                 };
@@ -456,9 +470,52 @@ async fn execute_mutation(
     Ok(())
 }
 
-async fn execute_process(
-    store: &Store,
+async fn maybe_renew_process_session(
+    store: &Arc<Store>,
+    profile_id: Uuid,
+    client: &CredentialClient,
+    tls: &Arc<tokio_rustls::rustls::ClientConfig>,
     session: &mut ManagedOpsSession,
+    renew_at: &mut Instant,
+    reconnected: &mut bool,
+) -> Result<()> {
+    if Instant::now() < *renew_at {
+        return Ok(());
+    }
+    let access = client.refresh_managed(store, profile_id).await?;
+    let next_session = ManagedOpsSession::connect(store, profile_id, &access, tls.clone()).await?;
+    *session = next_session;
+    *renew_at = Instant::now() + Duration::from_secs(u64::from(access.expires_in.saturating_sub(60).max(30)));
+    *reconnected = true;
+    Ok(())
+}
+
+async fn send_process_chunk(
+    session: &mut ManagedOpsSession,
+    reconnected: bool,
+    job_id: Uuid,
+    dispatch_id: Uuid,
+    stderr: bool,
+    cursor: u32,
+    data: &str,
+) -> Result<u32> {
+    if reconnected {
+        session
+            .process_recover_output(job_id, dispatch_id, stderr, cursor, data)
+            .await
+    } else {
+        session.process_output(job_id, dispatch_id, stderr, cursor, data).await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_process(
+    store: &Arc<Store>,
+    profile_id: Uuid,
+    client: &CredentialClient,
+    tls: &Arc<tokio_rustls::rustls::ClientConfig>,
+    session: &mut ManagedOpsSession,
+    renew_at: &mut Instant,
     journal: &mut Journal,
     job_id: Uuid,
     local_root: &Path,
@@ -475,11 +532,12 @@ async fn execute_process(
         ..
     } = &offer.operation;
     let shell_cmd = offer.operation.shell_command().map(ToOwned::to_owned);
+    let is_owner_shell = shell_cmd.is_some();
     let verify_spec = offer.operation.verify().cloned();
     let git_ops_spec = offer.operation.git_ops().cloned();
     let patch_verify_spec = offer.operation.patch_verify().cloned();
     let service_inspect_spec = offer.operation.service_inspect().cloned();
-    if shell_cmd.is_some() {
+    if is_owner_shell {
         if !policy.allow_owner_shell {
             return Ok(());
         }
@@ -532,6 +590,7 @@ async fn execute_process(
 
     let mut out_cursor = 0u32;
     let mut err_cursor = 0u32;
+    let mut reconnected = false;
     let mut poll_tick = interval(Duration::from_millis(400));
     poll_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
@@ -542,8 +601,14 @@ async fn execute_process(
             }
             Some(chunk) = chunk_rx.recv() => {
                 if !chunk.data.is_empty() {
+                    if maybe_renew_process_session(store, profile_id, client, tls, session, renew_at, &mut reconnected).await.is_err()
+                        || session.maybe_beat().await.is_err()
+                    {
+                        cancel_tx.send_replace(true);
+                        continue;
+                    }
                     let cur = if chunk.stderr { err_cursor } else { out_cursor };
-                    match session.process_output(job_id, lease.dispatch_id, chunk.stderr, cur, &chunk.data).await {
+                    match send_process_chunk(session, reconnected, job_id, lease.dispatch_id, chunk.stderr, cur, &chunk.data).await {
                         Ok(next) => {
                             if chunk.stderr { err_cursor = next; } else { out_cursor = next; }
                         }
@@ -554,6 +619,12 @@ async fn execute_process(
                 }
             }
             _ = poll_tick.tick() => {
+                if maybe_renew_process_session(store, profile_id, client, tls, session, renew_at, &mut reconnected).await.is_err()
+                    || session.maybe_beat().await.is_err()
+                {
+                    cancel_tx.send_replace(true);
+                    continue;
+                }
                 if let Ok(ControlRequest::Stop) = session.process_poll_control(job_id, lease.dispatch_id).await {
                     cancel_tx.send_replace(true);
                 }
@@ -563,10 +634,20 @@ async fn execute_process(
 
     while let Ok(chunk) = chunk_rx.try_recv() {
         if !chunk.data.is_empty() {
+            let _ =
+                maybe_renew_process_session(store, profile_id, client, tls, session, renew_at, &mut reconnected).await;
+            let _ = session.maybe_beat().await;
             let cur = if chunk.stderr { err_cursor } else { out_cursor };
-            if let Ok(next) = session
-                .process_output(job_id, lease.dispatch_id, chunk.stderr, cur, &chunk.data)
-                .await
+            if let Ok(next) = send_process_chunk(
+                session,
+                reconnected,
+                job_id,
+                lease.dispatch_id,
+                chunk.stderr,
+                cur,
+                &chunk.data,
+            )
+            .await
             {
                 if chunk.stderr {
                     err_cursor = next;
@@ -583,17 +664,24 @@ async fn execute_process(
         return Ok(());
     };
 
+    let flush_chunk_bytes = if is_owner_shell {
+        crate::jobs::process::OWNER_SHELL_CHUNK_BYTES
+    } else {
+        crate::jobs::process::EXECUTABLE_CHUNK_BYTES
+    };
     if (out_cursor as usize) < outcome.stdout.len() {
         let mut slice = &outcome.stdout[out_cursor as usize..];
         while !slice.is_empty() {
-            let mut end = slice.len().min(crate::jobs::process::EXECUTABLE_CHUNK_BYTES);
+            let _ =
+                maybe_renew_process_session(store, profile_id, client, tls, session, renew_at, &mut reconnected).await;
+            let _ = session.maybe_beat().await;
+            let mut end = slice.len().min(flush_chunk_bytes);
             while end > 0 && !slice.is_char_boundary(end) {
                 end -= 1;
             }
             let part = &slice[..end];
-            if let Ok(next) = session
-                .process_output(job_id, lease.dispatch_id, false, out_cursor, part)
-                .await
+            if let Ok(next) =
+                send_process_chunk(session, reconnected, job_id, lease.dispatch_id, false, out_cursor, part).await
             {
                 out_cursor = next;
             }
@@ -603,14 +691,16 @@ async fn execute_process(
     if (err_cursor as usize) < outcome.stderr.len() {
         let mut slice = &outcome.stderr[err_cursor as usize..];
         while !slice.is_empty() {
-            let mut end = slice.len().min(crate::jobs::process::EXECUTABLE_CHUNK_BYTES);
+            let _ =
+                maybe_renew_process_session(store, profile_id, client, tls, session, renew_at, &mut reconnected).await;
+            let _ = session.maybe_beat().await;
+            let mut end = slice.len().min(flush_chunk_bytes);
             while end > 0 && !slice.is_char_boundary(end) {
                 end -= 1;
             }
             let part = &slice[..end];
-            if let Ok(next) = session
-                .process_output(job_id, lease.dispatch_id, true, err_cursor, part)
-                .await
+            if let Ok(next) =
+                send_process_chunk(session, reconnected, job_id, lease.dispatch_id, true, err_cursor, part).await
             {
                 err_cursor = next;
             }

@@ -140,10 +140,15 @@ impl ProcessOffer {
             let Operation::StartProcess { output_limit_bytes, .. } = &self.operation else {
                 return Err(laravel::abort(422));
             };
+            let max_chunk = if self.owner_shell() {
+                super::process::OWNER_SHELL_CHUNK_BYTES
+            } else {
+                super::process::EXECUTABLE_CHUNK_BYTES
+            };
             return laravel::abort_unless(
                 !data.is_empty()
                     && !data.contains('\0')
-                    && data.len() <= super::process::EXECUTABLE_CHUNK_BYTES
+                    && data.len() <= max_chunk
                     && (cursor as usize)
                         .checked_add(data.len())
                         .is_some_and(|end| end <= *output_limit_bytes as usize),

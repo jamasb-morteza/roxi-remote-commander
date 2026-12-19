@@ -4,7 +4,7 @@
 //!   and recent Windows Event Log errors for the service.
 use crate::{
     Error, Result,
-    jobs::process::{EXECUTABLE_CHUNK_BYTES, EXECUTABLE_OUTPUT_BYTES, OWNER_SHELL_MAX_RUNTIME_MS, ServiceInspectSpec},
+    jobs::process::{EXECUTABLE_CHUNK_BYTES, EXECUTABLE_OUTPUT_BYTES, ServiceInspectSpec, TOOL_PROCESS_MAX_RUNTIME_MS},
     journal::TerminalState,
     process::owner_shell::{OwnerShellOutcome, ShellChunk},
 };
@@ -142,7 +142,7 @@ pub async fn run(
     chunk_tx: Option<mpsc::Sender<ShellChunk>>,
 ) -> Result<OwnerShellOutcome> {
     if !spec.valid()
-        || !(100..=OWNER_SHELL_MAX_RUNTIME_MS).contains(&runtime_ms)
+        || !(100..=TOOL_PROCESS_MAX_RUNTIME_MS).contains(&runtime_ms)
         || !(1..=EXECUTABLE_OUTPUT_BYTES).contains(&output_limit_bytes)
     {
         return Err(Error::Invalid);

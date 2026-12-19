@@ -740,7 +740,8 @@ async fn process_oauth_scope_is_explicit_and_pending_only(app: Application) -> l
         assert!(!tools(token).await.as_array().unwrap().iter().any(|t| matches!(
             t["name"].as_str(),
             Some(
-                "start_process"
+                "run_command"
+                    | "start_process"
                     | "list_processes"
                     | "read_process_output"
                     | "interact_process"
@@ -750,7 +751,9 @@ async fn process_oauth_scope_is_explicit_and_pending_only(app: Application) -> l
         )));
     }
     let names = tools(&with_scope).await;
-    assert_eq!(names.as_array().unwrap().len(), 27);
+    assert_eq!(names.as_array().unwrap().len(), 28);
+    assert!(names.as_array().unwrap().iter().any(|t| t["name"] == "run_command"
+        && t["securitySchemes"][0]["scopes"] == json!(["projects.read", "process.request"])));
     assert!(
         names
             .as_array()

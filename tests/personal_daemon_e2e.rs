@@ -1307,6 +1307,56 @@ async fn personal_daemon_auto_executes_read_write_edit_and_owner_shell_over_mcp(
     assert_eq!(sync_proc["status"]["state"], "succeeded");
     assert_eq!(sync_proc["receipt"]["stdout"], "sync-shell-ok");
 
+    // Direct `run_command` tool with minimal arguments (defaults: cwd=".", timeout_ms=60s, output_limit_bytes=256KiB)
+    let run_cmd_simple = mcp_call(
+        "run_command",
+        json!({
+            "command": "printf run-cmd-default-ok",
+            "wait_ms": 5000
+        }),
+    )
+    .await;
+    assert_eq!(
+        run_cmd_simple["completed"], true,
+        "run_command default did not complete inline: {run_cmd_simple}"
+    );
+    assert_eq!(run_cmd_simple["status"]["state"], "succeeded");
+    assert_eq!(run_cmd_simple["receipt"]["stdout"], "run-cmd-default-ok");
+
+    // `run_command` with `cmd` alias and large output (>64 KiB streamed via 32 KiB chunks)
+    let run_cmd_large = mcp_call(
+        "run_command",
+        json!({
+            "cmd": "head -c 81920 /dev/zero | tr '\\0' 'L'",
+            "timeout_ms": 300_000,
+            "output_limit_bytes": 524_288,
+            "wait_ms": 8000
+        }),
+    )
+    .await;
+    assert_eq!(
+        run_cmd_large["completed"], true,
+        "run_command large did not complete inline: {run_cmd_large}"
+    );
+    assert_eq!(run_cmd_large["status"]["state"], "succeeded");
+    let large_stdout = run_cmd_large["receipt"]["stdout"].as_str().unwrap();
+    assert_eq!(large_stdout.len(), 81_920);
+    assert_eq!(run_cmd_large["receipt"]["truncated"], false);
+    let large_job_id = run_cmd_large["intent"]["id"].as_str().unwrap();
+    let large_page = mcp_call(
+        "read_process_output",
+        json!({
+            "project_id": project,
+            "job_id": large_job_id,
+            "stream": "stdout",
+            "cursor": 65_536,
+            "max_bytes": 16_384
+        }),
+    )
+    .await;
+    assert_eq!(large_page["data"].as_str().unwrap().len(), 16_384);
+    assert_eq!(large_page["eof"], true);
+
     let sync_cmp = mcp_call(
         "compare_machines",
         json!({
