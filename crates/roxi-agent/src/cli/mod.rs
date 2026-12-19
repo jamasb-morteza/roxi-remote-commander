@@ -118,6 +118,8 @@ pub async fn load_profiles(dir: &Path) -> Result<Vec<ProfileDetail>> {
                 state: None,
                 cert_not_after: store.tls_expiry(id).ok().flatten().map(|e| e.not_after),
                 policy: store.owner_policy(id).unwrap_or_default(),
+                device_id: store.binding(id).ok().flatten().map(|b| b.device_id),
+                organization_id: store.managed_config(id).ok().flatten().map(|c| c.organization_id),
             });
         }
     }
@@ -177,8 +179,43 @@ pub async fn policy_set_root_live(
     binding_id: Uuid,
     local_root: &Path,
 ) -> Result<OwnerPolicy> {
+    policy_set_root_with_meta_live(
+        dir,
+        id,
+        project_id,
+        workspace_id,
+        binding_id,
+        local_root,
+        None,
+        None,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn policy_set_root_with_meta_live(
+    dir: &Path,
+    id: Uuid,
+    project_id: Uuid,
+    workspace_id: Uuid,
+    binding_id: Uuid,
+    local_root: &Path,
+    organization_name: Option<String>,
+    project_name: Option<String>,
+    workspace_name: Option<String>,
+) -> Result<OwnerPolicy> {
     match Store::open(dir) {
-        Ok(s) => s.set_owner_workspace_root(id, project_id, workspace_id, binding_id, local_root),
+        Ok(s) => s.set_owner_workspace_root_with_meta(
+            id,
+            project_id,
+            workspace_id,
+            binding_id,
+            local_root,
+            organization_name,
+            project_name,
+            workspace_name,
+        ),
         Err(Error::Conflict) => {
             let local_str = local_root.to_str().ok_or(Error::Invalid)?.to_string();
             let r = control::request(
@@ -189,6 +226,9 @@ pub async fn policy_set_root_live(
                     workspace_id,
                     binding_id,
                     local_root: local_str,
+                    organization_name,
+                    project_name,
+                    workspace_name,
                 },
             )
             .await?;
@@ -387,6 +427,31 @@ fn try_open_browser(url: &str) -> bool {
     }
 }
 
+fn profile_org_tag(p: &ProfileDetail) -> String {
+    let known_org_name = p
+        .policy
+        .workspaces
+        .iter()
+        .find_map(|w| w.organization_name.as_deref())
+        .filter(|s| !s.is_empty());
+    match (known_org_name, p.organization_id) {
+        (Some(name), Some(org_id)) => format!("org {name} ({})", &org_id.to_string()[..8]),
+        (Some(name), None) => format!("org {name}"),
+        (None, Some(org_id)) => format!("org {}", &org_id.to_string()[..8]),
+        (None, None) => format!("profile {}", &p.id.to_string()[..8]),
+    }
+}
+
+fn binding_org_display(b: &DeviceBinding, fallback_org_id: Option<Uuid>) -> String {
+    let id = b.organization_id.or(fallback_org_id);
+    match (b.organization_name.as_deref().filter(|s| !s.is_empty()), id) {
+        (Some(name), Some(oid)) => format!("{name} ({})", &oid.to_string()[..8]),
+        (Some(name), None) => name.to_string(),
+        (None, Some(oid)) => oid.to_string(),
+        (None, None) => "Unknown organization".to_string(),
+    }
+}
+
 fn pick_profile<'a>(profiles: &'a [ProfileDetail], prompt: &str) -> Result<Option<&'a ProfileDetail>> {
     if profiles.is_empty() {
         return Ok(None);
@@ -403,7 +468,12 @@ fn pick_profile<'a>(profiles: &'a [ProfileDetail], prompt: &str) -> Result<Optio
                 _ if p.enabled => "enabled",
                 _ => "paused",
             };
-            (p.label.clone(), format!("{} · {}", p.origin, status))
+            let org_tag = profile_org_tag(p);
+            let folders = p.policy.workspaces.len();
+            (
+                format!("{}  [{}]", p.label, org_tag),
+                format!("{} · {} · {} folder(s)", p.origin, status, folders),
+            )
         })
         .collect();
     let refs: Vec<(&str, &str)> = labels.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
@@ -812,11 +882,6 @@ async fn cmd_allow(dir: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let profile = match pick_profile(&profiles, "Select computer profile")? {
-        Some(p) => p.clone(),
-        None => return Ok(()),
-    };
-
     // Make sure background worker is running & online so we can fetch bindings directly from server.
     if !daemon_is_reachable(dir) {
         ui::warn("Background worker is currently stopped.");
@@ -831,102 +896,131 @@ async fn cmd_allow(dir: &Path) -> Result<()> {
         }
     }
 
-    let profile = profiles.into_iter().find(|p| p.id == profile.id).unwrap_or(profile);
-
-    if profile.state != Some(State::Online) {
-        let sp = ui::Spinner::start("Waiting for computer to come online…");
-        if !wait_until_online(dir, profile.id, 10).await {
-            sp.finish_err("Computer is offline. Check network or run `roxicommander logs`.")
-                .await;
-            return Err(Error::Transport);
-        }
-        sp.clear().await;
-    }
-
-    let sp = ui::Spinner::start(&format!("Fetching folders assigned to \"{}\"…", profile.label));
-    let bindings = match list_server_bindings_live(dir, profile.id).await {
-        Ok(b) => {
-            sp.clear().await;
-            b
-        }
-        Err(e) => {
-            sp.finish_err("Could not fetch folder list from server. Make sure the server is updated & online.")
-                .await;
-            return Err(e);
+    // Scan all enabled profiles so folders across multiple organizations are never hidden behind identical host labels.
+    let target_profiles: Vec<ProfileDetail> = {
+        let enabled: Vec<ProfileDetail> = profiles.iter().filter(|p| p.enabled).cloned().collect();
+        if enabled.is_empty() {
+            match pick_profile(&profiles, "Select computer profile")? {
+                Some(p) => vec![p.clone()],
+                None => return Ok(()),
+            }
+        } else {
+            enabled
         }
     };
 
-    let policy = policy_show_live(dir, profile.id).await?;
-    let mut new_bindings: Vec<DeviceBinding> = Vec::new();
-    let mut existing_bindings: Vec<DeviceBinding> = Vec::new();
-    for b in bindings {
-        if policy.workspaces.iter().any(|w| w.binding_id == b.binding_id) {
-            existing_bindings.push(b);
-        } else {
-            new_bindings.push(b);
+    let sp = ui::Spinner::start(&format!(
+        "Fetching folders across {} connected profile(s)…",
+        target_profiles.len()
+    ));
+
+    let mut new_items: Vec<(ProfileDetail, DeviceBinding)> = Vec::new();
+    let mut existing_items: Vec<(ProfileDetail, DeviceBinding)> = Vec::new();
+    let mut fetch_errors = 0usize;
+
+    for mut profile in target_profiles {
+        if profile.state != Some(State::Online) && !wait_until_online(dir, profile.id, 8).await {
+            fetch_errors += 1;
+            continue;
+        }
+        profile.state = Some(State::Online);
+        match list_server_bindings_live(dir, profile.id).await {
+            Ok(bindings) => {
+                let policy = policy_show_live(dir, profile.id).await.unwrap_or_default();
+                for b in bindings {
+                    if policy.workspaces.iter().any(|w| w.binding_id == b.binding_id) {
+                        existing_items.push((profile.clone(), b));
+                    } else {
+                        new_items.push((profile.clone(), b));
+                    }
+                }
+            }
+            Err(_) => {
+                fetch_errors += 1;
+            }
         }
     }
+    sp.clear().await;
 
-    if !existing_bindings.is_empty() {
+    if fetch_errors > 0 && new_items.is_empty() && existing_items.is_empty() {
+        ui::err("Could not fetch folder list from server. Make sure the server & worker are online.");
+        return Err(Error::Transport);
+    }
+
+    if !existing_items.is_empty() {
         ui::info(&format!(
             "{} folder(s) already allowed on this computer:",
-            existing_bindings.len()
+            existing_items.len()
         ));
-        for b in &existing_bindings {
+        for (p, b) in &existing_items {
+            let org_disp = binding_org_display(b, p.organization_id);
             println!(
-                "     {} {} / {}  {}",
+                "     {} [{}] {} / {}",
                 ui::green("✓"),
+                ui::cyan(&org_disp),
                 ui::bold(&b.project_name),
                 b.workspace_name,
-                ui::dim(&b.requested_root)
             );
+            println!("       {}", ui::dim(&b.requested_root));
         }
         println!();
     }
 
-    if new_bindings.is_empty() {
+    if new_items.is_empty() {
+        let origin = profiles
+            .first()
+            .map(|p| p.origin.as_str())
+            .unwrap_or(DEFAULT_SERVER_URL);
         ui::card(
-            "Nothing waiting for approval",
+            "Nothing waiting for local approval",
             &[
-                "Every folder assigned to this computer is already allowed.".to_string(),
+                "Every folder assigned to this computer is already allowed locally.".to_string(),
                 String::new(),
                 format!(
-                    "To add a new one, open {} → Project → {}",
-                    ui::cyan(&profile.origin),
+                    "To add a new one, open {} → Organization → Project → {}",
+                    ui::cyan(origin),
                     ui::bold("+ Add folder")
                 ),
-                format!("Then run {} again.", ui::bold_green("roxicommander allow")),
+                format!(
+                    "If the web panel shows {}, click {} on that folder card.",
+                    ui::yellow("Web access not granted"),
+                    ui::bold("Grant access")
+                ),
             ],
         );
         println!();
         return Ok(());
     }
 
-    let to_approve: Vec<DeviceBinding> = if new_bindings.len() == 1 {
-        let b = &new_bindings[0];
+    let to_approve: Vec<(ProfileDetail, DeviceBinding)> = if new_items.len() == 1 {
+        let (p, b) = &new_items[0];
+        let org_disp = binding_org_display(b, p.organization_id);
         ui::card(
-            "New folder from web panel",
+            "New folder waiting for local approval",
             &[
-                format!("Project:  {}", ui::bold(&b.project_name)),
-                format!("Folder:   {}", b.workspace_name),
-                format!("Path:     {}", ui::cyan(&b.requested_root)),
+                format!("Organization: {}", ui::bold(&org_disp)),
+                format!("Project:      {}", ui::bold(&b.project_name)),
+                format!("Folder:       {}", b.workspace_name),
+                format!("Path:         {}", ui::cyan(&b.requested_root)),
+                format!("Computer:     {} ({})", p.label, ui::dim(&p.id.to_string()[..8])),
             ],
         );
         println!();
         if ui::prompt_confirm("Allow your AI assistant to access this folder?", true)? {
-            new_bindings
+            new_items
         } else {
             ui::warn("Skipped.");
             return Ok(());
         }
     } else {
         let mut options: Vec<(String, String)> = vec![(
-            format!("Allow all {} new folders (Recommended)", new_bindings.len()),
+            format!("Allow all {} new folders (Recommended)", new_items.len()),
             "Approve every folder listed below".to_string(),
         )];
-        for b in &new_bindings {
+        for (p, b) in &new_items {
+            let org_disp = binding_org_display(b, p.organization_id);
             options.push((
-                format!("{} / {}", b.project_name, b.workspace_name),
+                format!("[{}] {} / {}", org_disp, b.project_name, b.workspace_name),
                 b.requested_root.clone(),
             ));
         }
@@ -936,15 +1030,15 @@ async fn cmd_allow(dir: &Path) -> Result<()> {
             return Ok(());
         };
         if choice == 0 {
-            new_bindings
+            new_items
         } else {
-            vec![new_bindings[choice - 1].clone()]
+            vec![new_items[choice - 1].clone()]
         }
     };
 
     println!();
     let mut approved_count = 0usize;
-    for b in to_approve {
+    for (profile, b) in to_approve {
         let path = Path::new(&b.requested_root);
         if !path.exists() {
             ui::warn(&format!("Path does not exist on disk yet: {}", b.requested_root));
@@ -981,9 +1075,22 @@ async fn cmd_allow(dir: &Path) -> Result<()> {
             }
         }
 
-        policy_set_root_live(dir, profile.id, b.project_id, b.workspace_id, b.binding_id, path).await?;
+        policy_set_root_with_meta_live(
+            dir,
+            profile.id,
+            b.project_id,
+            b.workspace_id,
+            b.binding_id,
+            path,
+            b.organization_name.clone(),
+            Some(b.project_name.clone()),
+            Some(b.workspace_name.clone()),
+        )
+        .await?;
+        let org_disp = binding_org_display(&b, profile.organization_id);
         ui::ok(&format!(
-            "Allowed {} / {} ({})",
+            "Allowed [{}] {} / {} ({})",
+            ui::cyan(&org_disp),
             ui::bold(&b.project_name),
             b.workspace_name,
             ui::dim(&b.requested_root)
@@ -1015,9 +1122,14 @@ async fn cmd_disallow(dir: &Path) -> Result<()> {
         .workspaces
         .iter()
         .map(|w| {
+            let label = match (&w.organization_name, &w.project_name, &w.workspace_name) {
+                (Some(org), Some(proj), Some(ws)) => format!("[{org}] {proj} / {ws}"),
+                (_, Some(proj), Some(ws)) => format!("{proj} / {ws}"),
+                _ => w.local_root.clone(),
+            };
             (
-                w.local_root.clone(),
-                format!("binding {}", &w.binding_id.to_string()[..8]),
+                label,
+                format!("{} · binding {}", w.local_root, &w.binding_id.to_string()[..8]),
             )
         })
         .collect();
@@ -1082,13 +1194,27 @@ async fn cmd_status(dir: &Path) -> Result<()> {
             _ => ui::dim("○ Paused"),
         };
 
+        let org_line = match (
+            p.policy.workspaces.iter().find_map(|w| w.organization_name.as_deref()),
+            p.organization_id,
+        ) {
+            (Some(name), Some(oid)) => format!("{} ({})", ui::bold(name), ui::dim(&oid.to_string())),
+            (Some(name), None) => ui::bold(name),
+            (None, Some(oid)) => ui::dim(&oid.to_string()),
+            (None, None) => ui::dim("Not enrolled"),
+        };
+
         let mut lines = vec![
             format!("Connection:   {conn}"),
+            format!("Organization: {org_line}"),
             format!("Server:       {}", ui::cyan(&p.origin)),
             format!("Certificate:  {}", format_expiry(p.cert_not_after)),
             format!("Permissions:  {}", format_permissions(&p.policy)),
             format!("Profile ID:   {}", ui::dim(&p.id.to_string())),
         ];
+        if let Some(dev_id) = p.device_id {
+            lines.push(format!("Device ID:    {}", ui::dim(&dev_id.to_string())));
+        }
         lines.push(String::new());
         if p.policy.workspaces.is_empty() {
             lines.push(format!(
@@ -1112,7 +1238,25 @@ async fn cmd_status(dir: &Path) -> Result<()> {
                     }
                     Ok(_) => ui::green("ready"),
                 };
-                lines.push(format!("  • {}  [{}]", ws.local_root, note));
+                match (&ws.organization_name, &ws.project_name, &ws.workspace_name) {
+                    (Some(org), Some(proj), Some(name)) => {
+                        lines.push(format!(
+                            "  • [{}] {} / {}  [{}]",
+                            ui::cyan(org),
+                            ui::bold(proj),
+                            name,
+                            note
+                        ));
+                        lines.push(format!("    {}", ui::dim(&ws.local_root)));
+                    }
+                    (_, Some(proj), Some(name)) => {
+                        lines.push(format!("  • {} / {}  [{}]", ui::bold(proj), name, note));
+                        lines.push(format!("    {}", ui::dim(&ws.local_root)));
+                    }
+                    _ => {
+                        lines.push(format!("  • {}  [{}]", ws.local_root, note));
+                    }
+                }
             }
         }
         ui::card(&format!("Computer: {}", p.label), &lines);

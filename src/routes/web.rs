@@ -109,6 +109,12 @@ pub fn routes(route: &mut Router) {
             .middleware(Throttle::per_minute(10).bucket("organizations"));
         route.get("/organizations/{id}", organizations::show);
         route
+            .post("/organizations/{id}/mcp/enable", organizations::enable_mcp)
+            .middleware(Throttle::per_minute(15).bucket("org-mcp-toggle"));
+        route
+            .post("/organizations/{id}/mcp/disable", organizations::disable_mcp)
+            .middleware(Throttle::per_minute(15).bucket("org-mcp-toggle"));
+        route
             .post(
                 "/organizations/{id}/certificates/approve",
                 crate::domains::connections::http::handlers::certificates::approve,

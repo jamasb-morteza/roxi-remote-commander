@@ -14,11 +14,15 @@ export default function Dashboard({
     organizations,
     invitations,
     localAuth,
+    mcpOAuthEnabled = false,
+    mcpEnabledOrgIds = [],
     status,
 }: {
     user: { name: string; email: string; email_verified_at: string | null };
     organizations: Organization[];
     localAuth?: boolean;
+    mcpOAuthEnabled?: boolean;
+    mcpEnabledOrgIds?: string[];
     status?: string;
     invitations: { id: string; organization_name: string; role: string }[];
 }) {
@@ -150,9 +154,19 @@ export default function Dashboard({
                                         <span className="flex size-10 items-center justify-center rounded-lg bg-primary/10 text-primary">
                                             <Building2 className="size-5" />
                                         </span>
-                                        <Badge variant="secondary" className="capitalize">
-                                            {org.role}
-                                        </Badge>
+                                        <div className="flex items-center gap-1.5">
+                                            {mcpOAuthEnabled && mcpEnabledOrgIds.includes(org.id) && (
+                                                <Badge
+                                                    variant="outline"
+                                                    className="border-emerald-300 bg-emerald-50 text-emerald-800 dark:border-emerald-800 dark:bg-emerald-950 dark:text-emerald-300"
+                                                >
+                                                    MCP
+                                                </Badge>
+                                            )}
+                                            <Badge variant="secondary" className="capitalize">
+                                                {org.role}
+                                            </Badge>
+                                        </div>
                                     </div>
                                     <div className="space-y-1">
                                         <CardTitle className="flex items-center justify-between gap-2 text-lg">

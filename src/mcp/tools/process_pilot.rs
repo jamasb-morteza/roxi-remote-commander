@@ -1,5 +1,5 @@
 //! Testing-only process admission; MCP never executes a process directly.
-use super::read_pilot::{self, resolve_request_id, scope_opt, scoped, scoped_submit, wait_ms_schema};
+use super::read_pilot::{self, resolve_request_id, scoped, scoped_submit, wait_ms_schema};
 use crate::domains::{
     jobs::{
         actions::{
@@ -185,8 +185,9 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .optional_text("organization_id","Optional organization UUID; defaults to authenticated organization").text("project_id","Resolved project UUID").text("job_id","Process job UUID")
             .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
             .handle_with(|i:KillInput|async move{
-                scoped("process.request",async |p|{
-                    crate::domains::jobs::actions::interact_process::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&i.project_id,&i.job_id,crate::domains::jobs::dto::process::Interaction::Stop).await
+                scoped("process.request",async |scope|{
+                    let org_id = scope.resolve_org_for_project(i.organization_id.as_deref(), &i.project_id).await?;
+                    crate::domains::jobs::actions::interact_process::execute(scope.actor,&org_id,&i.project_id,&i.job_id,crate::domains::jobs::dto::process::Interaction::Stop).await
                 }).await
             }));
         for name in ["interact_process", "interact_with_process"] {
@@ -195,8 +196,9 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .argument("interaction",json!({"type":"string","enum":["continue","stop"]}),true)
             .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).writes().idempotent().closed_world()
             .handle_with(|i:InteractionInput|async move{
-                scoped("process.request",async |p|{
-                    crate::domains::jobs::actions::interact_process::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&i.project_id,&i.job_id,i.interaction).await
+                scoped("process.request",async |scope|{
+                    let org_id = scope.resolve_org_for_project(i.organization_id.as_deref(), &i.project_id).await?;
+                    crate::domains::jobs::actions::interact_process::execute(scope.actor,&org_id,&i.project_id,&i.job_id,i.interaction).await
                 }).await
             }));
         }
@@ -249,14 +251,16 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .idempotent()
             .closed_world()
             .handle_with(|i: VerifyInput| async move {
-                scoped_submit("process.request", i.wait_ms, async |p| {
-                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
-                    let origin =
-                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
+                scoped_submit("process.request", i.wait_ms, async |scope| {
                     let project = i.project.unwrap_or_default();
+                    let org_id = scope
+                        .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                        .await?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(scope.actor, &org_id).await?;
                     create_project_intent::execute_with_origin(
-                        actor,
-                        &p.organization_id,
+                        scope.actor,
+                        &org_id,
                         &project,
                         TargetSelector {
                             machine: i.machine.unwrap_or_default(),
@@ -320,14 +324,16 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .idempotent()
             .closed_world()
             .handle_with(|i: GitSmartDiffInput| async move {
-                scoped_submit("process.request", i.wait_ms, async |p| {
-                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
-                    let origin =
-                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
+                scoped_submit("process.request", i.wait_ms, async |scope| {
                     let project = i.project.unwrap_or_default();
+                    let org_id = scope
+                        .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                        .await?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(scope.actor, &org_id).await?;
                     create_project_intent::execute_with_origin(
-                        actor,
-                        &p.organization_id,
+                        scope.actor,
+                        &org_id,
                         &project,
                         TargetSelector {
                             machine: i.machine.unwrap_or_default(),
@@ -391,20 +397,22 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .idempotent()
             .closed_world()
             .handle_with(|i: GitCheckpointInput| async move {
-                scoped_submit("process.request", i.wait_ms, async |p| {
+                scoped_submit("process.request", i.wait_ms, async |scope| {
                     let mapped_action = match i.action.as_str() {
                         "create" => "checkpoint_create",
                         "list" => "checkpoint_list",
                         "restore" => "checkpoint_restore",
                         _ => return Err(laravel::abort_with(422, "invalid_process_parameters")),
                     };
-                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
-                    let origin =
-                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
                     let project = i.project.unwrap_or_default();
+                    let org_id = scope
+                        .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                        .await?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(scope.actor, &org_id).await?;
                     create_project_intent::execute_with_origin(
-                        actor,
-                        &p.organization_id,
+                        scope.actor,
+                        &org_id,
                         &project,
                         TargetSelector {
                             machine: i.machine.unwrap_or_default(),
@@ -493,14 +501,16 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .idempotent()
             .closed_world()
             .handle_with(|i: PatchVerifyInput| async move {
-                scoped_submit("process.request", i.wait_ms, async |p| {
-                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
-                    let origin =
-                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
+                scoped_submit("process.request", i.wait_ms, async |scope| {
                     let project = i.project.unwrap_or_default();
+                    let org_id = scope
+                        .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                        .await?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(scope.actor, &org_id).await?;
                     create_project_intent::execute_with_origin(
-                        actor,
-                        &p.organization_id,
+                        scope.actor,
+                        &org_id,
                         &project,
                         TargetSelector {
                             machine: i.machine.unwrap_or_default(),
@@ -566,14 +576,16 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
             .idempotent()
             .closed_world()
             .handle_with(|i: ServiceInspectInput| async move {
-                scoped_submit("process.request", i.wait_ms, async |p| {
-                    let actor = scope_opt(&p, i.organization_id.as_deref())?;
-                    let origin =
-                        crate::domains::identity::actions::local_mcp::process_origin(actor, &p.organization_id).await?;
+                scoped_submit("process.request", i.wait_ms, async |scope| {
                     let project = i.project.unwrap_or_default();
+                    let org_id = scope
+                        .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                        .await?;
+                    let origin =
+                        crate::domains::identity::actions::local_mcp::process_origin(scope.actor, &org_id).await?;
                     create_project_intent::execute_with_origin(
-                        actor,
-                        &p.organization_id,
+                        scope.actor,
+                        &org_id,
                         &project,
                         TargetSelector {
                             machine: i.machine.unwrap_or_default(),
@@ -620,21 +632,21 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         .argument("verify",json!({"type":"object","additionalProperties":false,"required":["kind"],"properties":{"kind":{"type":"string","enum":["auto","cargo_check","cargo_test","tsc","npm_test","pytest","go_test"]},"target":{"type":"string"}}}),false)
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).only_adds().idempotent().closed_world()
         .handle_with(|i:StartInput|async move{
-            scoped_submit("process.request",i.wait_ms,async |p|{
-                let actor=scope_opt(&p,i.organization_id.as_deref())?;
-                let req_id=resolve_request_id(i.request_id)?;
+            scoped_submit("process.request",i.wait_ms,async |scope|{
                 let project=i.project.unwrap_or_default();
+                let org_id=scope.resolve_org_for_project(i.organization_id.as_deref(),&project).await?;
+                let req_id=resolve_request_id(i.request_id)?;
                 let target=TargetSelector{machine:i.machine.unwrap_or_default(),workspace:i.workspace};
                 #[cfg(feature="local-mcp-oauth")]
                 if crate::mcp::local_oauth::enabled(){
-                    let origin=crate::domains::identity::actions::local_mcp::process_origin(actor,&p.organization_id).await?;
-                    return create_project_intent::execute_with_origin(actor,&p.organization_id,&project,
+                    let origin=crate::domains::identity::actions::local_mcp::process_origin(scope.actor,&org_id).await?;
+                    return create_project_intent::execute_with_origin(scope.actor,&org_id,&project,
                         target,req_id,
                         Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify,service_inspect:i.service_inspect},
                         Some(&origin)).await;
                 }
                 laravel::abort_unless(i.recipe==ProcessRecipe::WorkspaceProbeV1,403)?;
-                create_project_intent::execute(actor,&p.organization_id,&project,
+                create_project_intent::execute(scope.actor,&org_id,&project,
                     target,req_id,
                     Operation::StartProcess{recipe:i.recipe,cwd:i.cwd,runtime_ms:i.runtime_ms,output_limit_bytes:i.output_limit_bytes,executable:i.executable,shell_command:i.shell_command,verify:i.verify,git_ops:i.git_ops,patch_verify:i.patch_verify,service_inspect:i.service_inspect}).await
             }).await
@@ -648,8 +660,9 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         .argument("max_bytes", json!({"type":"integer","minimum":4,"maximum":4096}), false)
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).idempotent().closed_world()
         .handle_with(|i: OutputInput| async move {
-            scoped("process.request", async |p| {
-                read_process_output::execute(scope_opt(&p, i.organization_id.as_deref())?, &p.organization_id, &i.project_id,
+            scoped("process.request", async |scope| {
+                let org_id = scope.resolve_org_for_project(i.organization_id.as_deref(), &i.project_id).await?;
+                read_process_output::execute(scope.actor, &org_id, &i.project_id,
                     &i.job_id, i.stream, i.cursor, i.max_bytes.unwrap_or(4096)).await
             }).await
         }));
@@ -657,8 +670,9 @@ pub(super) fn register_tools_with_local(local_enabled: bool) {
         .optional_text("organization_id","Optional organization UUID; defaults to authenticated organization").text("project_id","Resolved project UUID")
         .requires("process.request").meta(crate::mcp::oauth_http::tool_metadata("process.request")).idempotent().closed_world()
         .handle_with(|i:ListInput|async move{
-            scoped("process.request",async |p|{
-                Ok(json!({"requests":list_process_intents::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&i.project_id).await?,
+            scoped("process.request",async |scope|{
+                let org_id = scope.resolve_org_for_project(i.organization_id.as_deref(), &i.project_id).await?;
+                Ok(json!({"requests":list_process_intents::execute(scope.actor,&org_id,&i.project_id).await?,
                     "execution_enabled":false,"production_execution_enabled":false,"isolated_managed_pilot":read_pilot::local_process_interaction_enabled(),"isolated_executable_pilot":read_pilot::local_process_interaction_enabled(),"requires_local_approval":true}))
             }).await
         }));

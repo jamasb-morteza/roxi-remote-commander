@@ -895,7 +895,7 @@ export default function Project({
                                                                     variant="outline"
                                                                     className="border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-300"
                                                                 >
-                                                                    No access granted
+                                                                    Web access not granted
                                                                 </Badge>
                                                             ) : (
                                                                 bindingGrants.map((g) => (
@@ -916,6 +916,26 @@ export default function Project({
                                                 </div>
 
                                                 <div className="flex shrink-0 flex-wrap items-center gap-2">
+                                                    {canManage && !isRevoked && bindingGrants.length === 0 && (
+                                                        <Button
+                                                            size="sm"
+                                                            onClick={() => {
+                                                                const singleMember = members.length === 1 ? members[0] : undefined;
+                                                                grantForm.setData({
+                                                                    user_id: singleMember?.user_id ?? '',
+                                                                    capability: 'execute',
+                                                                    capabilities:
+                                                                        singleMember?.role === 'viewer'
+                                                                            ? ['read']
+                                                                            : defaultFolderCaps,
+                                                                });
+                                                                setAccessBinding({ binding: b, workspace: w });
+                                                            }}
+                                                        >
+                                                            <ShieldCheck className="size-3.5" />
+                                                            Grant access
+                                                        </Button>
+                                                    )}
                                                     {!isRevoked && operationsEnabled && (
                                                         <Button
                                                             size="sm"

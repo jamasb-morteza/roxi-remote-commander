@@ -68,6 +68,14 @@ type Profile = {
 type ProjectSummary = { id: string; name: string; role: string };
 type MemberSummary = { user_id: string; name: string; role: string };
 type TransferOrganization = { id: string; name: string; role: string };
+type McpBinding = {
+    id: string;
+    organization_id: string;
+    organization_name: string;
+    can_submit: boolean;
+    can_mutate: boolean;
+    can_request_process: boolean;
+};
 
 type TabKey = 'projects' | 'computers' | 'team';
 
@@ -88,6 +96,9 @@ export default function Organization({
     transferOrganizations = [],
     profiles,
     verified,
+    mcpOAuthEnabled = false,
+    mcpBinding = null,
+    mcpResourceUrl = null,
     status,
 }: {
     organization: { id: string; name: string; role: string };
@@ -99,9 +110,13 @@ export default function Organization({
     transferOrganizations?: TransferOrganization[];
     profiles: Profile[];
     verified: boolean;
+    mcpOAuthEnabled?: boolean;
+    mcpBinding?: McpBinding | null;
+    mcpResourceUrl?: string | null;
     status?: string;
 }) {
     const [activeTab, setActiveTab] = useState<TabKey>('projects');
+    const [mcpProcessing, setMcpProcessing] = useState(false);
     const [createProjectOpen, setCreateProjectOpen] = useState(false);
     const [connectSheetOpen, setConnectSheetOpen] = useState(false);
     const [inviteOpen, setInviteOpen] = useState(false);
@@ -168,9 +183,23 @@ export default function Organization({
             title={organization.name}
             subtitle="Organize your projects, connected computers, and people with access."
             badges={
-                <Badge variant="secondary" className="capitalize">
-                    {organization.role}
-                </Badge>
+                <>
+                    <Badge variant="secondary" className="capitalize">
+                        {organization.role}
+                    </Badge>
+                    {mcpOAuthEnabled && (
+                        <Badge
+                            variant={mcpBinding ? 'default' : 'outline'}
+                            className={cn(
+                                mcpBinding
+                                    ? 'bg-emerald-600 text-white hover:bg-emerald-600'
+                                    : 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-800 dark:bg-amber-950 dark:text-amber-300',
+                            )}
+                        >
+                            {mcpBinding ? 'MCP enabled' : 'MCP disabled'}
+                        </Badge>
+                    )}
+                </>
             }
             actions={
                 <>
@@ -215,6 +244,105 @@ export default function Organization({
                         {status}
                     </AlertDescription>
                 </Alert>
+            )}
+
+            {mcpOAuthEnabled && (
+                <Card
+                    className={cn(
+                        mcpBinding
+                            ? 'border-emerald-200/80 bg-emerald-50/30 dark:border-emerald-900/60 dark:bg-emerald-950/20'
+                            : 'border-amber-200/80 bg-amber-50/30 dark:border-amber-900/60 dark:bg-amber-950/20',
+                    )}
+                >
+                    <CardContent className="flex flex-col gap-3 py-4 sm:flex-row sm:items-center sm:justify-between">
+                        <div className="flex items-start gap-3 min-w-0">
+                            <span
+                                className={cn(
+                                    'mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg',
+                                    mcpBinding
+                                        ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                        : 'bg-amber-500/15 text-amber-700 dark:text-amber-300',
+                                )}
+                            >
+                                <KeyRound className="size-4" />
+                            </span>
+                            <div className="min-w-0 space-y-1">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <span className="text-sm font-semibold">AI &amp; MCP Client Access</span>
+                                    <Badge
+                                        variant={mcpBinding ? 'secondary' : 'outline'}
+                                        className={cn(
+                                            mcpBinding
+                                                ? 'bg-emerald-100 text-emerald-900 dark:bg-emerald-900/60 dark:text-emerald-200'
+                                                : 'border-amber-300 text-amber-900 dark:border-amber-800 dark:text-amber-300',
+                                        )}
+                                    >
+                                        {mcpBinding ? 'Enabled for your account' : 'Not enabled'}
+                                    </Badge>
+                                </div>
+                                <p className="text-xs text-muted-foreground">
+                                    {mcpBinding
+                                        ? 'Connected MCP clients (Gemini, ChatGPT, Claude, Cursor) can discover and work with your granted projects in this organization immediately.'
+                                        : 'Enable MCP access so your connected AI chats (Gemini, ChatGPT, Claude, Cursor) can see and work with projects in this organization — no OAuth reconnect needed.'}
+                                </p>
+                                {mcpResourceUrl && (
+                                    <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                        <code className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground break-all">
+                                            {mcpResourceUrl}
+                                        </code>
+                                        <CopyButton value={mcpResourceUrl} label="MCP URL" />
+                                    </div>
+                                )}
+                            </div>
+                        </div>
+
+                        <div className="flex shrink-0 items-center gap-2">
+                            {mcpBinding ? (
+                                <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={mcpProcessing}
+                                    onClick={() => {
+                                        setMcpProcessing(true);
+                                        router.post(
+                                            base + '/mcp/disable',
+                                            {},
+                                            {
+                                                preserveScroll: true,
+                                                onSuccess: () =>
+                                                    toast.success('MCP access disabled for this organization'),
+                                                onFinish: () => setMcpProcessing(false),
+                                            },
+                                        );
+                                    }}
+                                >
+                                    {mcpProcessing ? 'Updating…' : 'Disable MCP'}
+                                </Button>
+                            ) : (
+                                <Button
+                                    size="sm"
+                                    disabled={mcpProcessing || !verified}
+                                    onClick={() => {
+                                        setMcpProcessing(true);
+                                        router.post(
+                                            base + '/mcp/enable',
+                                            {},
+                                            {
+                                                preserveScroll: true,
+                                                onSuccess: () =>
+                                                    toast.success('MCP access enabled for this organization'),
+                                                onFinish: () => setMcpProcessing(false),
+                                            },
+                                        );
+                                    }}
+                                >
+                                    <ShieldCheck className="size-3.5" />
+                                    {mcpProcessing ? 'Enabling…' : 'Enable MCP access'}
+                                </Button>
+                            )}
+                        </div>
+                    </CardContent>
+                </Card>
             )}
 
             {/* Single clean tab switcher */}

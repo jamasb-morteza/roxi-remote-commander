@@ -33,11 +33,14 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
     Some(::mcp::Caller::new(format!("roxi-oauth:{}:{}", p.id, verified.expires_at)).allow(scopes))
 }
 pub async fn principal(ability: &str) -> laravel::Result<Principal> {
+    principals(ability).await?.into_iter().next().or_abort(401)
+}
+pub async fn principals(ability: &str) -> laravel::Result<Vec<Principal>> {
     #[cfg(feature = "local-mcp-oauth")]
     if laravel::config().section::<McpOAuth>().local_test_enabled
         || crate::config::alpha_web::production_operations_enabled()
     {
-        return crate::mcp::local_oauth::principal(ability).await;
+        return crate::mcp::local_oauth::principals(ability).await;
     }
     let settings = settings().or_abort(404)?;
     let caller = ::mcp::caller().or_abort(401)?;
@@ -50,5 +53,5 @@ pub async fn principal(ability: &str) -> laravel::Result<Principal> {
     let expiry = expiry.parse::<i64>().map_err(|_| laravel::abort(401))?;
     let p = mcp_oauth::current(&settings.issuer, id, expiry).await?;
     laravel::abort_unless(!matches!(ability, "jobs.submit" | "jobs.cancel") || p.can_submit, 403)?;
-    Ok(p)
+    Ok(vec![p])
 }

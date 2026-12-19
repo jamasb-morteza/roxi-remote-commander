@@ -215,15 +215,16 @@ fn parse_dcr_payload(request: &Request) -> laravel::Result<(String, Vec<String>)
             .and_then(|v| v.as_str())
             .map(str::to_string);
         let secret = obj.contains_key("client_secret");
-        let grants: Option<Vec<String>> = obj.get("grant_types").map(|v| {
-            v.as_array()
-                .ok_or_else(|| laravel::abort(400))
-                .and_then(|arr| {
+        let grants: Option<Vec<String>> = obj
+            .get("grant_types")
+            .map(|v| {
+                v.as_array().ok_or_else(|| laravel::abort(400)).and_then(|arr| {
                     arr.iter()
                         .map(|g| g.as_str().map(str::to_string).ok_or_else(|| laravel::abort(400)))
                         .collect::<laravel::Result<Vec<_>>>()
                 })
-        }).transpose()?;
+            })
+            .transpose()?;
         (name, redirects, method, secret, grants)
     } else {
         let fields: Vec<(String, String)> = form_urlencoded::parse(body).into_owned().collect();
@@ -301,8 +302,8 @@ async fn register_client(request: Request) -> laravel::Result<Response> {
         "token_endpoint_auth_method": "none",
     });
 
-    let mut response = Response::new(serde_json::to_string(&payload).map_err(|_| laravel::abort(500))?)
-        .with_status(201);
+    let mut response =
+        Response::new(serde_json::to_string(&payload).map_err(|_| laravel::abort(500))?).with_status(201);
     response = response
         .with_header("content-type", "application/json")
         .with_header("cache-control", "no-store")
@@ -317,6 +318,11 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
     Some(::mcp::Caller::new(format!("roxi-local:{id}")).allow(scopes))
 }
 pub async fn principal(ability: &str) -> laravel::Result<crate::domains::identity::dto::mcp_principal::Principal> {
+    principals(ability).await?.into_iter().next().or_abort(401)
+}
+pub async fn principals(
+    ability: &str,
+) -> laravel::Result<Vec<crate::domains::identity::dto::mcp_principal::Principal>> {
     laravel::abort_unless(enabled(), 404)?;
     let caller = ::mcp::caller().or_abort(401)?;
     laravel::abort_unless(caller.can(ability), 403)?;
@@ -326,5 +332,5 @@ pub async fn principal(ability: &str) -> laravel::Result<crate::domains::identit
         .and_then(|v| v.parse::<i64>().ok())
         .filter(|v| *v > 0)
         .or_abort(401)?;
-    local_mcp::current(id, ability, &resource()).await
+    local_mcp::current_all(id, ability, &resource()).await
 }

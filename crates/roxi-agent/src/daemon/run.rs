@@ -280,6 +280,8 @@ async fn apply_control(
                     let enabled = store.enabled(id).ok()?;
                     let cert_not_after = store.tls_expiry(id).ok().flatten().map(|e| e.not_after);
                     let policy = store.owner_policy(id).unwrap_or_default();
+                    let device_id = store.binding(id).ok().flatten().map(|b| b.device_id);
+                    let organization_id = store.managed_config(id).ok().flatten().map(|c| c.organization_id);
                     Some(super::control::ProfileDetail {
                         id,
                         label: p.label,
@@ -288,6 +290,8 @@ async fn apply_control(
                         state: sup.state(id),
                         cert_not_after,
                         policy,
+                        device_id,
+                        organization_id,
                     })
                 })
                 .collect();

@@ -28,14 +28,36 @@ pub struct AccountBinding {
     pub can_mutate: bool,
     pub can_request_process: bool,
 }
+pub async fn bindings(actor: u64) -> laravel::Result<Vec<AccountBinding>> {
+    if !crate::mcp::local_oauth::enabled() {
+        return Ok(Vec::new());
+    }
+    Ok(db::query!(
+        "SELECT b.id::text AS id,b.organization_id::text AS organization_id,o.name AS organization_name,b.actor_id,b.can_submit,b.can_mutate,b.can_request_process
+        FROM mcp_local_account_bindings b JOIN organization_memberships m ON m.organization_id=b.organization_id AND m.user_id=b.actor_id
+        JOIN organizations o ON o.id=b.organization_id JOIN users u ON u.id=b.actor_id
+        WHERE b.actor_id={actor} AND b.revoked_at IS NULL AND u.email_verified_at IS NOT NULL
+        ORDER BY o.name ASC, o.id ASC"
+    )
+    .select_as()
+    .await?)
+}
 pub async fn binding(actor: u64) -> laravel::Result<Option<AccountBinding>> {
+    Ok(bindings(actor).await?.into_iter().next())
+}
+pub async fn binding_for_org(actor: u64, org: &str) -> laravel::Result<Option<AccountBinding>> {
     if !crate::mcp::local_oauth::enabled() {
         return Ok(None);
     }
-    Ok(db::query!("SELECT b.id::text AS id,b.organization_id::text AS organization_id,o.name AS organization_name,b.actor_id,b.can_submit,b.can_mutate,b.can_request_process
+    validate_id(org)?;
+    Ok(db::query!(
+        "SELECT b.id::text AS id,b.organization_id::text AS organization_id,o.name AS organization_name,b.actor_id,b.can_submit,b.can_mutate,b.can_request_process
         FROM mcp_local_account_bindings b JOIN organization_memberships m ON m.organization_id=b.organization_id AND m.user_id=b.actor_id
         JOIN organizations o ON o.id=b.organization_id JOIN users u ON u.id=b.actor_id
-        WHERE b.actor_id={actor} AND b.revoked_at IS NULL AND u.email_verified_at IS NOT NULL").select_one_as().await?)
+        WHERE b.actor_id={actor} AND b.organization_id=CAST({org} AS uuid) AND b.revoked_at IS NULL AND u.email_verified_at IS NOT NULL"
+    )
+    .select_one_as()
+    .await?)
 }
 /// Trusted pilot provisioning, not a publicly accessible operation.
 pub async fn admit(actor: u64, org: &str, can_submit: bool) -> laravel::Result<String> {
@@ -66,11 +88,67 @@ async fn admit_scoped(
         "INSERT INTO mcp_local_account_bindings(actor_id,organization_id,can_submit,can_mutate,can_request_process)
         SELECT m.user_id,m.organization_id,{can_submit},{can_mutate},{can_request_process} FROM organization_memberships m JOIN users u ON u.id=m.user_id
         WHERE m.user_id={actor} AND m.organization_id=CAST({org} AS uuid) AND u.email_verified_at IS NOT NULL
-        ON CONFLICT(actor_id) DO NOTHING RETURNING id::text"
+        AND NOT EXISTS (
+            SELECT 1 FROM mcp_local_account_bindings prev
+            WHERE prev.actor_id=m.user_id AND prev.organization_id=m.organization_id
+        )
+        RETURNING id::text"
     )
     .scalar::<String>()
     .await?
     .or_abort(409)
+}
+
+/// Explicitly enable MCP client access for the authenticated verified member's own account in an organization.
+/// Idempotent if already enabled; creates a fresh immutable binding row if previously disabled.
+pub async fn enable_for_web(actor: u64, org: &str) -> laravel::Result<String> {
+    laravel::abort_unless(crate::mcp::local_oauth::enabled(), 404)?;
+    validate_id(org)?;
+    db::transaction(async |tx| {
+        let verified_member = db::query!(
+            tx,
+            "SELECT m.user_id FROM organization_memberships m JOIN users u ON u.id=m.user_id
+            WHERE m.user_id={actor} AND m.organization_id=CAST({org} AS uuid) AND u.email_verified_at IS NOT NULL
+            FOR SHARE OF m,u"
+        )
+        .scalar::<i64>()
+        .await?;
+        laravel::abort_unless(verified_member.is_some(), 403)?;
+        if let Some(existing) = db::query!(
+            tx,
+            "SELECT id::text FROM mcp_local_account_bindings
+            WHERE actor_id={actor} AND organization_id=CAST({org} AS uuid) AND revoked_at IS NULL"
+        )
+        .scalar::<String>()
+        .await?
+        {
+            return Ok(existing);
+        }
+        db::query!(
+            tx,
+            "INSERT INTO mcp_local_account_bindings(actor_id,organization_id,can_submit,can_mutate,can_request_process)
+            VALUES ({actor}, CAST({org} AS uuid), true, true, true)
+            RETURNING id::text"
+        )
+        .scalar::<String>()
+        .await?
+        .or_abort(409)
+    })
+    .await
+}
+
+/// Explicitly disable MCP client access for the authenticated member's own account in an organization.
+/// Idempotent if already disabled; preserves existing revoked rows for audit integrity.
+pub async fn disable_for_web(actor: u64, org: &str) -> laravel::Result<()> {
+    laravel::abort_unless(crate::mcp::local_oauth::enabled(), 404)?;
+    validate_id(org)?;
+    db::query!(
+        "UPDATE mcp_local_account_bindings SET revoked_at=clock_timestamp()
+        WHERE actor_id={actor} AND organization_id=CAST({org} AS uuid) AND revoked_at IS NULL"
+    )
+    .update()
+    .await?;
+    Ok(())
 }
 /// Trusted registration boundary for reviewed public clients. No network
 /// metadata fetch, dynamic registration, wildcard redirect or secret issuance.
@@ -133,12 +211,12 @@ pub async fn revoke_binding(actor: u64, org: &str) -> laravel::Result<()> {
     laravel::abort_unless(changed == 1, 404)
 }
 
-pub async fn current(token_id: i64, ability: &str, resource: &str) -> laravel::Result<Principal> {
+pub async fn current_all(token_id: i64, ability: &str, resource: &str) -> laravel::Result<Vec<Principal>> {
     laravel::abort_unless(crate::mcp::local_oauth::enabled(), 404)?;
     // Verify a live OAuth grant, not any personal API token, and the same
     // active token after refresh. Shared locks fence grant/binding revocation
     // during the existing domain action transaction.
-    db::query!(
+    let rows: Vec<Principal> = db::query!(
         "SELECT b.id::text AS id,b.organization_id::text AS organization_id,b.actor_id,b.can_submit
         FROM oauth_grants g JOIN api_tokens t ON t.id=g.api_token_id
         JOIN oauth_clients c ON c.id=g.oauth_client_id
@@ -154,17 +232,28 @@ pub async fn current(token_id: i64, ability: &str, resource: &str) -> laravel::R
         AND (b.can_submit OR {ability} NOT IN ('jobs.submit','jobs.cancel','files.write','process.request'))
         AND (b.can_mutate OR {ability}<>'files.write')
         AND (b.can_request_process OR {ability}<>'process.request')
+        ORDER BY b.created_at ASC, b.id ASC
         FOR SHARE OF g,t,c,b,m,u"
     )
-    .select_one_as()
-    .await?
-    .or_abort(401)
+    .select_as()
+    .await?;
+    laravel::abort_if(rows.is_empty(), 401)?;
+    Ok(rows)
+}
+
+pub async fn current(token_id: i64, ability: &str, resource: &str) -> laravel::Result<Principal> {
+    current_all(token_id, ability, resource)
+        .await?
+        .into_iter()
+        .next()
+        .or_abort(401)
 }
 /// Capture the grant (not a rotating access token) at the admission boundary.
 pub(crate) async fn process_origin(
     actor: u64,
     org: &str,
 ) -> laravel::Result<crate::domains::jobs::dto::process::OAuthOrigin> {
+    validate_id(org)?;
     let caller = ::mcp::caller().or_abort(401)?;
     let token_id = caller
         .name()
@@ -173,11 +262,12 @@ pub(crate) async fn process_origin(
         .filter(|v| *v > 0)
         .or_abort(401)?;
     let resource = crate::mcp::local_oauth::resource();
-    let principal = current(token_id, "process.request", &resource).await?;
-    laravel::abort_unless(
-        principal.actor_id == actor as i64 && principal.organization_id == org,
-        401,
-    )?;
+    let principals = current_all(token_id, "process.request", &resource).await?;
+    let matched = principals
+        .into_iter()
+        .find(|p| p.actor_id == actor as i64 && p.organization_id == org)
+        .or_abort(401)?;
+    let _ = matched;
     db::query!(
         "SELECT b.id::text AS binding_id,g.id AS grant_id FROM oauth_grants g
         JOIN mcp_local_account_bindings b ON b.actor_id=g.holder_id
@@ -224,14 +314,15 @@ pub async fn authenticate(token: &str, resource: &str) -> Option<(i64, Vec<&'sta
         return None;
     }
     let token = ApiToken::find_token(token).await.ok()??;
-    let p = current(token.id, "projects.read", resource).await.ok()?;
-    let may_mutate = current(token.id, "files.write", resource).await.is_ok();
-    let may_request_process = current(token.id, "process.request", resource).await.is_ok();
+    let principals = current_all(token.id, "projects.read", resource).await.ok()?;
+    let any_submit = principals.iter().any(|p| p.can_submit);
+    let may_mutate = current_all(token.id, "files.write", resource).await.is_ok();
+    let may_request_process = current_all(token.id, "process.request", resource).await.is_ok();
     let scopes = SCOPES
         .into_iter()
         .filter(|a| {
             token.abilities.0.iter().any(|s| s == a.name())
-                && (p.can_submit
+                && (any_submit
                     || !matches!(
                         a.name(),
                         "jobs.submit" | "jobs.cancel" | "files.write" | "process.request"
@@ -255,19 +346,21 @@ impl HasApiTokens for User {
         self.id
     }
     async fn may_use_tokens(&self) -> laravel::Result<bool> {
-        Ok(self.email_verified_at.is_some() && binding(self.id).await?.is_some())
+        Ok(self.email_verified_at.is_some() && !bindings(self.id).await?.is_empty())
     }
     async fn may_grant(&self, ability: &Ability) -> laravel::Result<bool> {
-        let Some(b) = binding(self.id).await? else {
+        let active = bindings(self.id).await?;
+        if active.is_empty() || !SCOPES.contains(ability) {
             return Ok(false);
-        };
-        Ok(SCOPES.contains(ability)
-            && (b.can_submit
+        }
+        Ok(active.iter().any(|b| {
+            (b.can_submit
                 || !matches!(
                     ability.name(),
                     "jobs.submit" | "jobs.cancel" | "files.write" | "process.request"
                 ))
-            && (ability.name() != "files.write" || b.can_mutate)
-            && (ability.name() != "process.request" || b.can_request_process))
+                && (ability.name() != "files.write" || b.can_mutate)
+                && (ability.name() != "process.request" || b.can_request_process)
+        }))
     }
 }

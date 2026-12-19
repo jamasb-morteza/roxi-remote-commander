@@ -40,17 +40,17 @@ pub async fn authenticate(token: String) -> Option<::mcp::Caller> {
     Some(caller)
 }
 
-async fn principal(ability: &str) -> laravel::Result<Principal> {
+async fn principals(ability: &str) -> laravel::Result<Vec<Principal>> {
     if super::oauth::selected() {
         // Privileged pilot scopes are available only to first-party OAuth.
         if matches!(ability, "files.write" | "process.request") {
             #[cfg(feature = "local-mcp-oauth")]
             if crate::mcp::local_oauth::enabled() {
-                return super::oauth::principal(ability).await;
+                return super::oauth::principals(ability).await;
             }
             return Err(laravel::abort(403));
         }
-        return super::oauth::principal(ability).await;
+        return super::oauth::principals(ability).await;
     }
     laravel::abort_unless(allowed(), 404)?;
     let caller = ::mcp::caller().or_abort(401)?;
@@ -64,18 +64,65 @@ async fn principal(ability: &str) -> laravel::Result<Principal> {
     if ability == "process.request" {
         laravel::abort_unless(p.can_submit && mcp_pilot::may_request_process(&p.id).await?, 403)?;
     }
-    Ok(p)
+    Ok(vec![p])
 }
-pub(super) fn scope(p: &Principal, org: &str) -> laravel::Result<u64> {
-    let id = uuid::Uuid::parse_str(org).map_err(|_| laravel::abort(404))?;
-    laravel::abort_unless(id.to_string() == p.organization_id, 404)?;
-    u64::try_from(p.actor_id).map_err(|_| laravel::abort(401))
+
+#[derive(Clone, Debug)]
+pub(super) struct AuthScope {
+    pub(super) actor: u64,
+    pub(super) actor_id: i64,
+    pub(super) organizations: Vec<String>,
 }
-pub(super) fn scope_opt(p: &Principal, org: Option<&str>) -> laravel::Result<u64> {
-    match org.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(org) => scope(p, org),
-        None => u64::try_from(p.actor_id).map_err(|_| laravel::abort(401)),
+
+impl AuthScope {
+    pub(super) fn resolve_explicit_org(&self, org: Option<&str>) -> laravel::Result<Option<String>> {
+        match org.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let parsed = uuid::Uuid::parse_str(raw).map_err(|_| laravel::abort(404))?.to_string();
+                laravel::abort_unless(self.organizations.iter().any(|o| o == &parsed), 404)?;
+                Ok(Some(parsed))
+            }
+            None => Ok(None),
+        }
     }
+
+    pub(super) async fn resolve_org_for_project(
+        &self,
+        org: Option<&str>,
+        project_selector: &str,
+    ) -> laravel::Result<String> {
+        if let Some(explicit) = self.resolve_explicit_org(org)? {
+            return Ok(explicit);
+        }
+        project_context::resolve_organization(self.actor, &self.organizations, project_selector).await
+    }
+}
+
+async fn auth_scope(ability: &str) -> laravel::Result<AuthScope> {
+    let list = principals(ability).await?;
+    let first = list.first().or_abort(401)?;
+    let actor_id = first.actor_id;
+    let actor = u64::try_from(actor_id).map_err(|_| laravel::abort(401))?;
+    let mut organizations = Vec::with_capacity(list.len());
+    for p in list {
+        laravel::abort_unless(p.actor_id == actor_id, 401)?;
+        if !organizations.iter().any(|o| o == &p.organization_id) {
+            organizations.push(p.organization_id);
+        }
+    }
+    laravel::abort_if(organizations.is_empty(), 401)?;
+    Ok(AuthScope {
+        actor,
+        actor_id,
+        organizations,
+    })
+}
+
+async fn has_ability_for_org(ability: &str, actor_id: i64, org_id: &str) -> bool {
+    ::mcp::caller().is_some_and(|c| c.can(ability))
+        && principals(ability)
+            .await
+            .is_ok_and(|ps| ps.iter().any(|p| p.actor_id == actor_id && p.organization_id == org_id))
 }
 fn random_uuid_v4() -> laravel::Result<String> {
     use ring::rand::{SecureRandom, SystemRandom};
@@ -295,11 +342,11 @@ struct SubmittedResponse {
 pub(super) async fn scoped<T, F>(ability: &str, f: F) -> Result<::mcp::Reply, String>
 where
     T: serde::Serialize,
-    F: AsyncFnOnce(Principal) -> laravel::Result<T>,
+    F: AsyncFnOnce(AuthScope) -> laravel::Result<T>,
 {
     let result = db::transaction(async |_tx| {
-        let p = principal(ability).await?;
-        f(p).await
+        let scope = auth_scope(ability).await?;
+        f(scope).await
     })
     .await;
     match result {
@@ -315,23 +362,17 @@ where
 
 pub(super) async fn scoped_submit<F>(ability: &str, wait_ms: Option<u64>, f: F) -> Result<::mcp::Reply, String>
 where
-    F: AsyncFnOnce(Principal) -> laravel::Result<create_project_intent::RoutedIntent>,
+    F: AsyncFnOnce(AuthScope) -> laravel::Result<create_project_intent::RoutedIntent>,
 {
     let wait_ms = effective_wait_ms(wait_ms).map_err(safe_error)?;
     let submitted = db::transaction(async |_tx| {
-        let p = principal(ability).await?;
-        let actor_id = p.actor_id;
-        let org_id = p.organization_id.clone();
-        let can_read_jobs = ::mcp::caller().is_some_and(|c| c.can("jobs.read"))
-            && principal("jobs.read")
-                .await
-                .is_ok_and(|rp| rp.actor_id == actor_id && rp.organization_id == org_id);
-        let can_read_process = ability == "process.request"
-            || (::mcp::caller().is_some_and(|c| c.can("process.request"))
-                && principal("process.request")
-                    .await
-                    .is_ok_and(|pp| pp.actor_id == actor_id && pp.organization_id == org_id));
-        let routed = f(p).await?;
+        let scope = auth_scope(ability).await?;
+        let actor_id = scope.actor_id;
+        let routed = f(scope).await?;
+        let org_id = routed.target.organization_id.clone();
+        let can_read_jobs = has_ability_for_org("jobs.read", actor_id, &org_id).await;
+        let can_read_process =
+            ability == "process.request" || has_ability_for_org("process.request", actor_id, &org_id).await;
         Ok((actor_id, org_id, can_read_jobs, can_read_process, routed))
     })
     .await;
@@ -373,18 +414,11 @@ where
             check_immediately = false;
 
             let polled = db::transaction(async |_tx| {
-                let read_ok = ::mcp::caller().is_some_and(|c| c.can("jobs.read"))
-                    && principal("jobs.read")
-                        .await
-                        .is_ok_and(|rp| rp.actor_id == actor_id && rp.organization_id == org_id);
-                if !read_ok {
+                if !has_ability_for_org("jobs.read", actor_id, &org_id).await {
                     return Err(laravel::abort(403));
                 }
-                let live_can_read_process = can_read_process
-                    && ::mcp::caller().is_some_and(|c| c.can("process.request"))
-                    && principal("process.request")
-                        .await
-                        .is_ok_and(|pp| pp.actor_id == actor_id && pp.organization_id == org_id);
+                let live_can_read_process =
+                    can_read_process && has_ability_for_org("process.request", actor_id, &org_id).await;
                 get_project_job::mcp_result(
                     actor,
                     &org_id,
@@ -668,15 +702,18 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ::mcp::register(
         base(
             "list_projects",
-            "List authorized projects in the credential's organization.",
+            "List authorized projects across all organizations enabled for this credential.",
         )
-        .optional_text("organization_id", "Optional organization UUID")
+        .optional_text("organization_id", "Optional organization UUID filter")
         .requires("projects.read")
         .meta(crate::mcp::oauth_http::tool_metadata("projects.read"))
         .handle_with(|i: ListInput| async move {
-            scoped("projects.read", async |p| {
-                let actor = scope_opt(&p, i.organization_id.as_deref())?;
-                Ok(json!({"projects":project_context::list(actor,Some(&p.organization_id)).await?}))
+            scoped("projects.read", async |scope| {
+                let projects = match scope.resolve_explicit_org(i.organization_id.as_deref())? {
+                    Some(org_id) => project_context::list(scope.actor, Some(&org_id)).await?,
+                    None => project_context::list_in_organizations(scope.actor, &scope.organizations).await?,
+                };
+                Ok(json!({"projects": projects}))
             })
             .await
         }),
@@ -690,14 +727,12 @@ fn register_tools(mutation: bool, local_interaction: bool) {
     ] {
         ::mcp::register(
             context_base(name, description).handle_with(|i: ContextInput| async move {
-                scoped("projects.read", async |p| {
+                scoped("projects.read", async |scope| {
                     let project = i.project.unwrap_or_default();
-                    project_context::get(
-                        scope_opt(&p, i.organization_id.as_deref())?,
-                        &p.organization_id,
-                        &project,
-                    )
-                    .await
+                    let org_id = scope
+                        .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                        .await?;
+                    project_context::get(scope.actor, &org_id, &project).await
                 })
                 .await
             }),
@@ -718,11 +753,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: ListDirectoryInput| async move {
-            scoped_submit("jobs.submit", i.wait_ms, async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |scope| {
                 let project = i.project.unwrap_or_default();
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                    .await?;
                 create_project_intent::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
@@ -756,11 +794,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: ReadInput| async move {
-            scoped_submit("jobs.submit", i.wait_ms, async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |scope| {
                 let project = i.project.unwrap_or_default();
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                    .await?;
                 create_project_intent::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
@@ -789,11 +830,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             true,
         )
         .handle_with(|i: ReadMultipleInput| async move {
-            scoped_submit("jobs.submit", i.wait_ms, async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |scope| {
                 let project = i.project.unwrap_or_default();
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                    .await?;
                 create_project_intent::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
@@ -817,11 +861,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "Required relative file or directory path, or '.' for workspace root (aliases: file_path, filePath)",
         )
         .handle_with(|i: FileInfoInput| async move {
-            scoped_submit("jobs.submit", i.wait_ms, async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |scope| {
                 let project = i.project.unwrap_or_default();
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                    .await?;
                 create_project_intent::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
@@ -847,11 +894,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: RepoBriefInput| async move {
-            scoped_submit("jobs.submit", i.wait_ms, async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |scope| {
                 let project = i.project.unwrap_or_default();
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                    .await?;
                 create_project_intent::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
@@ -878,11 +928,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             "Required relative source file path (aliases: file_path, filePath)",
         )
         .handle_with(|i: CodeOutlineInput| async move {
-            scoped_submit("jobs.submit", i.wait_ms, async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |scope| {
                 let project = i.project.unwrap_or_default();
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                    .await?;
                 create_project_intent::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
@@ -912,11 +965,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: ReadSymbolInput| async move {
-            scoped_submit("jobs.submit", i.wait_ms, async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |scope| {
                 let project = i.project.unwrap_or_default();
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                    .await?;
                 create_project_intent::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
@@ -973,11 +1029,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
             false,
         )
         .handle_with(|i: SearchInput| async move {
-            scoped_submit("jobs.submit", i.wait_ms, async |p| {
+            scoped_submit("jobs.submit", i.wait_ms, async |scope| {
                 let project = i.project.unwrap_or_default();
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &project)
+                    .await?;
                 create_project_intent::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),
@@ -1007,14 +1066,11 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .requires("jobs.read")
         .meta(crate::mcp::oauth_http::tool_metadata("jobs.read"))
         .handle_with(|i: JobInput| async move {
-            scoped("jobs.read", async |p| {
-                get_project_job::status(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
-                    &i.project_id,
-                    &i.job_id,
-                )
-                .await
+            scoped("jobs.read", async |scope| {
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &i.project_id)
+                    .await?;
+                get_project_job::status(scope.actor, &org_id, &i.project_id, &i.job_id).await
             })
             .await
         }),
@@ -1027,19 +1083,12 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .requires("jobs.read")
         .meta(crate::mcp::oauth_http::tool_metadata("jobs.read"))
         .handle_with(|i: JobInput| async move {
-            scoped("jobs.read", async |p| {
-                let can_read_process = ::mcp::caller().is_some_and(|c| c.can("process.request"))
-                    && principal("process.request").await.is_ok_and(|process| {
-                        process.actor_id == p.actor_id && process.organization_id == p.organization_id
-                    });
-                get_project_job::mcp_result(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
-                    &i.project_id,
-                    &i.job_id,
-                    can_read_process,
-                )
-                .await
+            scoped("jobs.read", async |scope| {
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &i.project_id)
+                    .await?;
+                let can_read_process = has_ability_for_org("process.request", scope.actor_id, &org_id).await;
+                get_project_job::mcp_result(scope.actor, &org_id, &i.project_id, &i.job_id, can_read_process).await
             })
             .await
         }),
@@ -1053,11 +1102,13 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .meta(crate::mcp::oauth_http::tool_metadata("jobs.cancel"))
         .writes()
         .handle_with(|i: JobInput| async move {
-            scoped("jobs.cancel", async |p| {
-                let actor = scope_opt(&p, i.organization_id.as_deref())?;
-                get_project_job::status(actor, &p.organization_id, &i.project_id, &i.job_id).await?;
-                cancel_intent::execute(actor, &p.organization_id, &i.project_id, &i.job_id).await?;
-                get_project_job::status(actor, &p.organization_id, &i.project_id, &i.job_id).await
+            scoped("jobs.cancel", async |scope| {
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &i.project_id)
+                    .await?;
+                get_project_job::status(scope.actor, &org_id, &i.project_id, &i.job_id).await?;
+                cancel_intent::execute(scope.actor, &org_id, &i.project_id, &i.job_id).await?;
+                get_project_job::status(scope.actor, &org_id, &i.project_id, &i.job_id).await
             })
             .await
         }),
@@ -1114,14 +1165,14 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .requires("jobs.read")
         .meta(crate::mcp::oauth_http::tool_metadata("jobs.read"))
         .handle_with(|i: QueryOutputInput| async move {
-            scoped("jobs.read", async |p| {
-                let can_read_process = ::mcp::caller().is_some_and(|c| c.can("process.request"))
-                    && principal("process.request").await.is_ok_and(|process| {
-                        process.actor_id == p.actor_id && process.organization_id == p.organization_id
-                    });
+            scoped("jobs.read", async |scope| {
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &i.project_id)
+                    .await?;
+                let can_read_process = has_ability_for_org("process.request", scope.actor_id, &org_id).await;
                 crate::domains::jobs::actions::query_output::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &i.project_id,
                     &i.job_id,
                     can_read_process,
@@ -1182,11 +1233,13 @@ fn register_tools(mutation: bool, local_interaction: bool) {
         .handle_with(|i: CompareMachinesInput| async move {
             let wait_ms = effective_wait_ms(i.wait_ms).map_err(safe_error)?;
             let phase = db::transaction(async |_tx| {
-                let p = principal("jobs.submit").await?;
-                let actor = scope_opt(&p, i.organization_id.as_deref())?;
-                let actor_id = p.actor_id;
-                let org_id = p.organization_id.clone();
+                let scope = auth_scope("jobs.submit").await?;
+                let actor = scope.actor;
+                let actor_id = scope.actor_id;
                 let project_selector = i.project.unwrap_or_default();
+                let org_id = scope
+                    .resolve_org_for_project(i.organization_id.as_deref(), &project_selector)
+                    .await?;
                 let project_id = if uuid::Uuid::parse_str(&project_selector).is_ok() {
                     project_selector.clone()
                 } else {
@@ -1206,10 +1259,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                     let value = serde_json::to_value(res).map_err(|_| laravel::abort(500))?;
                     Ok((actor_id, org_id, project_id, false, None, value))
                 } else {
-                    let can_read_jobs = ::mcp::caller().is_some_and(|c| c.can("jobs.read"))
-                        && principal("jobs.read")
-                            .await
-                            .is_ok_and(|rp| rp.actor_id == actor_id && rp.organization_id == org_id);
+                    let can_read_jobs = has_ability_for_org("jobs.read", actor_id, &org_id).await;
                     let req_id = resolve_request_id(i.request_id)?;
                     let kind = i.kind.unwrap_or_else(|| "repo_brief".into());
                     let res = crate::domains::jobs::actions::compare_machines::fanout(
@@ -1258,11 +1308,7 @@ fn register_tools(mutation: bool, local_interaction: bool) {
                     tokio::time::sleep(sleep_for).await;
 
                     let polled = db::transaction(async |_tx| {
-                        let read_ok = ::mcp::caller().is_some_and(|c| c.can("jobs.read"))
-                            && principal("jobs.read")
-                                .await
-                                .is_ok_and(|rp| rp.actor_id == actor_id && rp.organization_id == org_id);
-                        if !read_ok {
+                        if !has_ability_for_org("jobs.read", actor_id, &org_id).await {
                             return Err(laravel::abort(403));
                         }
                         crate::domains::jobs::actions::compare_machines::collect(actor, &org_id, &project_id, &ids)

@@ -85,6 +85,12 @@ pub enum Request {
         workspace_id: Uuid,
         binding_id: Uuid,
         local_root: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        organization_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project_name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_name: Option<String>,
     },
     OwnerPolicyRemoveRoot {
         profile_id: Uuid,
@@ -104,6 +110,10 @@ pub struct ProfileDetail {
     pub state: Option<State>,
     pub cert_not_after: Option<i64>,
     pub policy: crate::profiles::OwnerPolicy,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<Uuid>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

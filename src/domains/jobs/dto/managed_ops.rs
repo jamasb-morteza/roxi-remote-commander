@@ -20,6 +20,10 @@ pub struct PendingJob {
 #[derive(Clone, Debug, Serialize, Deserialize, db::FromRow)]
 #[serde(deny_unknown_fields)]
 pub struct DeviceBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_name: Option<String>,
     pub project_id: String,
     pub project_name: String,
     pub workspace_id: String,

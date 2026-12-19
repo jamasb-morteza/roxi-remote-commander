@@ -24,6 +24,89 @@ pub async fn list(actor: u64, organization: Option<&str>) -> laravel::Result<Vec
     Ok(rows)
 }
 
+/// All projects visible to the verified caller restricted to an explicit set of authorized organizations.
+pub async fn list_in_organizations(actor: u64, organizations: &[String]) -> laravel::Result<Vec<DiscoveredProject>> {
+    if organizations.is_empty() {
+        return Ok(Vec::new());
+    }
+    if organizations.len() == 1 {
+        return list(actor, Some(&organizations[0])).await;
+    }
+    for org in organizations {
+        validate_id(org)?;
+    }
+    let orgs_csv = organizations.join(",");
+    let rows: Vec<DiscoveredProject> = db::query!(
+        "SELECT p.id::text AS id,p.name,m.role,p.organization_id::text AS organization_id,o.name AS organization_name
+        FROM project_memberships m JOIN projects p ON p.organization_id=m.organization_id AND p.id=m.project_id
+        JOIN organizations o ON o.id=p.organization_id JOIN users u ON u.id=m.user_id
+        WHERE m.user_id={actor} AND u.email_verified_at IS NOT NULL
+        AND p.organization_id = ANY(CAST(string_to_array({orgs_csv}, ',') AS uuid[]))
+        ORDER BY o.name,o.id,p.name,p.id LIMIT 201"
+    )
+    .select_as()
+    .await?;
+    if rows.len() > MAX_PROJECTS {
+        return Err(laravel::abort_with(422, "project_discovery_limit_choose_organization"));
+    }
+    Ok(rows)
+}
+
+/// Resolve which authorized organization owns the selected project (by UUID, exact name, or unique project when omitted).
+pub async fn resolve_organization(actor: u64, organizations: &[String], selector: &str) -> laravel::Result<String> {
+    if organizations.is_empty() {
+        return Err(laravel::abort_with(404, "project_not_found"));
+    }
+    if organizations.len() == 1 {
+        validate_id(&organizations[0])?;
+        return Ok(organizations[0].clone());
+    }
+    for org in organizations {
+        validate_id(org)?;
+    }
+    let selector = selector.trim();
+    if selector.len() > 480 || selector.chars().any(char::is_control) {
+        return Err(laravel::abort_with(422, "invalid_project_selector"));
+    }
+    #[derive(db::FromRow)]
+    struct OrgRow {
+        organization_id: String,
+    }
+    let orgs_csv = organizations.join(",");
+    let mut rows: Vec<OrgRow> = if selector.is_empty() {
+        db::query!(
+            "SELECT p.organization_id::text AS organization_id
+            FROM project_memberships m JOIN projects p ON p.organization_id=m.organization_id AND p.id=m.project_id
+            JOIN users u ON u.id=m.user_id
+            WHERE m.user_id={actor} AND u.email_verified_at IS NOT NULL
+            AND p.organization_id = ANY(CAST(string_to_array({orgs_csv}, ',') AS uuid[]))
+            ORDER BY p.id LIMIT 2"
+        )
+        .select_as()
+        .await?
+    } else {
+        let id = uuid::Uuid::parse_str(selector).ok().map(|id| id.to_string());
+        let name = if id.is_none() { Some(selector) } else { None };
+        db::query!(
+            "SELECT p.organization_id::text AS organization_id
+            FROM project_memberships m JOIN projects p ON p.organization_id=m.organization_id AND p.id=m.project_id
+            JOIN users u ON u.id=m.user_id
+            WHERE m.user_id={actor} AND u.email_verified_at IS NOT NULL
+            AND p.organization_id = ANY(CAST(string_to_array({orgs_csv}, ',') AS uuid[]))
+            AND (p.id=CAST({id} AS uuid) OR p.name={name})
+            ORDER BY p.id LIMIT 2"
+        )
+        .select_as()
+        .await?
+    };
+    if rows.len() > 1 {
+        return Err(laravel::abort_with(409, "ambiguous_project_use_id"));
+    }
+    rows.pop()
+        .map(|r| r.organization_id)
+        .ok_or_else(|| laravel::abort_with(404, "project_not_found"))
+}
+
 async fn find_project(actor: u64, org: &str, selector: &str) -> laravel::Result<DiscoveredProject> {
     validate_id(org)?;
     let selector = selector.trim();

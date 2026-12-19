@@ -1,5 +1,5 @@
 //! Explicit testing-only mutation admission adapter.
-use super::read_pilot::{self, resolve_request_id, scope_opt, scoped_submit, wait_ms_schema};
+use super::read_pilot::{self, resolve_request_id, scoped_submit, wait_ms_schema};
 use crate::domains::{
     jobs::{actions::create_project_intent, dto::intent::Operation},
     projects::dto::context::TargetSelector,
@@ -132,18 +132,20 @@ pub(super) fn register_tools() {
     ::mcp::register(base("create_directory","Submit creation of a directory. Set recursive=true to create missing parent directories idempotently. Waits briefly for inline completion when runner is online; otherwise poll get_job_result.")
         .argument("recursive",serde_json::json!({"type":"boolean","description":"Optional: create missing intermediate parent directories (default: false)"}),false)
         .handle_with(|i:DirectoryInput|async move{
-            scoped_submit("files.write",i.wait_ms,async |p|{
+            scoped_submit("files.write",i.wait_ms,async |scope|{
                 let project = i.project.unwrap_or_default();
-                create_project_intent::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&project,
+                let org_id = scope.resolve_org_for_project(i.organization_id.as_deref(), &project).await?;
+                create_project_intent::execute(scope.actor,&org_id,&project,
                 TargetSelector{machine:i.machine.unwrap_or_default(),workspace:i.workspace},resolve_request_id(i.request_id)?,Operation::CreateDirectory{path:i.path,recursive:i.recursive}).await
             }).await
         }));
     ::mcp::register(base("move","Submit a same-workspace no-overwrite move of an owned regular single-link file or bounded safe directory tree. Existing source and destination parents required. No cross-workspace, cross-filesystem or deletion.")
         .text("destination","New workspace-relative path; destination must not exist")
         .handle_with(|i:MoveInput|async move{
-            scoped_submit("files.write",i.wait_ms,async |p|{
+            scoped_submit("files.write",i.wait_ms,async |scope|{
                 let project = i.project.unwrap_or_default();
-                create_project_intent::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&project,
+                let org_id = scope.resolve_org_for_project(i.organization_id.as_deref(), &project).await?;
+                create_project_intent::execute(scope.actor,&org_id,&project,
                 TargetSelector{machine:i.machine.unwrap_or_default(),workspace:i.workspace},resolve_request_id(i.request_id)?,Operation::Move{path:i.path,destination:i.destination}).await
             }).await
         }));
@@ -153,9 +155,10 @@ pub(super) fn register_tools() {
         .text("content","UTF-8 contents; full operation payload at most 64 KiB")
         .argument("mode",serde_json::json!({"type":"string","enum":["rewrite","append"],"description":"'rewrite' (default) creates/replaces file; 'append' appends atomically to an existing file"}),false)
         .handle_with(|i:WriteInput|async move{
-            scoped_submit("files.write",i.wait_ms,async |p|{
+            scoped_submit("files.write",i.wait_ms,async |scope|{
                 let project = i.project.unwrap_or_default();
-                create_project_intent::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&project,
+                let org_id = scope.resolve_org_for_project(i.organization_id.as_deref(), &project).await?;
+                create_project_intent::execute(scope.actor,&org_id,&project,
                     TargetSelector{machine:i.machine.unwrap_or_default(),workspace:i.workspace},resolve_request_id(i.request_id)?,
                     Operation::WriteFile{path:i.path,expected_revision:i.expected_revision,content:i.content,mode:i.mode}).await
             }).await
@@ -166,9 +169,10 @@ pub(super) fn register_tools() {
         .optional_text("new_text","Required replacement UTF-8 text (aliases: new_string, newString)")
         .argument("expected_replacements",serde_json::json!({"type":"integer","minimum":1,"maximum":100,"description":"Optional exact number of occurrences to replace (default: 1)"}),false)
         .handle_with(|i:EditInput|async move{
-            scoped_submit("files.write",i.wait_ms,async |p|{
+            scoped_submit("files.write",i.wait_ms,async |scope|{
                 let project = i.project.unwrap_or_default();
-                create_project_intent::execute(scope_opt(&p,i.organization_id.as_deref())?,&p.organization_id,&project,
+                let org_id = scope.resolve_org_for_project(i.organization_id.as_deref(), &project).await?;
+                create_project_intent::execute(scope.actor,&org_id,&project,
                     TargetSelector{machine:i.machine.unwrap_or_default(),workspace:i.workspace},resolve_request_id(i.request_id)?,
                     Operation::EditFile{path:i.path,expected_revision:i.expected_revision,old_text:i.old_text,new_text:i.new_text,expected_replacements:i.expected_replacements}).await
             }).await
@@ -221,11 +225,12 @@ pub(super) fn register_tools() {
         .idempotent()
         .closed_world()
         .handle_with(|i: BatchEditInput| async move {
-            scoped_submit("files.write", i.wait_ms, async |p| {
+            scoped_submit("files.write", i.wait_ms, async |scope| {
                 let project = i.project.unwrap_or_default();
+                let org_id = scope.resolve_org_for_project(i.organization_id.as_deref(), &project).await?;
                 create_project_intent::execute(
-                    scope_opt(&p, i.organization_id.as_deref())?,
-                    &p.organization_id,
+                    scope.actor,
+                    &org_id,
                     &project,
                     TargetSelector {
                         machine: i.machine.unwrap_or_default(),

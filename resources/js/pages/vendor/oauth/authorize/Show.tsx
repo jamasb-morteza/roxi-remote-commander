@@ -13,7 +13,16 @@ type Consent = {
 type Organization = { organization_name: string; organization_id: string };
 
 export default function Show({ consent }: { consent: Consent }) {
-    const { localMcpOrganization } = usePage<{ localMcpOrganization: Organization | null }>().props;
+    const { localMcpOrganization, localMcpOrganizations = [] } = usePage<{
+        localMcpOrganization: Organization | null;
+        localMcpOrganizations?: Organization[];
+    }>().props;
+    const authorizedOrgs =
+        localMcpOrganizations.length > 0
+            ? localMcpOrganizations
+            : localMcpOrganization
+              ? [localMcpOrganization]
+              : [];
     const form = useForm({
         authorization: consent.authorization,
         scopes: consent.scopes.filter(s => s.checked && s.available).map(s => s.name),
@@ -28,9 +37,16 @@ export default function Show({ consent }: { consent: Consent }) {
             <CardContent>
                 <form className="space-y-5" onSubmit={e => { e.preventDefault(); form.post(consent.approve); }}>
                     <div className="space-y-1 text-sm">
-                        <p>Organization: <strong>{localMcpOrganization?.organization_name ?? 'Unavailable'}</strong></p>
+                        <p>
+                            {authorizedOrgs.length > 1 ? 'Organizations' : 'Organization'}:{' '}
+                            <strong>
+                                {authorizedOrgs.length > 0
+                                    ? authorizedOrgs.map(o => o.organization_name).join(', ')
+                                    : 'Unavailable'}
+                            </strong>
+                        </p>
                         <p className="break-all">Return to: {consent.redirect_host}</p>
-                        <p className="text-muted-foreground">Existing project grants and explicit Runner approval still apply. File creation and editing require the separate write permission. The separate process permission allows requesting a fixed workspace probe, JSON manifest check or isolated executable with exact locally approved image and arguments, continuing an approved hold probe, or stopping an approved job. Host shell access is not available.</p>
+                        <p className="text-muted-foreground">Existing project grants and explicit Runner approval still apply. File creation and editing require the separate write permission. The separate process permission allows requesting a fixed workspace probe, JSON manifest check or isolated executable with exact locally approved image and arguments, continuing an approved hold probe, or stopping an approved job.</p>
                     </div>
                     {consent.scopes.map(s => <label key={s.name} className="flex items-start gap-2 text-sm">
                         <input type="checkbox" checked={form.data.scopes.includes(s.name)} disabled={!s.available}
@@ -41,7 +57,7 @@ export default function Show({ consent }: { consent: Consent }) {
                     <Button
                         type="submit"
                         className="w-full"
-                        disabled={!localMcpOrganization || !form.data.scopes.includes('projects.read') || form.processing}
+                        disabled={authorizedOrgs.length === 0 || !form.data.scopes.includes('projects.read') || form.processing}
                     >
                         {form.processing ? 'Authorizing…' : 'Allow selected access'}
                     </Button>

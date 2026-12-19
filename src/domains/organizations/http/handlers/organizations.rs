@@ -15,9 +15,29 @@ use laravel::{
 pub async fn index(user: Authenticated<User>) -> laravel::Result<Page> {
     let organizations = list_organizations::execute(user.id).await?;
     let invitations = crate::domains::organizations::actions::list_invitations::execute(user.id).await?;
+    #[cfg(feature = "local-mcp-oauth")]
+    let (mcp_oauth_enabled, mcp_enabled_org_ids) = if crate::mcp::local_oauth::enabled() {
+        let ids: Vec<String> = crate::domains::identity::actions::local_mcp::bindings(user.id)
+            .await?
+            .into_iter()
+            .map(|b| b.organization_id)
+            .collect();
+        (true, ids)
+    } else {
+        (false, Vec::new())
+    };
+    #[cfg(not(feature = "local-mcp-oauth"))]
+    let (mcp_oauth_enabled, mcp_enabled_org_ids): (bool, Vec<String>) = (false, Vec::new());
     Ok(inertia::render(
         "Dashboard",
-        props! { user => &*user, organizations => organizations, invitations => invitations, localAuth => crate::config::alpha_web::local_auth() },
+        props! {
+            user => &*user,
+            organizations => organizations,
+            invitations => invitations,
+            localAuth => crate::config::alpha_web::local_auth(),
+            mcpOAuthEnabled => mcp_oauth_enabled,
+            mcpEnabledOrgIds => mcp_enabled_org_ids,
+        },
     ))
 }
 
@@ -42,8 +62,60 @@ pub async fn show(user: Authenticated<User>, Params(id): Params<String>) -> lara
         .into_iter()
         .filter(|o| o.id != id && matches!(o.role.as_str(), "owner" | "admin"))
         .collect::<Vec<_>>();
+    #[cfg(feature = "local-mcp-oauth")]
+    let (mcp_oauth_enabled, mcp_binding, mcp_resource_url) = if crate::mcp::local_oauth::enabled() {
+        let binding = crate::domains::identity::actions::local_mcp::binding_for_org(user.id, &id).await?;
+        let resource = crate::mcp::oauth_http::configured_resource();
+        (true, binding, resource)
+    } else {
+        (false, None, None)
+    };
+    #[cfg(not(feature = "local-mcp-oauth"))]
+    let (mcp_oauth_enabled, mcp_binding, mcp_resource_url): (bool, Option<String>, Option<String>) =
+        (false, None, None);
     Ok(inertia::render(
         "Organization",
-        props! { organization => organization, devices => devices, canManage => can_manage, members => members, canManageMembers => can_manage_members, projects => projects, transferOrganizations => transfer_organizations, profiles => profiles, verified => verified },
+        props! {
+            organization => organization,
+            devices => devices,
+            canManage => can_manage,
+            members => members,
+            canManageMembers => can_manage_members,
+            projects => projects,
+            transferOrganizations => transfer_organizations,
+            profiles => profiles,
+            verified => verified,
+            mcpOAuthEnabled => mcp_oauth_enabled,
+            mcpBinding => mcp_binding,
+            mcpResourceUrl => mcp_resource_url,
+        },
     ))
+}
+
+pub async fn enable_mcp(user: Authenticated<User>, Params(id): Params<String>) -> laravel::Result<Redirect> {
+    #[cfg(feature = "local-mcp-oauth")]
+    {
+        crate::domains::identity::actions::local_mcp::enable_for_web(user.id, &id).await?;
+        Ok(Redirect::to(&format!("/organizations/{id}"))
+            .with("status", "MCP client access enabled for this organization."))
+    }
+    #[cfg(not(feature = "local-mcp-oauth"))]
+    {
+        let _ = (user, id);
+        Err(laravel::abort(404))
+    }
+}
+
+pub async fn disable_mcp(user: Authenticated<User>, Params(id): Params<String>) -> laravel::Result<Redirect> {
+    #[cfg(feature = "local-mcp-oauth")]
+    {
+        crate::domains::identity::actions::local_mcp::disable_for_web(user.id, &id).await?;
+        Ok(Redirect::to(&format!("/organizations/{id}"))
+            .with("status", "MCP client access disabled for this organization."))
+    }
+    #[cfg(not(feature = "local-mcp-oauth"))]
+    {
+        let _ = (user, id);
+        Err(laravel::abort(404))
+    }
 }

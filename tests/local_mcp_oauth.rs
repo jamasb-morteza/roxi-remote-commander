@@ -1001,3 +1001,157 @@ async fn dynamic_client_registration_supports_public_pkce_client_and_rejects_uns
 
     Ok(())
 }
+
+#[laravel::test(app = pilot)]
+async fn multi_org_mcp_web_toggle_lists_and_scopes_projects_across_organizations(
+    app: Application,
+) -> laravel::Result<()> {
+    let origin = laravel::config().app.url.clone();
+    let resource_value = format!("{origin}/api/mcp/projects");
+    let resource = resource_value.as_str();
+    let user = laravel::model::create!(User::factory(){password:PASSWORD}).await?;
+    let outsider = User::factory().create().await?;
+
+    let org_a = create_organization::execute(
+        user.id,
+        CreateOrganization {
+            name: "Org Alpha".into(),
+        },
+    )
+    .await?;
+    let org_b = create_organization::execute(
+        user.id,
+        CreateOrganization {
+            name: "Org Beta".into(),
+        },
+    )
+    .await?;
+    let proj_a = create_project::execute(user.id, &org_a, "Project Alpha").await?;
+    let proj_b = create_project::execute(user.id, &org_b, "Project Beta").await?;
+
+    // Initially enable MCP only for Org Alpha
+    local_mcp::admit_full(user.id, &org_a).await?;
+    let client = local_mcp::register_public_client("Multi-org MCP client", &[REDIRECT.into()]).await?;
+    app::mcp::tools::read_pilot::register_oauth();
+
+    // Issue one OAuth token for this user
+    let verifier = "m".repeat(64);
+    let url = authorize_url(&origin, resource, &client, &verifier);
+    let consent = app
+        .get(&url)
+        .acting_as(&user)
+        .header("accept", "application/json")
+        .await;
+    consent.assert_ok();
+    let page = consent.json();
+    let approval = app
+        .post("/oauth/authorize")
+        .acting_as(&user)
+        .with_cookies_from(&consent)
+        .json(json!({"authorization": page["authorization"], "scopes": ["projects.read", "jobs.read", "jobs.submit", "jobs.cancel"]}))
+        .await;
+    approval.assert_ok();
+    let callback = reqwest::Url::parse(approval.json()["redirect_to"].as_str().unwrap()).unwrap();
+    let code = callback
+        .query_pairs()
+        .find(|(k, _)| k == "code")
+        .unwrap()
+        .1
+        .into_owned();
+    let token_res = app
+        .post("/oauth/token")
+        .form([
+            ("client_id", client.as_str()),
+            ("grant_type", "authorization_code"),
+            ("redirect_uri", REDIRECT),
+            ("resource", resource),
+            ("code", code.as_str()),
+            ("code_verifier", verifier.as_str()),
+        ])
+        .await;
+    token_res.assert_ok();
+    let access = token_res.json()["access_token"].as_str().unwrap().to_owned();
+
+    let call = async |name: &str, args: serde_json::Value| {
+        let r = app
+            .post("/api/mcp/projects")
+            .header("authorization", format!("Bearer {access}"))
+            .json(json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}}))
+            .await;
+        r.assert_ok();
+        r.json()
+    };
+
+    // Only Project Alpha is visible before enabling Org Beta
+    let initial = call("list_projects", json!({})).await;
+    let initial_projects = initial["result"]["structuredContent"]["projects"].as_array().unwrap();
+    assert_eq!(initial_projects.len(), 1);
+    assert_eq!(initial_projects[0]["id"], proj_a);
+    let denied_b = call("get_project_context", json!({"project": "Project Beta"})).await;
+    assert!(denied_b.get("error").is_some() || denied_b["result"]["isError"] == true);
+
+    // Outsider cannot enable MCP for Org Beta
+    app.post(&format!("/organizations/{org_b}/mcp/enable"))
+        .acting_as(&outsider)
+        .await
+        .assert_status(403);
+
+    // Enable MCP for Org Beta via web endpoint (no OAuth reconnect required)
+    app.post(&format!("/organizations/{org_b}/mcp/enable"))
+        .acting_as(&user)
+        .await
+        .assert_redirect_to(&format!("/organizations/{org_b}"));
+
+    // Now list_projects sees both Org Alpha and Org Beta projects
+    let both = call("list_projects", json!({})).await;
+    let both_projects = both["result"]["structuredContent"]["projects"].as_array().unwrap();
+    assert_eq!(both_projects.len(), 2);
+    assert!(
+        both_projects
+            .iter()
+            .any(|p| p["id"] == proj_a && p["organization_id"] == org_a)
+    );
+    assert!(
+        both_projects
+            .iter()
+            .any(|p| p["id"] == proj_b && p["organization_id"] == org_b)
+    );
+
+    // Accessing Project Beta by name WITHOUT organization_id auto-resolves Org Beta
+    let ctx_b = call("get_project_context", json!({"project": "Project Beta"})).await;
+    assert_eq!(ctx_b["result"]["structuredContent"]["project"]["id"], proj_b);
+    assert_eq!(
+        ctx_b["result"]["structuredContent"]["project"]["organization_id"],
+        org_b
+    );
+
+    // Filtering list_projects by explicit organization_id returns only that org
+    let only_b = call("list_projects", json!({"organization_id": org_b})).await;
+    let only_b_projects = only_b["result"]["structuredContent"]["projects"].as_array().unwrap();
+    assert_eq!(only_b_projects.len(), 1);
+    assert_eq!(only_b_projects[0]["id"], proj_b);
+
+    // Disabling Org Beta revokes Org Beta immediately while keeping Org Alpha working
+    app.post(&format!("/organizations/{org_b}/mcp/disable"))
+        .acting_as(&user)
+        .await
+        .assert_redirect_to(&format!("/organizations/{org_b}"));
+    let after_disable = call("list_projects", json!({})).await;
+    let after_disable_projects = after_disable["result"]["structuredContent"]["projects"]
+        .as_array()
+        .unwrap();
+    assert_eq!(after_disable_projects.len(), 1);
+    assert_eq!(after_disable_projects[0]["id"], proj_a);
+    let blocked_b = call("get_project_context", json!({"project": proj_b})).await;
+    assert!(blocked_b.get("error").is_some() || blocked_b["result"]["isError"] == true);
+
+    // Re-enabling Org Beta via web endpoint creates a fresh immutable binding and restores access
+    app.post(&format!("/organizations/{org_b}/mcp/enable"))
+        .acting_as(&user)
+        .await
+        .assert_redirect_to(&format!("/organizations/{org_b}"));
+    let restored_b = call("get_project_context", json!({"project": "Project Beta"})).await;
+    assert_eq!(restored_b["result"]["structuredContent"]["project"]["id"], proj_b);
+
+    Ok(())
+}

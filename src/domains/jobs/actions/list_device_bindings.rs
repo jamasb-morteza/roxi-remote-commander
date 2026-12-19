@@ -15,6 +15,8 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str) -> laravel::Result<
         let rows: Vec<DeviceBinding> = db::query!(
             tx,
             "SELECT
+                o.id::text AS organization_id,
+                o.name AS organization_name,
                 p.id::text AS project_id,
                 p.name AS project_name,
                 w.id::text AS workspace_id,
@@ -22,6 +24,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str) -> laravel::Result<
                 b.id::text AS binding_id,
                 b.requested_root
             FROM workspace_device_bindings b
+            JOIN organizations o ON o.id=b.organization_id
             JOIN workspaces w ON w.organization_id=b.organization_id AND w.project_id=b.project_id AND w.id=b.workspace_id
             JOIN projects p ON p.organization_id=b.organization_id AND p.id=b.project_id
             JOIN devices d ON d.organization_id=b.organization_id AND d.id=b.device_id
@@ -29,7 +32,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str) -> laravel::Result<
               AND b.device_id=CAST({device} AS uuid)
               AND b.state='pending'
               AND d.revoked_at IS NULL
-            ORDER BY p.name ASC, w.name ASC, b.created_at ASC
+            ORDER BY o.name ASC, p.name ASC, w.name ASC, b.created_at ASC
             LIMIT 64"
         )
         .select_as()

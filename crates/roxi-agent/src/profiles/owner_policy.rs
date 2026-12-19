@@ -21,6 +21,12 @@ pub struct WorkspaceRoot {
     pub workspace_id: Uuid,
     pub binding_id: Uuid,
     pub local_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub organization_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_name: Option<String>,
 }
 
 impl WorkspaceRoot {
@@ -135,6 +141,21 @@ impl Store {
         binding_id: Uuid,
         local_root: &Path,
     ) -> Result<OwnerPolicy> {
+        self.set_owner_workspace_root_with_meta(id, project_id, workspace_id, binding_id, local_root, None, None, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_owner_workspace_root_with_meta(
+        &self,
+        id: Uuid,
+        project_id: Uuid,
+        workspace_id: Uuid,
+        binding_id: Uuid,
+        local_root: &Path,
+        organization_name: Option<String>,
+        project_name: Option<String>,
+        workspace_name: Option<String>,
+    ) -> Result<OwnerPolicy> {
         if !local_root.is_absolute() {
             return Err(Error::Invalid);
         }
@@ -143,6 +164,10 @@ impl Store {
             return Err(Error::Invalid);
         }
         let local_root = canonical.to_str().ok_or(Error::Invalid)?.to_owned();
+        let clean = |s: Option<String>| {
+            s.map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty() && v.len() <= 200 && !v.chars().any(char::is_control))
+        };
         let mut policy = self.owner_policy(id)?;
         policy.workspaces.retain(|w| w.binding_id != binding_id);
         policy.workspaces.push(WorkspaceRoot {
@@ -150,6 +175,9 @@ impl Store {
             workspace_id,
             binding_id,
             local_root,
+            organization_name: clean(organization_name),
+            project_name: clean(project_name),
+            workspace_name: clean(workspace_name),
         });
         self.save_owner_policy(id, &policy)?;
         Ok(policy)
