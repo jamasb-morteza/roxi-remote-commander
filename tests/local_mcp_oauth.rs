@@ -123,7 +123,7 @@ async fn local_account_consent_code_refresh_and_mcp(app: Application) -> laravel
             .header("accept", "application/json")
             .json(json!({"authorization":page["authorization"],"scopes":scopes}))
             .await
-            .assert_status(419);
+            .assert_status(403);
         let approval = app
             .post("/oauth/authorize")
             .with_cookies_from(&login)

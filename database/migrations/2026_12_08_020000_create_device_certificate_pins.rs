@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     db::query!(tx, "CREATE TABLE device_certificate_pins(fingerprint char(64) PRIMARY KEY CHECK(fingerprint ~ '^[0-9a-f]{{64}}$'),organization_id uuid NOT NULL,device_id uuid NOT NULL,created_at timestamptz NOT NULL DEFAULT clock_timestamp(),revoked_at timestamptz,UNIQUE(organization_id,device_id,fingerprint),FOREIGN KEY(organization_id,device_id) REFERENCES devices(organization_id,id) ON DELETE CASCADE);
         CREATE UNIQUE INDEX device_certificate_pins_active ON device_certificate_pins(device_id) WHERE revoked_at IS NULL;
         ALTER TABLE device_sessions ADD COLUMN certificate_fingerprint char(64), ADD CONSTRAINT device_sessions_certificate_scope FOREIGN KEY(organization_id,device_id,certificate_fingerprint) REFERENCES device_certificate_pins(organization_id,device_id,fingerprint) ON DELETE RESTRICT;

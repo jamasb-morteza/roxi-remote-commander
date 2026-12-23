@@ -41,14 +41,14 @@ fn validate(req: &IssueRequest) -> laravel::Result<()> {
     req.csr_digest()?;
     Ok(())
 }
-async fn owner(tx: &mut db::AnyTransaction<'_>, req: &IssueRequest) -> laravel::Result<Owner> {
+async fn owner(tx: &mut db::Transaction<'_>, req: &IssueRequest) -> laravel::Result<Owner> {
     let org = &req.organization_id;
     let device = &req.device_id;
     let owner:Owner=db::query!(tx,"SELECT d.public_key,p.user_id FROM devices d JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id JOIN organization_memberships m ON m.organization_id=p.organization_id AND m.user_id=p.user_id JOIN users u ON u.id=p.user_id WHERE d.id=CAST({device} AS uuid) AND d.organization_id=CAST({org} AS uuid) AND d.revoked_at IS NULL AND p.revoked_at IS NULL AND u.email_verified_at IS NOT NULL FOR UPDATE OF d FOR SHARE OF p,m,u").select_one_as().await?.or_abort(404)?;
     crypto::verify(&owner.public_key, &req.signature, &req.proof_message()?)?;
     Ok(owner)
 }
-async fn active(tx: &mut db::AnyTransaction<'_>, device: &str) -> laravel::Result<Option<Active>> {
+async fn active(tx: &mut db::Transaction<'_>, device: &str) -> laravel::Result<Option<Active>> {
     Ok(db::query!(tx,"SELECT fingerprint,not_after FROM device_certificate_pins WHERE device_id=CAST({device} AS uuid) AND revoked_at IS NULL").select_one_as().await?)
 }
 /// Human approval of the exact signed CSR request, not blanket permission to mint.

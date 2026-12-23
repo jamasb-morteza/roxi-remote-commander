@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     db::query!(tx, "CREATE TABLE mcp_pilot_credentials (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         organization_id uuid NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,

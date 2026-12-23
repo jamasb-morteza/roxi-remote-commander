@@ -44,9 +44,14 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
         let result = result?;
         #[cfg(feature = "qa-restricted-runtime")]
         match &result {
-            Outcome::Lease(_) => crate::domains::jobs::services::authority::qa_pause_at_crash_boundary("read_claim_uncommitted", &id),
+            Outcome::Lease(_) => {
+                crate::domains::jobs::services::authority::qa_pause_at_crash_boundary("read_claim_uncommitted", &id)
+            }
             Outcome::Completion(c) if c.state == "succeeded" && !c.duplicate => {
-                crate::domains::jobs::services::authority::qa_pause_at_crash_boundary("read_completion_uncommitted", &id)
+                crate::domains::jobs::services::authority::qa_pause_at_crash_boundary(
+                    "read_completion_uncommitted",
+                    &id,
+                )
             }
             _ => {}
         }
@@ -57,7 +62,7 @@ pub(crate) async fn execute(s: &SessionIdentity, peer: &str, command: Command) -
 
 /// Shared live session/credential fence for the explicitly negotiated lanes.
 pub(super) async fn lock_session(
-    tx: &mut db::AnyTransaction<'_>,
+    tx: &mut db::Transaction<'_>,
     s: &SessionIdentity,
     peer: &str,
 ) -> laravel::Result<DevicePrincipal> {

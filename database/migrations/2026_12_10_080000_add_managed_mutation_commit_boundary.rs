@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // The existing pending-only fence is replaced by a lane-specific fence.
     // Ordinary read claim SQL cannot satisfy this constraint.
     db::query!(tx, "ALTER TABLE remote_job_intents

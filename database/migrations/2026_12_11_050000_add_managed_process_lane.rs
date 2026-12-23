@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     db::query!(tx, "ALTER TABLE remote_job_intents
         ADD COLUMN process_managed boolean NOT NULL DEFAULT false,
         ADD COLUMN process_authorized_at timestamptz,

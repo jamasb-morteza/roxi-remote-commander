@@ -77,7 +77,7 @@ pub struct MachineContextInput {
     pub alias: String,
     #[validate(required, max_length(63))]
     pub machine_role: String,
-    #[validate(required, one_of("development", "testing", "staging", "production", "other"))]
+    #[validate(required, one_of(["development", "testing", "staging", "production", "other"]))]
     pub environment: String,
     #[validate(max_length(500))]
     pub description: Option<String>,

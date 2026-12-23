@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     db::query!(tx, "CREATE TABLE mcp_oauth_bindings (
         id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
         issuer varchar(512) NOT NULL,

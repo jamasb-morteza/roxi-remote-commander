@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // A future process transport must deliberately replace this fence after
     // operation-specific execution acceptance. Existing lanes cannot claim it.
     db::query!(tx, "ALTER TABLE mcp_pilot_credentials ADD COLUMN can_request_process boolean NOT NULL DEFAULT false,

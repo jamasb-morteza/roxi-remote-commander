@@ -13,11 +13,7 @@ use crate::domains::{
 };
 use laravel::{db, prelude::*};
 
-async fn load(
-    tx: &mut db::AnyTransaction<'_>,
-    p: &DevicePrincipal,
-    id: &str,
-) -> laravel::Result<(MutationOffer, String)> {
+async fn load(tx: &mut db::Transaction<'_>, p: &DevicePrincipal, id: &str) -> laravel::Result<(MutationOffer, String)> {
     let org = &p.organization_id;
     let device = &p.device_id;
     let row:OfferRow=db::query!(tx,"SELECT j.id::text AS id,j.organization_id::text AS organization_id,j.project_id::text AS project_id,b.workspace_id::text AS workspace_id,j.binding_id::text AS binding_id,j.device_id::text AS device_id,j.actor_id,b.requested_root,j.operation_digest,j.operation::text AS operation_json,d.public_key,j.state,j.dispatch_id::text AS dispatch_id
@@ -38,7 +34,7 @@ async fn load(
     let key = row.public_key.clone();
     Ok((MutationOffer::from_row(row)?, key))
 }
-async fn audit(tx: &mut db::AnyTransaction<'_>, id: &str, event: &str) -> laravel::Result<()> {
+async fn audit(tx: &mut db::Transaction<'_>, id: &str, event: &str) -> laravel::Result<()> {
     db::query!(
         tx,
         "INSERT INTO remote_job_intent_events(intent_id,event) VALUES(CAST({id} AS uuid),{event})"

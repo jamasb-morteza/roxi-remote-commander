@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     db::query!(tx, "ALTER TABLE mcp_local_account_bindings
         ADD COLUMN can_mutate boolean NOT NULL DEFAULT false,
         ADD CONSTRAINT local_mcp_mutation_requires_submit CHECK(NOT can_mutate OR can_submit);

@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // Allow a verified user to enable local MCP access across multiple
     // organizations independently, while preserving immutable historical
     // bindings (revoked rows stay immutable and keep FK integrity for jobs).

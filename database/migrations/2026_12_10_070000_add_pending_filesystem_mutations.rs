@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // A write grant never implies arbitrary terminal execution. Until a
     // mutation-specific transport is accepted, even an older Hub cannot
     // transition one of these intents to a claimed or completed job.

@@ -276,33 +276,53 @@ async fn execute(request: Request) -> io::Result<Outcome> {
             let result = run!(managed_read, Read, c, managed_read::Outcome::Rejected);
             #[cfg(feature = "qa-restricted-runtime")]
             match &result {
-                Ok(Outcome::Read(managed_read::Outcome::Lease(_))) => qa_pause_at_crash_boundary("read_claim_committed", &job),
-                Ok(Outcome::Read(managed_read::Outcome::Completion(c))) if c.state == "succeeded" && !c.duplicate => qa_pause_at_crash_boundary("read_completion_committed", &job),
+                Ok(Outcome::Read(managed_read::Outcome::Lease(_))) => {
+                    qa_pause_at_crash_boundary("read_claim_committed", &job)
+                }
+                Ok(Outcome::Read(managed_read::Outcome::Completion(c))) if c.state == "succeeded" && !c.duplicate => {
+                    qa_pause_at_crash_boundary("read_completion_committed", &job)
+                }
                 _ => {}
             }
             result
-        },
+        }
         Command::Mutation(c) => {
             #[cfg(feature = "qa-restricted-runtime")]
             let job = c.job().to_string();
             let result = run!(managed_mutation, Mutation, c, managed_mutation::Outcome::Rejected);
             #[cfg(feature = "qa-restricted-runtime")]
             match &result {
-                Ok(Outcome::Mutation(managed_mutation::Outcome::Lease(_))) => qa_pause_at_crash_boundary("mutation_claim_committed", &job),
-                Ok(Outcome::Mutation(managed_mutation::Outcome::Authorized)) => qa_pause_at_crash_boundary("mutation_authorize_committed", &job),
-                Ok(Outcome::Mutation(managed_mutation::Outcome::Completion(c))) if c.state == "succeeded" && !c.duplicate => qa_pause_at_crash_boundary("mutation_completion_committed", &job),
+                Ok(Outcome::Mutation(managed_mutation::Outcome::Lease(_))) => {
+                    qa_pause_at_crash_boundary("mutation_claim_committed", &job)
+                }
+                Ok(Outcome::Mutation(managed_mutation::Outcome::Authorized)) => {
+                    qa_pause_at_crash_boundary("mutation_authorize_committed", &job)
+                }
+                Ok(Outcome::Mutation(managed_mutation::Outcome::Completion(c)))
+                    if c.state == "succeeded" && !c.duplicate =>
+                {
+                    qa_pause_at_crash_boundary("mutation_completion_committed", &job)
+                }
                 _ => {}
             }
             result
-        },
+        }
         Command::Process(c) => {
             #[cfg(feature = "qa-restricted-runtime")]
             let job = c.job().to_string();
             #[cfg(feature = "qa-restricted-runtime")]
             let output_phase = match &c {
-                managed_process::Command::Output { stderr, .. } => Some(if *stderr { "stderr_committed" } else { "stdout_committed" }),
+                managed_process::Command::Output { stderr, .. } => Some(if *stderr {
+                    "stderr_committed"
+                } else {
+                    "stdout_committed"
+                }),
                 managed_process::Command::RecoverOutput { stderr: true, .. } => Some("recover_stderr_committed"),
-                managed_process::Command::RecoverOutput { stderr: false, cursor: 0, .. } => Some("recover_stdout_committed"),
+                managed_process::Command::RecoverOutput {
+                    stderr: false,
+                    cursor: 0,
+                    ..
+                } => Some("recover_stdout_committed"),
                 _ => None,
             };
             let result = run!(managed_process, Process, c, managed_process::Outcome::Rejected);
@@ -313,14 +333,18 @@ async fn execute(request: Request) -> io::Result<Outcome> {
                         qa_pause_at_crash_boundary(phase, &job);
                     }
                 }
-                Ok(Outcome::Process(managed_process::Outcome::Authorized)) => qa_pause_at_crash_boundary("go_committed", &job),
-                Ok(Outcome::Process(managed_process::Outcome::Completion(c))) if c.state == "succeeded" && !c.duplicate => {
+                Ok(Outcome::Process(managed_process::Outcome::Authorized)) => {
+                    qa_pause_at_crash_boundary("go_committed", &job)
+                }
+                Ok(Outcome::Process(managed_process::Outcome::Completion(c)))
+                    if c.state == "succeeded" && !c.duplicate =>
+                {
                     qa_pause_at_crash_boundary("completion_committed", &job);
                 }
                 _ => {}
             }
             result
-        },
+        }
     }
 }
 

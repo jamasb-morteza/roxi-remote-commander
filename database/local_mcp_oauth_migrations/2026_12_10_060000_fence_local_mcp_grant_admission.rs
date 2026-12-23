@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // The upstream library counts grants before inserting them. Different
     // authorization codes have different locks, so the count alone can race.
     // The local binding is a durable per-account lock, held through COMMIT.

@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // One immutable organization per pilot user; removing membership permanently
     // disables the binding, so old grants/codes cannot migrate to a new tenant.
     db::query!(tx, "CREATE TABLE mcp_local_account_bindings (

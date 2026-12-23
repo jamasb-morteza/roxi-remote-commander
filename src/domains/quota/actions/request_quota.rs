@@ -1,14 +1,14 @@
 //! Central request accounting; never derives allowance from host metrics.
 use crate::domains::{projects::policies::project, quota::dto::usage::Usage};
 use laravel::{
-    db::{self, AnyTransaction},
+    db::{self, Transaction},
     prelude::*,
 };
 
 /// Called only after locking and verifying the workspace grant, before replay
 /// lookup or admission. A policy row serializes all projects for one account
 /// within one organization, even when no limit has been configured.
-pub(crate) async fn lock(tx: &mut AnyTransaction<'_>, org: &str, actor: u64) -> laravel::Result<()> {
+pub(crate) async fn lock(tx: &mut Transaction<'_>, org: &str, actor: u64) -> laravel::Result<()> {
     let locked = db::query!(tx, "SELECT roxi_request_quota_lock(CAST({org} AS uuid),{actor})")
         .scalar::<bool>()
         .await?
@@ -19,7 +19,7 @@ pub(crate) async fn lock(tx: &mut AnyTransaction<'_>, org: &str, actor: u64) -> 
 
 /// Use one database clock instant for both the window decision and accepted
 /// intent timestamp; no race at midnight or DST and no client-supplied clock.
-pub(crate) async fn snapshot(tx: &mut AnyTransaction<'_>, org: &str, actor: u64) -> laravel::Result<Usage> {
+pub(crate) async fn snapshot(tx: &mut Transaction<'_>, org: &str, actor: u64) -> laravel::Result<Usage> {
     db::query!(
         tx,
         "SELECT * FROM roxi_request_quota_snapshot(CAST({org} AS uuid),{actor},clock_timestamp())"

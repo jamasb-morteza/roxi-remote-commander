@@ -3,7 +3,7 @@ use crate::domains::{
     jobs::dto::read_lease::*, projects::policies::project::validate_id,
 };
 use laravel::{db, prelude::*};
-async fn lock_device(tx: &mut db::AnyTransaction<'_>, token: &str) -> laravel::Result<DevicePrincipal> {
+async fn lock_device(tx: &mut db::Transaction<'_>, token: &str) -> laravel::Result<DevicePrincipal> {
     let token = crypto::normalize_hex(token, 32).map_err(|_| laravel::abort(401))?;
     let digest = crypto::digest_hex(&token);
     let p:DevicePrincipal=db::query!(tx,"SELECT d.organization_id::text AS organization_id,p.id::text AS profile_id,d.id::text AS device_id,p.user_id,d.connection_generation AS generation FROM device_credentials c JOIN devices d ON d.id=c.device_id AND d.organization_id=c.organization_id JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id JOIN organization_memberships m ON m.organization_id=p.organization_id AND m.user_id=p.user_id JOIN users u ON u.id=p.user_id WHERE c.token_digest={digest} AND c.certificate_fingerprint IS NULL AND NOT EXISTS(SELECT 1 FROM device_certificate_pins pin WHERE pin.device_id=d.id AND pin.not_after IS NOT NULL) AND c.revoked_at IS NULL AND c.expires_at>clock_timestamp() AND d.revoked_at IS NULL AND p.revoked_at IS NULL AND u.email_verified_at IS NOT NULL FOR UPDATE OF d FOR SHARE OF m,u").select_one_as().await?.or_abort(401)?;
@@ -12,7 +12,7 @@ async fn lock_device(tx: &mut db::AnyTransaction<'_>, token: &str) -> laravel::R
     laravel::abort_unless(valid, 401)?;
     Ok(p)
 }
-async fn load(tx: &mut db::AnyTransaction<'_>, p: &DevicePrincipal, id: &str) -> laravel::Result<OfferRow> {
+async fn load(tx: &mut db::Transaction<'_>, p: &DevicePrincipal, id: &str) -> laravel::Result<OfferRow> {
     let org = &p.organization_id;
     let device = &p.device_id;
     let listing_enabled = crate::config::alpha_web::operations_enabled();
@@ -44,7 +44,7 @@ pub async fn complete(token: &str, id: &str, input: CompleteRead) -> laravel::Re
     .await
 }
 pub(super) async fn offer_locked(
-    tx: &mut db::AnyTransaction<'_>,
+    tx: &mut db::Transaction<'_>,
     p: &DevicePrincipal,
     id: &str,
 ) -> laravel::Result<ReadOffer> {
@@ -59,7 +59,7 @@ pub(super) async fn offer_locked(
     row.offer()
 }
 pub(super) async fn claim_locked(
-    tx: &mut db::AnyTransaction<'_>,
+    tx: &mut db::Transaction<'_>,
     p: &DevicePrincipal,
     id: &str,
     signature: &str,
@@ -80,7 +80,7 @@ pub(super) async fn claim_locked(
     })
 }
 pub(super) async fn complete_locked(
-    tx: &mut db::AnyTransaction<'_>,
+    tx: &mut db::Transaction<'_>,
     p: &DevicePrincipal,
     id: &str,
     input: CompleteRead,
@@ -123,7 +123,7 @@ pub(super) async fn complete_locked(
     })
 }
 pub(super) async fn managed_claim_locked(
-    tx: &mut db::AnyTransaction<'_>,
+    tx: &mut db::Transaction<'_>,
     p: &DevicePrincipal,
     id: &str,
     signature: &str,
@@ -135,7 +135,7 @@ pub(super) async fn managed_claim_locked(
     Ok(lease)
 }
 pub(super) async fn managed_offer_locked(
-    tx: &mut db::AnyTransaction<'_>,
+    tx: &mut db::Transaction<'_>,
     p: &DevicePrincipal,
     id: &str,
 ) -> laravel::Result<ReadOffer> {
@@ -160,7 +160,7 @@ pub(super) async fn managed_offer_locked(
     row.offer()
 }
 pub(super) async fn managed_check_locked(
-    tx: &mut db::AnyTransaction<'_>,
+    tx: &mut db::Transaction<'_>,
     p: &DevicePrincipal,
     id: &str,
     dispatch: &str,
@@ -176,7 +176,7 @@ pub(super) async fn managed_check_locked(
     Ok(cancel)
 }
 pub(super) async fn managed_complete_locked(
-    tx: &mut db::AnyTransaction<'_>,
+    tx: &mut db::Transaction<'_>,
     p: &DevicePrincipal,
     id: &str,
     input: CompleteRead,
@@ -188,7 +188,7 @@ pub(super) async fn managed_complete_locked(
 /// The agent sends this only after a durable local cancelled receipt and worker join.
 /// A cancellation request alone is not a terminal outcome.
 pub(super) async fn managed_cancel_locked(
-    tx: &mut db::AnyTransaction<'_>,
+    tx: &mut db::Transaction<'_>,
     p: &DevicePrincipal,
     id: &str,
     dispatch: &str,

@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     // The local OAuth schema is optional. Retain the origin IDs even after
     // grant deletion, rather than coupling core migrations to that schema.
     // Absence of either ID is never sufficient for future managed execution.

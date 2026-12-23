@@ -11,7 +11,7 @@ pub fn proof_message(org: &str, device: &str, fingerprint: &str) -> String {
     format!("roxi-device-certificate-pin-v1\n{org}\n{device}\n{fingerprint}")
 }
 
-async fn lock_owner(tx: &mut db::AnyTransaction<'_>, actor: u64, org: &str, device: &str) -> laravel::Result<String> {
+async fn lock_owner(tx: &mut db::Transaction<'_>, actor: u64, org: &str, device: &str) -> laravel::Result<String> {
     db::query!(tx, "SELECT d.public_key FROM devices d JOIN agent_profiles p ON p.id=d.profile_id AND p.organization_id=d.organization_id JOIN organization_memberships m ON m.organization_id=p.organization_id AND m.user_id=p.user_id JOIN users u ON u.id=p.user_id WHERE d.id=CAST({device} AS uuid) AND d.organization_id=CAST({org} AS uuid) AND p.user_id={actor} AND d.revoked_at IS NULL AND p.revoked_at IS NULL AND u.email_verified_at IS NOT NULL FOR UPDATE OF d FOR SHARE OF p,m,u").scalar::<String>().await?.or_abort(404)
 }
 

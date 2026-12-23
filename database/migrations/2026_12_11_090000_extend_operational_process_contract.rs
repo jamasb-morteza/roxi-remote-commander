@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     db::query!(tx, "CREATE FUNCTION roxi_manifest_report_prefix(value text) RETURNS boolean
       LANGUAGE plpgsql IMMUTABLE STRICT SET search_path=pg_catalog AS $$
       DECLARE names text[]:=ARRAY['composer.json','composer.lock','package.json','package-lock.json'];

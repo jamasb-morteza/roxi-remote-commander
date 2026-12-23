@@ -1,6 +1,6 @@
-use laravel::db::{self, AnyTransaction};
+use laravel::db::{self, Transaction};
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     db::query!(tx, "ALTER TABLE users ADD COLUMN google_invited boolean NOT NULL DEFAULT false,
         ADD COLUMN google_subject varchar(255) UNIQUE,
         ADD CONSTRAINT google_subject_requires_invite CHECK (google_subject IS NULL OR google_invited);

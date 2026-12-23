@@ -15,7 +15,7 @@ pub struct TransferProjectInput {
 pub struct ProjectMemberInput {
     #[validate(required, max_length(20))]
     pub user_id: String,
-    #[validate(required, one_of("developer", "viewer"))]
+    #[validate(required, one_of(["developer", "viewer"]))]
     pub role: String,
 }
 #[laravel::input]

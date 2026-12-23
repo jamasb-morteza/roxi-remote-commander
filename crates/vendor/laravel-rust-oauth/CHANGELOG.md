@@ -1,0 +1,96 @@
+# Changelog
+
+All notable changes to this project are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
+[Semantic Versioning](https://semver.org/).
+
+## 0.2.0 – 2026-12-08
+
+The pages people use in the browser bring `Authenticate` with them, and the package moves to laravel-rust-api-tokens
+0.4, whose holders always answer what their tokens may do.
+
+### Upgrading
+
+1. Raise the dependency to `0.2` together with laravel-rust-api-tokens `0.4`, whose `HasApiTokens` needs
+   `may_use_tokens` and `may_grant` from every holder (see its CHANGELOG).
+2. Take `Authenticate` out from in front of `routes`:
+
+   ```rust,ignore
+   // before
+   routing.web(|route| route.middleware(Authenticate).group(laravel_rust_oauth::routes));
+   // now
+   routing.web(|route| route.group(laravel_rust_oauth::routes));
+   ```
+
+3. Call `menu().await?` where you called `menu()`.
+4. Take your scheduled task for `oauth:prune` or `prune()` out: the package schedules it.
+
+### Added
+
+- The provider schedules `oauth:prune` daily on one runner, at 03:29 UTC unless `prune_daily_at` says otherwise.
+- `keep_unused_clients_for`: how long a client that described itself by a document stays without a grant, as a
+  `laravel::time` duration such as `2.days()`, 24 hours unless set; like `keep_log_for` of mcp-access.
+
+### Changed
+
+- `routes` mounts the framework's `Authenticate` in front of the consent page and the page of connected agents: a
+  guest is sent to the login page and comes back to the request. Mounted without it, a guest's consent was refused
+  back to the agent with `access_denied`.
+- Switched off, the page of connected agents answers `404` too, where it stayed to disconnect, and `menu()` lists
+  nothing. Clients and grants stay, and are there again once the server is on.
+- `menu()` is async and returns a `Result`, as it reads the switch.
+- Requires laravel-rust-api-tokens 0.4.
+
+### Semver
+
+A minor release: `menu()` is async, the page of connected agents answers `404` while the server is off, and
+laravel-rust-api-tokens, whose `HasApiTokens` this package's public API uses, moves to 0.4.
+
+## 0.1.2 – 2026-12-07
+
+### Fixed
+
+- A deleted holder left its clients, grants and authorization codes behind, a client acting for a deleted service
+  account with its secret's hash among them. Forgetting the holder with `forget_token_holder()` of
+  `laravel-rust-api-tokens` 0.3.1, which this release requires, now removes them in the same transaction.
+
+### Added
+
+- `RevokedBecause::HolderDeleted`, the reason a grant ends when whoever gave it is deleted.
+
+## 0.1.1 – 2026-12-07
+
+### Fixed
+
+- The consent page fetches a client's metadata document, and stores the client, only for someone signed in who may
+  consent; anyone else gets `refused` without a request going out.
+- `oauth:prune` deletes clients that described themselves by a document, last fetched more than a day ago and with no
+  grant. They are fetched again on their next request.
+
+## 0.1.0 – 2026-12-07
+
+The first version: an OAuth 2.1 authorization server, as the Model Context Protocol asks for, so that agents sign in
+to an application's MCP server in the browser instead of with a copied token.
+
+### Added
+
+- `OAuthServiceProvider` with the resource its tokens are for, the scopes an agent may ask for, service accounts, and
+  the lifetimes of access tokens (60 minutes), refresh tokens (30 days unused) and grants (90 days), and the number of
+  agents a person may connect (20).
+- The authorization code grant with PKCE (S256 only), exact redirect URIs with any port on a loopback address, the
+  issuer in every answer (RFC 9207) and resource indicators (RFC 8707).
+- Refresh tokens that rotate with every use; a reused refresh token or code ends its grant.
+- The client credentials grant for confidential clients acting for a holder of the application's own, authenticated
+  with `client_secret_basic` or `client_secret_post`. A client whose holder may no longer use tokens, such as a
+  deactivated service account, is answered `unauthorized_client`.
+- Clients named by the URL of a metadata document they publish (Client ID Metadata Document), fetched over HTTPS from
+  public addresses only, and public and confidential clients the application registers: `Client::public`,
+  `Client::acting_for`, `acting_for_holder`, `is_acting_for`, `rotate_secret`, `remove`.
+- Revocation (RFC 7009) and the server's metadata (RFC 8414).
+- The page of connected agents, where people end what they allowed; revoking an agent's API token anywhere ends its
+  grant too. `connections_of` and `disconnect` do the same for any holder, such as for a tool of an MCP server.
+- Events: `ClientRegistered`, `ClientSecretRotated`, `ClientDeleted`, `AccessGranted`, `GrantRevoked`.
+- Console commands: `oauth:client`, also for a confidential client with `--acting-for service_account:7`, `oauth:clients`, `oauth:rotate-secret`, `oauth:delete-client`, `oauth:prune`.
+- The feature flag `oauth`, on unless switched off.
+- With `ui`: the consent page, its error page and the page of connected agents, in English and German, written into an
+  application with `laravel oauth:ui`, and `assert_ui_current`.
